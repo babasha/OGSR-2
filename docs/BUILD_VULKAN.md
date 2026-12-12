@@ -171,3 +171,17 @@ msbuild Engine.sln /p:Configuration=Debug /p:Platform=x64 /m
 | exe не стартует, просит CRT `*.dll` | поставить **VC++ Redistributable x64** |
 | чёрный экран / нет картинки | не скопированы `*.spv` в `<game>\gamedata\shaders\`; смотри лог в `_appdata_\logs\` |
 | вылет на старте | проверь, что GPU/драйвер поддерживает Vulkan (свежий драйвер NVIDIA/AMD) |
+
+## Обновление NVIDIA для Windows x64
+
+Для существующей установки OGSR с девятью DLL NVIDIA закрой игру и запусти из корня репозитория в PowerShell
+
+```powershell
+.\_tools\Update-OGSR-DLSS.ps1 -GameRoot 'D:\Games\OGSR'
+```
+
+Скрипт скачает [Streamline 2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) с DLSS 310.9.16, проверит SHA-256 архива и подписи DLL. Для локального архива передай `-Archive 'D:\Downloads\streamline-sdk-v2.14.16.zip'`. Исходные и новые файлы сохраняются в `backup-nvidia-2.14.16` рядом с `bin_x64`. При повторном запуске используется эта копия. Для отката добавь `-Rollback`. Обновление не включает DLSS 5 Neural Rendering.
+
+## Проверка VSM
+
+Обновляй EXE и шейдеры VSM одновременно, включая новый `vsm_bin_work.comp.spv`. Для сравнения производительности складывай `World/VSMmark`, `World/VSMrender` и `World/VSMresolve`. В новом логе их сумма называется `VSMtotal`, и на неё ориентируется `r_vsm_throttle_budget`. Раньше бюджет учитывал только отрисовку атласов. Подробные счётчики биннинга доступны с `r_vsm_debug 1`.
