@@ -6,15 +6,8 @@
 // instances; invisible since grass is near-static). For each VALID, NEAR instance
 // append a COMPACT (instance, page-slot) PAIR for every accepted page its light-space
 // footprint overlaps. The page pass draws exactly pairCount[type] instances per type
-// via indirect. TWO dispatches per frame over this shader, selected by push.mode
-// (same split the tree hybrid uses, but PAGE-LEVEL based — no per-instance flags):
-//   mode 0  DYNAMIC atlas, L0 only (±12 m): resident dyn pages, re-rendered every
-//           frame WITH live wind — sway is only readable up close; marks dynUsed.
-//   mode 1  STATIC atlas, L1..L2 (12..48 m): DIRTY static pages only (slotDirty =
-//           the toroidal cache filter), rendered rigid — a cached far page keeps its
-//           grass depth until sun motion / window scroll dirties it (≈ free standing).
-//   mode 2  DYNAMIC atlas, L0..L2 — fallback when the static hybrid is disabled
-//           (r_vsm_grass_static 0): everything every-frame like before.
+// via indirect. A single dispatch bins L0 to the dynamic atlas and L1/L2
+// to dirty static slots. Mode 1 freezes L0. Mode 2 keeps all levels dynamic.
 // The receiver reads the FINEST resident level per point (vsmSelect), so the L0/L1
 // boundary is exact and needs no transition logic: pages entering/leaving the L0
 // window are re-marked/re-rendered by the existing residency machinery.
@@ -28,34 +21,43 @@ layout(set = 0, binding = 1) readonly buffer Indirect { uint indirect[]; };     
 #define VSM_PARAMS_SET     0
 #define VSM_PARAMS_BINDING 2
 #include "vsm_params.glsl"   // VsmParams UBO (clipmap view/levels/depth)
-layout(set = 0, binding = 3) readonly buffer PageTable { uint pageTable[]; };      // DYN table (mode 0/2) or STATIC table (mode 1)
-layout(set = 0, binding = 4) writeonly buffer GrassPairs { uint pairs[]; };        // per-type arena: slot(13) << 19 | instLocal(19)
-layout(set = 0, binding = 5) buffer Stats     { uint stats[]; };                   // [0]=casting instances [1]=dropped [2]=dyn pairs [3]=static pairs [4]=candidates
-layout(set = 0, binding = 6) buffer DynUsed   { uint dynUsed[]; };                 // mode 0/2: dyn slot -> has-caster flag (resolve gate). mode 1: slotDirty (READ — dirty static pages)
-layout(set = 0, binding = 7) buffer PairCount { uint pairCount[]; };               // per-type append counters (-> indirect instanceCount)
+layout(binding=3) readonly buffer PageTable { uint pageTable[]; };
+layout(binding=4) writeonly buffer GrassPairs { uint pairs[]; };
+layout(binding=5) buffer Stats { uint stats[]; };
+layout(binding=6) buffer DynUsed { uint dynUsed[]; };
+layout(binding=7) buffer PairCount { uint pairCount[]; };
+layout(binding=8) readonly buffer StaticTable { uint staticTable[]; };
+layout(binding=9) writeonly buffer StaticPairs { uint staticPairs[]; };
+layout(binding=10) readonly buffer Dirty { uint dirty[]; };
+layout(binding=11) buffer StaticCount { uint staticCount[]; };
+struct GrassBounds { vec4 center; vec4 extent; };
+layout(binding=12) readonly buffer Work { uint args[40]; GrassBounds bounds[]; };
 
 layout(push_constant) uniform Push {
     uint sectionSize;   // per-type stride in VisibleSSBO (instances)
     uint typeCount;
     uint pairSection;   // per-type pair-arena capacity (per-mode buffer)
-    uint mode;          // 0 = dyn L0 | 1 = static L1..L2 dirty | 2 = dyn L0..L2 (no-hybrid fallback)
+    uint mode;          // 0 = hybrid | 1 = static L1..L2 dirty | 2 = dyn L0..L2 (no-hybrid fallback)
     vec4 camRange;      // xyz = camera world pos, w = max cast distance (near cull)
+    uint staticSection, diagnostics;
 } pc;
 
 void main()
 {
-    uint g = gl_GlobalInvocationID.x;
-    if (g >= pc.sectionSize * pc.typeCount) return;
-
-    uint type  = g / pc.sectionSize;
-    uint local = g - type * pc.sectionSize;
-    uint count = indirect[type * 5u + 1u];          // stale instanceCount for this type
-    if (local >= count) return;
-
+    uint group = gl_WorkGroupID.x;
+    // Upper bound on the 32 prefix offsets. Empty types have equal offsets.
+    uint type = 0u;
+    for (uint step = 16u; step != 0u; step >>= 1u)
+        if (args[6u + type + step] <= group) type += step;
+    uint local = (group - args[6u + type]) * 64u + gl_LocalInvocationIndex;
+    if (local >= min(indirect[type * 5u + 1u], pc.sectionSize)) return;
+    uint g = type * pc.sectionSize + local;
+    bool diag = pc.diagnostics != 0u;
     DetailInstance di = inst[g];
     vec3 center = vec3(di.row0.w, di.row1.w, di.row2.w);
-    if (distance(center, pc.camRange.xyz) > pc.camRange.w) return;
-    if (pc.mode != 1u) atomicAdd(stats[4], 1u);   // diag: candidates past the count+distance culls (count once)
+    vec3 delta = center - pc.camRange.xyz;
+    if (dot(delta, delta) > pc.camRange.w * pc.camRange.w) return;
+    if (diag && pc.mode != 1u) atomicAdd(stats[4], 1u);   // diag: candidates past the count+distance culls (count once)
 
     // Append a pair for EVERY accepted page the tuft's light-space footprint
     // overlaps, per level up to a 4x4 window. An L0 page is only 0.75 m — smaller
@@ -76,34 +78,56 @@ void main()
     vec2  upL = (vsm.view * vec4(0.0, Hmax, 0.0, 0.0)).xy;   // tip offset in light XY
     vec2  bbMin = min(lp, lp + upL) - vec2(R);
     vec2  bbMax = max(lp, lp + upL) + vec2(R);
+    // Rigid L1/L2 use exactly the same instance columns as vsm_grass_page_body.
+    // Project the mesh box once. Keep the conservative wind envelope for dynamic pages.
+    vec2 rigidMin = bbMin, rigidMax = bbMax;
+    if (pc.mode != 2u && bounds[type].center.w > 0.0) {
+        mat3 axes = mat3(vsm.view) * mat3(di.row0.xyz, di.row1.xyz, di.row2.xyz);
+        vec2 mid = lp + (axes * bounds[type].center.xyz).xy;
+        vec3 e = bounds[type].extent.xyz;
+        vec2 halfSize = abs(axes[0].xy)*e.x + abs(axes[1].xy)*e.y + abs(axes[2].xy)*e.z;
+        rigidMin = mid - halfSize - vec2(0.002);
+        rigidMax = mid + halfSize + vec2(0.002);
+    }
     bool any_ = false;
-    const bool st = (pc.mode == 1u);
-    const uint slotCap = st ? uint(VSM_MAX_PHYS_S) : uint(VSM_MAX_PHYS);
-    int L0 = st ? 1 : 0;
-    int L1 = (pc.mode == 0u) ? 1 : 3;
-    for (int L = L0; L < L1; ++L) {
+    for (int L = pc.mode == 1u ? 1 : 0; L < 3; ++L) {
+        bool st = L > 0 && pc.mode != 2u;
+        uint slotCap = st ? uint(VSM_MAX_PHYS_S) : uint(VSM_MAX_PHYS);
+        uint capacity = st ? pc.staticSection : pc.pairSection;
         vec2  o   = vsm.level[L].xy;
         float pw  = vsm.level[L].z / float(VSM_PAGES_AXIS);
         ivec2 pBase = ivec2(floor((lp    - o) / pw));
         ivec2 w0 = clamp(ivec2(floor((bbMin - o) / pw)), pBase - ivec2(3), pBase);
         ivec2 w1 = min(ivec2(floor((bbMax - o) / pw)), w0 + ivec2(3));
+        if (st) {
+            w0 = max(ivec2(0), ivec2(floor((rigidMin - o) / pw)));
+            w1 = min(ivec2(VSM_PAGES_AXIS - 1), ivec2(floor((rigidMax - o) / pw)));
+        }
         for (int py = w0.y; py <= w1.y; ++py)
         for (int px = w0.x; px <= w1.x; ++px) {
             if (px < 0 || px >= VSM_PAGES_AXIS || py < 0 || py >= VSM_PAGES_AXIS) continue;
-            uint slot = pageTable[vsmPageIndex(L, ivec2(px, py))];
-            if (slot >= slotCap) continue;              // not resident (incl. UNMAPPED)
-            if (st && dynUsed[slot] == 0u) continue;    // static cache: dirty pages only (binding 6 = slotDirty here)
-            uint idx = atomicAdd(pairCount[type], 1u);
-            if (idx >= pc.pairSection) {                 // arena section full — undo + stop counting past cap
-                atomicAdd(pairCount[type], 0xFFFFFFFFu); // -1 (keeps instanceCount clamped)
-                atomicAdd(stats[1], 1u);                 // dropped pairs (diag: shadows silently missing)
+            uint page = vsmPageIndex(L, ivec2(px, py));
+            uint slot = st ? staticTable[page] : pageTable[page];
+            if (slot >= slotCap) continue;
+            if (st && dirty[slot] == 0u) continue;
+            uint idx;
+            if (st) idx = atomicAdd(staticCount[type], 1u);
+            else idx = atomicAdd(pairCount[type], 1u);
+            if (idx >= capacity) {
+                if (st) atomicAdd(staticCount[type], 0xFFFFFFFFu);
+                else atomicAdd(pairCount[type], 0xFFFFFFFFu);
+                if (diag) atomicAdd(stats[1], 1u);
                 continue;
             }
-            pairs[type * pc.pairSection + idx] = (slot << 19) | (local & 0x7FFFFu);   // 13-bit slot (static grid = 6144), 19-bit local
-            if (!st) { atomicOr(dynUsed[slot], 1u); }
-            any_ = true;
-            atomicAdd(stats[st ? 3 : 2], 1u);   // diag: dyn vs static pairs
+            uint pair = (slot << 19) | (local & 0x7FFFFu);
+            if (st) staticPairs[type * capacity + idx] = pair;
+            else {
+                pairs[type * capacity + idx] = pair;
+                atomicOr(dynUsed[slot], 1u);
+                any_ = true;
+            }
+            if (diag) atomicAdd(stats[st ? 3 : 2], 1u);
         }
     }
-    if (any_ && pc.mode != 1u) atomicAdd(stats[0], 1u);
+    if (diag && any_ && pc.mode != 1u) atomicAdd(stats[0], 1u);
 }

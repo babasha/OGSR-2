@@ -205,18 +205,47 @@ const vec2  kDimD  = vec2(float(VSM_ATLAS_W),   float(VSM_ATLAS_H));     // dyna
 const float kInset = 0.5 / float(VSM_PAGE_SIZE);                         // half a texel, page-local
 const float kMaxNormalOffset = 0.25;                                     // m — cap on the filter-scaled normal lift (peter-panning)
 
-// Vogel disc: i-th of n points on a golden-angle spiral, rotated by phi. Even
-// coverage at ANY n (no power-of-two requirement) for one sin/cos per tap.
-vec2 vsmVogel(int i, int n, float phi)
-{
-    float r = sqrt((float(i) + 0.5) / float(n));
-    float a = float(i) * 2.39996323 + phi;
-    return r * vec2(cos(a), sin(a));
+// Vogel spiral at unit normalization. z stores the radius for slope bias.
+// Rotate once per disc and scale by 1/sqrt(taps), including non-preset counts.
+const vec3 vogel[32] = vec3[32](
+    vec3(0.707106781, 0.000000000, 0.707106781),
+    vec3(-0.903088752, 0.827303273, 1.224744871),
+    vec3(0.138232209, -1.575084714, 1.581138830),
+    vec3(1.138284878, 1.484691058, 1.870828693),
+    vec3(-2.088892749, -0.369495717, 2.121320344),
+    vec3(1.978781568, -1.258738856, 2.345207880),
+    vec3(-0.661863712, 2.462100003, 2.549509757),
+    vec3(-1.262245867, -2.430377619, 2.738612788),
+    vec3(2.738568644, 1.000120883, 2.915475947),
+    vec3(-2.849024348, 1.176035827, 3.082207001),
+    vec3(1.373418003, -2.934914477, 3.240370349),
+    vec3(1.014920954, 3.235727964, 3.391164992),
+    vec3(-3.058983562, -1.772743514, 3.535533906),
+    vec3(3.588535937, -0.788929546, 3.674234614),
+    vec3(-2.190027631, 3.115088919, 3.807886553),
+    vec3(-0.505947076, -3.904358789, 3.937003937),
+    vec3(3.106018891, 2.617756033, 4.062019202),
+    vec3(-4.179727821, 0.172844849, 4.183300133),
+    vec3(3.048790605, -3.033953831, 4.301162634),
+    vec3(-0.203975925, 4.411166946, 4.415880433),
+    vec3(-2.900934016, -3.476288515, 4.527692569),
+    vec3(4.595399815, 0.618304572, 4.636809248),
+    vec3(-3.893672988, 2.709116214, 4.743416490),
+    vec3(1.063975442, -4.729477377, 4.847679857),
+    vec3(2.460919749, 4.294633161, 4.949747468),
+    vec3(-4.810862694, -1.534796450, 5.049752469),
+    vec3(4.673140894, -2.159109582, 5.147815070),
+    vec3(-2.024521430, 4.837490360, 5.244044241),
+    vec3(-1.806840698, -5.023477550, 5.338539126),
+    vec3(4.807809256, 2.526849849, 5.431390246),
+    vec3(-5.340266412, 1.407677041, 5.522680509),
+    vec3(3.035444318, -4.720813255, 5.612486080)
+);
+mat2 discRotation(float phi) {
+    float c = cos(phi), s = sin(phi);
+    return mat2(c, s, -s, c);
 }
 
-// Interleaved gradient noise (Jimenez) — the cheap blue-ish per-pixel hash that
-// temporal filters resolve well. The frame phase rotates it over time so the
-// EMA averages DIFFERENT taps each frame instead of baking one pattern in.
 float vsmIGN(vec2 px, float phase)
 {
     return fract(52.9829189 * fract(dot(px + 5.588238 * phase, vec2(0.06711056, 0.00583715))));
@@ -302,13 +331,16 @@ float sampleVSMSoft(vec3 wp, vec3 nrm, float tanT, float rot,
 
     int   ns   = max(int(R.params3.y), 1);
     float sumD = 0.0, cntD = 0.0;
+    ns = min(ns, 16);
+    mat2 rotation = discRotation(rot * 6.2831853);
+    float searchScale = rMax * inversesqrt(float(ns));
     for (int i = 0; i < ns; ++i) {
         // Tap 0 sits AT the receiver so a contact blocker can never be missed by
         // the stochastic offsets — that tap alone reproduces the classic test.
-        vec2 off = (i == 0) ? vec2(0.0) : vsmVogel(i, ns, rot * 6.2831853) * rMax;
+        vec2 off = (i == 0) ? vec2(0.0) : rotation * vogel[i].xy * searchScale;
         vec2 pl; uint sS, sD;
         if (!vsmPageAt(lpS.xy + off, L, pl, sS, sD)) continue;
-        float r     = length(off);
+        float r     = i == 0 ? 0.0 : vogel[i].z * searchScale;
         float slope = min(r * tanT * zScale, 0.15 * zScale);   // low cap: the normal lift carries grazing acne
         // Each atlas keeps its OWN bias (the static one holds the receiving
         // ground and must absorb its self-shadow acne; the dynamic one holds
@@ -342,13 +374,15 @@ float sampleVSMSoft(vec3 wp, vec3 nrm, float tanT, float rot,
     float lit = 0.0, litS = 0.0, taken = 0.0, hitD = 0.0, occDbg = 0.0;
     // Offset the filter rotation from the search rotation: reusing one angle
     // would line the two discs up and correlate the estimate with its own input.
-    float rotF = rot * 6.2831853 + 1.61803399;
+    nf = min(nf, 32);
+    mat2 filterRotation = rotation * discRotation(1.61803399);
+    float filterScale = w * inversesqrt(float(nf));
     for (int i = 0; i < nf; ++i) {
-        vec2 off = vsmVogel(i, nf, rotF) * w;
+        vec2 off = filterRotation * vogel[i].xy * filterScale;
         vec2 pl; uint sS, sD;
         if (!vsmPageAt(lpF.xy + off, L, pl, sS, sD)) continue;
         taken += 1.0;
-        float r     = length(off);
+        float r     = vogel[i].z * filterScale;
         float slope = min(r * tanT * zScale, 0.15 * zScale);
         float bias  = biasC + slope;
         float occS  = vsmDepthS(sS, pl);
