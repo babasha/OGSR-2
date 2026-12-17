@@ -13,13 +13,8 @@
 // camera-RELATIVE world positions; the original's view-space screen axes map
 // to the camera right/top unit vectors.
 //
-// Output: R8 visibility (1 = open, 0 = fully occluded). Pairs with
-// ssao_blur.frag (depth-aware 3×3) before receivers sample it.
-
-// MRT: target 0 = AO + bent normal (unchanged); target 1 = SSIL indirect light,
-// gathered in the SAME horizon march (the occluder that raises the horizon is the
-// surface that bounces light at us) from the PREVIOUS frame's lit colour — there
-// is no lit colour in the prepass, and prev-frame is the temporal foundation.
+// MRT: R16F visibility and independent indirect radiance. An RT frame
+// needs only the latter and exits before evaluating any GTAO horizon.
 layout(location = 0) out vec4 outAO;   // r = AO visibility (target is R16F — gba dropped with the retired bent normal)
 layout(location = 1) out vec4 outIL;   // rgb = indirect radiance (HDR, pre-exposure), a = 1
 
@@ -35,6 +30,7 @@ layout(push_constant) uniform PC {
     vec4 res;        // xy = AO target size, zw = 1 / AO target size
     vec4 dbg;        // x = r_ssao_debug mode (2 = depth, 3 = normal); y = SSIL on; z = SSIL firefly clamp; w = SSIL strength
     vec4 temporal;   // x = EMA α (0 = temporal off); y = per-frame jitter phase [0,1); z = MV valid; w = history valid (blur only)
+    vec4 filterParams; // RT filter, SSIL persistence, skip GTAO, valid IL history
 } pc;
 
 const float PI = 3.14159265;
@@ -68,6 +64,30 @@ vec4 fetchPos(vec2 uv)
     vec2  ndc   = vec2(tc.x * 2.0 - 1.0, 1.0 - 2.0 * tc.y);   // D3D ndc (y up)
     vec3  ray   = pc.camDir.xyz + pc.camRightT.xyz * ndc.x + pc.camTopT.xyz * ndc.y;
     return vec4(ray * zview, zview);
+}
+
+// Sample incident colour independently of which pass supplies visibility.
+// Use a spiral with a per-pixel rotation to avoid fixed screen-space bands.
+vec3 gatherIL(vec2 uv, vec3 pos, vec3 N, float screenRadius, float radius, float rotation)
+{
+    vec3 sum = vec3(0.0);
+    float weight = 0.0;
+    const int samples = 12;
+    for (int i = 0; i < samples; ++i) {
+        float phi = rotation * (2.0 * PI) + float(i) * 2.39996323;
+        float r = (float(i) + 0.5) / float(samples);
+        vec2 tc = uv + vec2(cos(phi), sin(phi)) * max(1.0, screenRadius * r * r) * pc.res.zw;
+        if (any(lessThan(tc, vec2(0.0))) || any(greaterThanEqual(tc, vec2(1.0)))) continue;
+        vec3 delta = fetchPos(tc).xyz - pos;
+        float d2 = dot(delta, delta);
+        float w = max(dot(N, delta) * inversesqrt(max(d2, 1e-6)) - 0.02, 0.0)
+                * max(1.0 - 2.0 * d2 / (radius * radius), 0.0);
+        if (w > 0.0) {
+            sum += min(textureLod(uPrevColor, tc, 0.0).rgb, vec3(pc.dbg.z)) * w;
+            weight += w;
+        }
+    }
+    return pc.dbg.w * sum / max(weight, 0.2);
 }
 
 void main()
@@ -224,22 +244,23 @@ void main()
     // EMA-accumulates the frames into a smooth result (kills the 4-slice directional
     // banding that a static pattern can't escape). temporal.y is 0 when r_ssil_temporal
     // is off → these become no-ops and the output is identical to the spatial path.
-    noiseDirection = fract(noiseDirection + pc.temporal.y);
-    noiseOffset    = fract(noiseOffset    + pc.temporal.y * 0.61803399);
+    float ilPhase = pc.filterParams.y > 0.0 ? pc.temporal.y : 0.0;
+    outIL = pc.dbg.y > 0.5
+        ? vec4(gatherIL(uv, cPos, N, screen_radius, radius, noiseDirection + ilPhase), 1.0)
+        : vec4(0.0);
+    if (pc.filterParams.z > 0.5) {
+        outAO = vec4(1.0);
+        return;
+    }
+    float phase = pc.temporal.x > 0.0 ? pc.temporal.y : 0.0;
+    noiseDirection = fract(noiseDirection + phase);
+    noiseOffset = fract(noiseOffset + phase * 0.61803399);
 
     float falloff_mul   = 2.0 / (radius * radius);
-    vec2  screen_res_mul = (1.0 / float(nSample)) * pc.res.zw;
+
     float pi_by_slices  = PI / float(SLICES);
 
     float visibility = 0.0;
-
-    // SSIL: accumulate the colour of horizon-raising occluders (the surfaces that
-    // actually bounce light at this pixel), read from the PREVIOUS frame's lit
-    // scene. ilOn gates the prev-colour taps so r_ssil 0 costs nothing extra.
-    bool  ilOn      = pc.dbg.y > 0.5;
-    float fireClamp = pc.dbg.z;
-    vec3  ilAccum   = vec3(0.0);
-    float ilWsum    = 0.0;
 
     for (int slice = 0; slice < SLICES; ++slice)
     {
@@ -264,31 +285,21 @@ void main()
 
             for (int samp = 0; samp < nSample && !dbgOpen; ++samp)
             {
-                // Min offset: R4 uses 4+sample FULL-res texels; we run at half
-                // res, so 2+sample keeps the same world-space footprint — the
-                // nearest taps are what catch tight contact occlusion.
-                vec2 s = max(vec2(screen_radius * (float(samp) + noiseOffset)),
-                             vec2(2.0 + float(samp))) * screen_res_mul;
+                // Bias the horizon search toward contacts. Keep the outer
+                // radius and tap count, but never sample the centre texel.
+                float t = (float(samp) + noiseOffset) / float(nSample);
+                float reach = screen_radius * mix(t, t * t, 0.85);
+                vec2 s = max(reach, 1.0 + float(samp)) * pc.res.zw;
                 vec2 sTexCoord = uv + sideSign * s * vec2(omega.x, -omega.y);
+                // Clamped border samples would invent an extended occluder.
+                if (any(lessThan(sTexCoord, vec2(0.0))) ||
+                    any(greaterThanEqual(sTexCoord, vec2(1.0)))) continue;
                 vec3 sPos = fetchPos(sTexCoord).xyz;
                 vec3 sHorizonV = sPos - cPos;
                 float d2 = dot(sHorizonV, sHorizonV);
                 float falloff = clamp(d2 * falloff_mul, 0.0, 1.0);
                 float H = dot(sHorizonV * inversesqrt(max(d2, 1e-12)), viewV);
                 if (H > cHorizonCos) {
-                    // This sample raised the horizon → it's a visible occluder
-                    // that bounces light. Accumulate its colour as a WEIGHTED
-                    // AVERAGE (range falloff × cosine to the receiver normal) — a
-                    // proper average, NOT a sum, so a single near sample can't
-                    // blow it up and flat ground (every neighbour is an "occluder")
-                    // doesn't glow.
-                    if (ilOn) {
-                        vec3  dirS = sHorizonV * inversesqrt(max(dot(sHorizonV, sHorizonV), 1e-6));
-                        float w    = (1.0 - falloff) * max(dot(dirS, N), 0.0);
-                        vec3  sc   = textureLod(uPrevColor, sTexCoord, 0.0).rgb;
-                        ilAccum += min(sc, vec3(fireClamp)) * w;
-                        ilWsum  += w;
-                    }
                     cHorizonCos = mix(H, cHorizonCos, falloff);
                 }
             }
@@ -313,19 +324,6 @@ void main()
     float grazeFade = smoothstep(pc.camDir.w, pc.camDir.w + 0.25, ndv);
     aoOut = mix(1.0, aoOut, grazeFade);
 
-    // No bent normal anymore: it was retired (env_common gtaoBentN → geomN, see
-    // the полосы saga) and the target is R16F now — dropping its per-slice
-    // arc-bisector math and the RGBA payload is the free perf half of that call.
-    outAO = vec4(aoOut, 0.0, 0.0, 0.0);
-
-    // IL = weighted AVERAGE of the occluders' colour (the light bouncing toward
-    // this pixel). No occlusion gate here — gating by (1-AO) concentrated the
-    // bounce into a bright rim at contacts (a "neon underglow"). Energy is handled
-    // at composite instead (fill shadows, not lit surfaces). Where there are no
-    // occluders (open sky-facing ground) ilWsum≈0 → IL 0. Composite applies the
-    // shadow gate + r_ssil_strength + exposure.
-    // Bake r_ssil_strength (dbg.w) here so the forward receivers apply a fixed
-    // ssilBoost() — keeps the strength a single live knob without a UBO field.
-    vec3 ilAvg = (ilWsum > 1e-3) ? ilAccum / ilWsum : vec3(0.0);
-    outIL = vec4(ilAvg * pc.dbg.w, 1.0);
+    // MIN blend in hybrid mode preserves the signed RT tilt in gba.
+    outAO = vec4(aoOut, vec3(1.0));
 }

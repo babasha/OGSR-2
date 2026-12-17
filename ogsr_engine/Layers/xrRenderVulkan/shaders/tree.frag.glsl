@@ -57,18 +57,21 @@ float cascSample1(sampler2D smap, mat4 vp, vec3 wp, float bias_)
 // of the same answer at the same position, and shoreWet is up to five texture taps
 // (one level-water + four hand-filtered tile taps). On a fill-bound pass that is
 // the cheapest kind of waste there is: pure duplication, no picture attached.
-vec3 canopySkySheen(vec3 wp, float openness, float wetF)
+vec3 canopySkySheen(vec3 wp, float openness, float wetF, float leafWet)
 {
     if (L.ibl_params.x < 0.004) return vec3(0.0);
     const vec3 up = vec3(0.0, 1.0, 0.0);
     vec3  V   = normalize(L.eye_pos.xyz - wp);
     float NoV = clamp(dot(up, V), 0.0, 1.0);
     vec3  R   = reflect(-V, up);
-    float rough = mix(0.7, 0.5, wetF);
+    // Cards lack individual leaf normals. Average the grazing response over
+    // a spread of orientations, or a whole wet hedge shines like one plane.
+    NoV = mix(NoV, 0.35 + 0.65 * NoV, leafWet);
+    float rough = mix(0.7, 0.5, wetF) + 0.14 * leafWet;
     vec3  pref  = textureLod(uSkySpec, R, rough * L.ibl_params.z).rgb;
     // Subtle when dry, glistens when wet; × canopy openness so inner/shaded leaves stay matte.
     return pref * EnvBRDFApprox(vec3(0.04), rough, NoV)
-         * (L.ibl_params.x * L.ibl_params.y * openness * (0.12 + 0.88 * wetF));
+         * (L.ibl_params.x * L.ibl_params.y * openness * (0.12 + 0.88 * wetF - 0.58 * leafWet));
 }
 
 // dynLightsFoliage → foliage_shadow.glsl (shared with the other foliage pass).
@@ -139,6 +142,7 @@ float shadeTier(float dist)
 // interpolating it computed a weighted average of three copies of one number.
 layout(location = 0) in vec2 vUV;
 layout(location = 1) flat in float vHemi;   // per-tree baked sky openness (c_scale+c_bias)
+layout(location = 5) flat in uint vTreeClass;
 layout(location = 2) in vec3 vWPos;
 // The probe field, sampled per VERTEX (tree.vert) and interpolated here. See
 // ddgi_field.glsl: per-fragment it cost this pass 2.2 -> 11.9 ms.
@@ -164,6 +168,9 @@ float sunShadow1(vec3 worldPos)
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) return 1.0;
     return (ndc.z - 0.0015 <= texture(uShadow, uv).r) ? 1.0 : 0.0;
 }
+
+#include "foliage_light.glsl"
+#include "bark_light.glsl"
 
 void main()
 {
@@ -229,7 +236,13 @@ void main()
 
     // SNOW frosting on the crown (Surface Field consumer, r_snow). Foliage has no
     // per-leaf normal -> treat as up; the canopy is sky-exposed.
+    float barkSun = 1.0;
+    float barkCavity = 1.0;
+    if (vTreeClass == 1u)
+        barkResponse(vWPos, vUV, diff.rgb, barkSun, barkCavity);
+
     float snow = TERMQ(T_SNOW, SC_SnowAmount(SC_Refine(SC_FOLIAGE, vec3(0.0, 1.0, 0.0)), vec3(0.0, 1.0, 0.0), 1.0) * clamp(L.sf_params.w, 0.0, 1.0), 0.0);
+    if (vTreeClass == 1u) snow *= 0.18;
     diff.rgb = mix(diff.rgb, vec3(0.90, 0.93, 0.97), snow);
 
     // Rebuilt here instead of interpolated: the vertex shader used to emit exactly
@@ -245,7 +258,8 @@ void main()
         float sunSh = TERMQ(T_SUN, (L.puddle_geo.w > 0.5) ? 1.0
                                  : (L.shadow_params.w > 0.5) ? vsmSunShadow(gl_FragCoord.xy * L.ao_params.xy)
                                                             : sunShadow1(vWPos), 1.0);
-        sunPart *= sunSh;
+        vec3 response = (vTreeClass == 2u) ? foliageSun(diff.rgb, vWPos, snow, 0.0) : vec3(barkSun);
+        sunPart *= sunSh * response;
     }
 
     // ---- Distance tier ----
@@ -341,8 +355,12 @@ void main()
 
     // Rain OR standing water — a fallen trunk lying in a river is soaked where it lies.
     float wetF  = max(clamp(L.rain_params.y, 0.0, 1.0), sw);
-    vec3  sheen = TERMQ(T_SHEEN, near_ ? canopySkySheen(vWPos, vHemi, wetF) * tier : vec3(0.0), vec3(0.0));   // sky specular sheen (r_ibl)
+    vec3  sheen = TERMQ(T_SHEEN, near_ ? canopySkySheen(vWPos, vHemi, wetF, vTreeClass == 1u ? 0.0 : wetF) * tier : vec3(0.0), vec3(0.0));   // sky specular sheen (r_ibl)
     vec3  dynl  = TERMQ(T_DYN,   near_ ? dynLightsFoliage(vWPos) * tier : vec3(0.0),   vec3(0.0));               // point/spot walk + 1-tap shadows
+    if (vTreeClass == 1u) {
+        ambient *= barkCavity;
+        sheen *= mix(0.28, 0.72, wetF) * barkCavity;
+    }
     vec3  col   = diff.rgb * (ambient + sunPart + dynl) + sheen;
     col *= 1.0 - 0.65 * sw;
 

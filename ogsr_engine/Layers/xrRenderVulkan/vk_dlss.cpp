@@ -8,6 +8,9 @@
 #include "stdafx.h"
 #include "vk_render_view.h"
 #include "vk_dlss.h"
+#include "vk_profiler.h"
+
+extern int ps_r_profiler;
 
 #if defined(__aarch64__)
 // NVIDIA ships NGX as a static lib for Windows and Linux x86_64 only. On arm64 (the Switch
@@ -52,6 +55,7 @@ u32 VramReserveMB() { return 0; }
 bool FeatureBlocked() { return false; }
 bool RayReconAvailable() { return false; }
 bool RayReconEnabled() { return false; }
+void ReleaseIdleRR() {}
 bool EnsureFeatureRR(VkCommandBuffer, u32, u32, u32, u32, u32) { return false; }
 bool EvaluateRR(VkCommandBuffer, const Img&, const Img&, const Img&, const Img&, const Img&, const Img&, u32, u32, bool) { return false; }
 bool NeuralRenderAvailable() { return false; }
@@ -81,8 +85,9 @@ extern u32 ps_r_dlss_quality;   // 0=DLAA 1=Quality 2=Balanced 3=Performance 4=U
 extern u32 ps_r_dlss_preset;    // model preset hint: 0=driver default, 6=F(CNN), 10=J, 11=K (transformer)
 extern int ps_r_dlss_exp;         // 1 = real exposure via 1x1 texture (default), 0 = NGX AutoExposure flag (old)
 extern int ps_r_dlss_avail;       // r_dlss_avail — this probe's answer, published for the OPTIONS SCREEN to gate its DLSS group on
+extern int ps_r_ssao_debug;
 extern int ps_r_dlss_rr;          // r_dlss_rr — Ray Reconstruction master toggle (overrides Super Resolution)
-extern u32 ps_r_dlss_rr_preset;   // r_dlss_rr_preset — RR model hint: 0=driver default, 4=D, 5=E (RR has its OWN preset enum)
+extern u32 ps_r_dlss_rr_preset;   // r_dlss_rr_preset — RR model hint: 0=driver default, 4=D, 5=E, 6=F (RR has its OWN preset enum)
 extern int ps_r_dlss_rr_avail;    // r_dlss_rr_avail — the RR capability probe's answer, published like r_dlss_avail
 extern int ps_r_dlss_nr;          // r_dlss_nr — Neural Rendering master toggle (overrides RR *and* Super Resolution)
 extern u32 ps_r_dlss_nr_featid;   // r_dlss_nr_featid — NGX feature ID to create; no public constant exists for this network
@@ -103,7 +108,7 @@ namespace {
     // Map r_dlss_quality → NGX perf/quality preset. Quality 0 = DLAA (native res AA).
     NVSDK_NGX_PerfQuality_Value PerfQualityForCvar()
     {
-        switch (ps_r_dlss_quality) {
+        switch (ps_r_dlss ? ps_r_dlss_quality : 0u) {
             case 1:  return NVSDK_NGX_PerfQuality_Value_MaxQuality;       // ~0.67x
             case 2:  return NVSDK_NGX_PerfQuality_Value_Balanced;         // ~0.58x
             case 3:  return NVSDK_NGX_PerfQuality_Value_MaxPerf;          // ~0.50x
@@ -141,7 +146,9 @@ namespace {
         if (message == nullptr) return;
         const long n = _InterlockedIncrement(&s_ngxLogSeen);
         const bool interesting = strstr(message, "DLSSNR") != nullptr
-                              || strstr(message, "Skip feature") != nullptr;
+                              || strstr(message, "Skip feature") != nullptr
+                              || strstr(message, "Using DRS Overridden Preset") != nullptr
+                              || strstr(message, "Using global override for DLSS-RR") != nullptr;
         if (n <= 150 || interesting) Msg("[NGX #%ld] %s", n, message);
     }
 }
@@ -153,7 +160,13 @@ bool FrameGenAvailable()  { return s_inited && s_fgAvail; }
 // It read s_srAvail alone, which quietly made Ray Reconstruction depend on SR being
 // available. Harmless on real hardware (any GPU with RR has SR) but a false
 // coupling — the kind that becomes a mystery on the day it finally bites.
-bool Enabled()            { return s_inited && ps_r_dlss != 0 && (s_srAvail || (s_rrAvail && ps_r_dlss_rr != 0)); }
+bool Enabled()
+{
+    // In an RR session the diagnostic view must show the actual AO history.
+    // Suppress SR here so projection jitter, evaluation and composite agree.
+    if (ps_r_ssao_debug && VK::RRGuide::Requested()) return false;
+    return (s_inited && ps_r_dlss && s_srAvail) || RayReconEnabled();
+}
 
 bool Init()
 {
@@ -667,7 +680,7 @@ void GetRenderExtent(u32 displayW, u32 displayH, u32& outW, u32& outH)
     // asks NGX for the same optimal dims. Gating on SR alone left an RR-only card
     // rendering at native while RR was built for an upscale it never got.
     if (!s_inited || !(s_srAvail || s_rrAvail) || displayW == 0 || displayH == 0) return;
-    if (ps_r_dlss_quality == 0) { s_reDispW = displayW; s_reDispH = displayH; s_reQual = 0; s_reRenderW = displayW; s_reRenderH = displayH; return; }
+    if (!ps_r_dlss || ps_r_dlss_quality == 0) { s_reDispW = displayW; s_reDispH = displayH; s_reQual = 0; s_reRenderW = displayW; s_reRenderH = displayH; return; }
 
     if (displayW == s_reDispW && displayH == s_reDispH && ps_r_dlss_quality == s_reQual) {
         outW = s_reRenderW; outH = s_reRenderH; return;   // cached
@@ -695,7 +708,7 @@ bool Upscaling()
     // whichever feature is actually going to run, and RR is a route of its own
     // (same quality presets, same optimal render dims). Reading s_srAvail here was
     // the same false SR↔RR coupling the comment on Enabled() describes.
-    return Enabled() && ps_r_dlss_quality != 0;
+    return ps_r_dlss && Enabled() && ps_r_dlss_quality != 0;
 }
 
 // ============================================================================
@@ -710,7 +723,7 @@ bool RayReconEnabled()
     // albedo/normal/roughness is not "RR with a small artefact" — it is a network
     // told that every texture detail is lighting noise, and it mushes accordingly.
     // If the guide G-buffer failed to allocate we stay on Super Resolution.
-    return s_inited && s_rrAvail && ps_r_dlss != 0 && ps_r_dlss_rr != 0 && VK::RRGuide::Ready();
+    return VK::RRGuide::Ready() && VK::RRGuide::Wanted();
 }
 
 bool NeuralRenderAvailable() { return s_inited && s_nrAvail; }
@@ -779,6 +792,11 @@ namespace {
     }
 }
 
+void ReleaseIdleRR()
+{
+    if (s_featureRR) ReleaseFeatureRR();
+}
+
 bool EnsureFeatureRR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW, u32 displayH, u32 inputsGen)
 {
     if (!s_inited || !s_rrAvail) return false;
@@ -813,9 +831,7 @@ bool EnsureFeatureRR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
         }
     }
 
-    // ⚠RR has its OWN preset enum and its own parameter keys — r_dlss_preset (K=11,
-    // the SR transformer) is meaningless here. Only D (4) and E (5) are real models;
-    // everything else in the enum is documented as "reverts to default behavior".
+    // RR has its own preset keys. NGX can override the requested model.
     {
         const u32 p = ps_r_dlss_rr_preset;
         NVSDK_NGX_Parameter_SetUI(s_paramsRR, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,             p);
@@ -870,9 +886,10 @@ bool EnsureFeatureRR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
     }
     s_slShadow = false;
     Msg("[VK RR] Ray Reconstruction feature created: render %ux%u -> display %ux%u (%s), "
-        "jitter phases %u, preset %u, guides gen %u",
+        "jitter phases %u, preset hint %u, guides gen %u, policy %d, SR %u, quality %u",
         renderW, renderH, displayW, displayH,
-        (renderW == displayW) ? "DLAA" : "upscale", s_jitterCount, ps_r_dlss_rr_preset, guideGen);
+        (renderW == displayW) ? "DLAA" : "upscale", s_jitterCount, ps_r_dlss_rr_preset, guideGen,
+        ps_r_dlss_rr, ps_r_dlss, ps_r_dlss ? ps_r_dlss_quality : 0u);
     return true;
 }
 
@@ -946,7 +963,10 @@ bool EvaluateRR(VkCommandBuffer cmd, const VK::Dlss::Img& color, const VK::Dlss:
     // froze while the camera kept moving.
     ep.InFrameTimeDeltaInMsec = RV().fTimeDeltaRealMS;
 
+    const bool profile = ps_r_profiler >= 2;
+    const int zone = profile ? VK::Prof::ZoneBegin(cmd, "DLSS/RREval") : -1;
     NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSSD_EXT(cmd, s_featureRR, s_paramsRR, &ep);
+    if (profile) VK::Prof::ZoneEnd(cmd, zone);
     if (NVSDK_NGX_FAILED(r)) { NoteEvalFailure("VK RR", (unsigned)r); return false; }
     return true;
 }
@@ -1492,7 +1512,10 @@ bool Evaluate(VkCommandBuffer cmd, const VK::Dlss::Img& color, const VK::Dlss::I
     // Real wall time the motion vectors span — see the note in EvaluateRR.
     ep.InFrameTimeDeltaInMsec = RV().fTimeDeltaRealMS;
 
+    const bool profile = ps_r_profiler >= 2;
+    const int zone = profile ? VK::Prof::ZoneBegin(cmd, "DLSS/SREval") : -1;
     NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, s_feature, s_params, &ep);
+    if (profile) VK::Prof::ZoneEnd(cmd, zone);
     if (NVSDK_NGX_FAILED(r)) { NoteEvalFailure("VK DLSS", (unsigned)r); return false; }
     // Inputs stay GENERAL and the output stays GENERAL — the caller restores every
     // one of them to the layout the rest of the frame needs (layout contract above).

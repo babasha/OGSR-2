@@ -19,11 +19,11 @@
 //      lists each leaf with its index buffer. The BLAS is built straight over
 //      that pool and those indices — the triangles a ray hits are byte-for-byte
 //      the ones the raster draws, with no second copy and no re-skinning.
-//    * ONE BLAS, one geometry per leaf, rebuilt every frame (PREFER_FAST_BUILD —
-//      a refit would need a stable topology and the visible set changes).
+//    * ONE BLAS per frame slot, one geometry per leaf. Refit when the
+//      ordered index streams match, otherwise rebuild from the pool.
 //    * ITS OWN TLAS: the static bubble's two instances (opaque 0x01 / cutout
 //      0x02, exactly as vk_rt_scene wrote them) plus the dynamic one under mask
-//      0x04. Consumers opt in by mask — RTAO traces 0x05; the GI rays keep
+//      0x04. Consumers opt in by mask — RTAO traces 0x05 or 0x07; the GI rays keep
 //      tracing the static TLAS and never pay for this.
 //
 //  Per frame-in-flight slot resources: the pool region a BLAS reads belongs to
@@ -40,6 +40,8 @@ namespace VK { namespace RTDyn {
 // r_rt_dyn on, RTAO on, pre-skinning on, ray query supported. Read by the
 // PreSkin pass to decide whether every leaf has to go through the pool.
 bool Wanted();
+// Immutable mesh indices may be uploaded at a recycled GPU address.
+void InvalidateIndexCache();
 
 // Per frame, OUTSIDE a render pass, after the PreSkin pass and before the first
 // consumer (RTAO). Records the BLAS + TLAS builds on `cmd`; a frame with no

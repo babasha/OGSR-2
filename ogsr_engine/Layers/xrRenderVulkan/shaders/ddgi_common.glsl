@@ -450,7 +450,9 @@ vec2 ddgiTileUV(int slotIdx, vec3 dir, int n, vec2 atlasSize)
 //                      irradiance-volume-with-leaks: a probe on the far side of a
 //                      wall reports a mean distance much shorter than the distance
 //                      to the shaded point, and gets weighted out.
-vec3 ddgiSampleCascade(int c, vec3 P, vec3 N, vec3 V)
+// Keep the receiver bias and probe weights fixed when RTAO steers the
+// irradiance lookup. A changing bent normal must not move P across a wall.
+vec3 ddgiSampleCascade(int c, vec3 P, vec3 N, vec3 V, vec3 irradianceN)
 {
     const float s = ddgiSpacing(c);
 
@@ -557,7 +559,7 @@ vec3 ddgiSampleCascade(int c, vec3 P, vec3 N, vec3 V)
             w *= t.x * t.y * t.z;
         }
 
-        sumIrr += DDGI_TEX(ddgiIrrTex, ddgiTileUV(slot, N, DDGI_IRR_N, irrSize)).rgb * w;
+        sumIrr += DDGI_TEX(ddgiIrrTex, ddgiTileUV(slot, irradianceN, DDGI_IRR_N, irrSize)).rgb * w;
         sumW   += w;
     }
 
@@ -593,15 +595,15 @@ vec3 ddgiSampleCascade(int c, vec3 P, vec3 N, vec3 V)
 // switch prints a ring on the ground centred on the player and moving with them —
 // the most distracting artefact a camera-centred structure can produce. Only points
 // inside a two-cell shell pay for the second lookup; everything else takes one.
-vec3 ddgiSampleIrradiance(vec3 P, vec3 N, vec3 V)
+vec3 ddgiSampleIrradiance(vec3 P, vec3 N, vec3 V, vec3 irradianceN)
 {
     const int nc = ddgi.casc.x;
     for (int c = 0; c < nc; ++c) {
         const float f = ddgiCascadeFade(P, c);
         if (f <= 0.0) continue;
-        const vec3 fine = ddgiSampleCascade(c, P, N, V);
+        const vec3 fine = ddgiSampleCascade(c, P, N, V, irradianceN);
         if (f >= 0.999 || c + 1 >= nc) return fine;
-        vec3 coarse = ddgiSampleCascade(c + 1, P, N, V);
+        vec3 coarse = ddgiSampleCascade(c + 1, P, N, V, irradianceN);
         // r_ddgi_edge_clamp (edge.x): cap the coarse cascade's energy at k x the
         // fine one's before the mix. The fine cascade COVERS this point (f > 0) and
         // its answer is post-conf-gate, so "fine is dark" is a verdict, not missing
@@ -618,6 +620,11 @@ vec3 ddgiSampleIrradiance(vec3 P, vec3 N, vec3 V)
         return mix(coarse, fine, f);
     }
     return vec3(0.0);
+}
+
+vec3 ddgiSampleIrradiance(vec3 P, vec3 N, vec3 V)
+{
+    return ddgiSampleIrradiance(P, N, V, N);
 }
 #endif  // DDGI_SAMPLE
 

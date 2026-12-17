@@ -1,4 +1,15 @@
-#version 450
+#version 460
+#ifdef RR_PUDDLES
+#define RT_REFLECTIONS
+#endif
+#ifdef RT_REFLECTIONS
+#extension GL_EXT_ray_query : require
+#ifndef RT_SCALAR
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 #include "wet_common.glsl"   // vHash/vNoise/puddlesMaskProc/rippleLayer/rainRipples
 #include "froxel.glsl"        // exp-Z slice <-> view-Z mapping (shared with vol_inject + particle probe)
@@ -35,7 +46,10 @@ layout(set = 0, binding = 6) uniform sampler2D uResolved;// RESOLVED base colour
 // This used to be a hand-copied 29-field PREFIX of that UBO. A prefix only stays
 // correct while every new field is appended at the TAIL; one insertion in the
 // middle of light_ubo.glsl would have shifted everything here with no diagnostic.
-#include "light_ubo.glsl"     // Lighting UBO (set 1 b0) + the set-1 samplers
+#include "light_ubo.glsl"
+#ifdef RT_REFLECTIONS
+#include "rt_reflections.glsl"
+#endif
 layout(set = 1, binding = 14) uniform sampler2D uVsmMask; // VSM screen mask (B = dyn-atlas occlusion, r_vsm_debug_dyn overlay)
 
 layout(push_constant) uniform PC {
@@ -84,6 +98,11 @@ float puddleCoverage(vec3 wp)
 }
 
 // Binary rain-map visibility (single tap — only gates the puddle mirror).
+float rainVisB(vec3 wp);
+#ifdef RT_REFLECTIONS
+float rainVis(vec3 wp) { return rainVisB(wp); }
+#include "surface_field.glsl"
+#endif
 float rainVisB(vec3 wp)
 {
     vec3 n = (L.rain_vp * vec4(wp, 1.0)).xyz;
@@ -96,6 +115,16 @@ float rainVisB(vec3 wp)
 
 void main()
 {
+#ifdef RR_PUDDLES
+    // At render resolution, before NGX and before any post-processing.
+    // Only the depth and original HDR mip 0 are bound in set 0. The meter
+    // has not generated mips yet, so estimate the water tint from adaptation.
+    vec2 uv = gl_FragCoord.xy / vec2(textureSize(uResolved, 0));
+    vec2 sceneUV = uv;
+    float exposure = 1.0;
+    float avgLum = pc.p0.z / max(pc.p5.x, 0.001);
+    vec3 c = texelFetch(uResolved, ivec2(gl_FragCoord.xy), 0).rgb;
+#else
     // 1. Auto-exposure. The CPU passes a TEMPORALLY-SMOOTHED exposure in p5.x
     //    (eye adaptation — eases toward the metered target so the image doesn't
     //    darken/brighten instantly as the camera tilts sky↔ground). p5.x <= 0 on
@@ -165,6 +194,8 @@ void main()
     // near no-op: Reinhard's 1/(1+x)^2 slope crushed the unsharp delta before it
     // reached the screen. See the display-referred block after gamma below.)
 
+#endif
+#ifndef PUDDLES_RESOLVED
     // ---- Water: volumetric depth (murk + refraction) + SSR surface mirror ----
     // The flow sim gives a per-column water DEPTH. The deeper the water the more
     // it absorbs/scatters (Beer-Lambert) → a murky bottom that reads as DEEP
@@ -191,13 +222,138 @@ void main()
             float viewDownY = normalize(wp - L.eye_pos.xyz).y;   // < 0 = looking down
             float upface = smoothstep(0.72, 0.85, abs(Ng.y)) * step(viewDownY, 0.0);
 
+#ifdef RT_REFLECTIONS
+            // Retained rainwater follows the engine's soak/dry accumulator.
+            // The flow simulation, when enabled, owns the actual water depth.
+            if (upface > 0.001 && zview < 38.0 && rainVisB(wp) > 0.0) {
+                vec3 V = normalize(L.eye_pos.xyz-wp);
+                float basin = SF_Concavity(wp) * clamp(L.puddle_geo.x,0.0,1.0);
+                float soak = clamp(wet,0.0,1.0);
+                float wd = simOn ? waterDepthAt(wp) : 0.0;
+                // Short vertical lookup associates the resolved pixel with the
+                // renderer's material table without storing IDs in HDR alpha.
+                float mat = 0.0;
+                vec4 substrate = vec4(0.40,0.24,0.045,1.0);
+                if (zview<28.0 && (soak>0.03 || wd>0.001))
+                    mat=groundType(wp,substrate);
+                // x pore absorption, y roughness, z wet sheen.
+                float nearMaterial=1.0-smoothstep(20.0,28.0,zview);
+                vec3 response = mix(vec3(0.40,0.24,0.045),substrate.xyz,nearMaterial);
+                if (mat==1.0) response=vec3(0.72,0.38,0.022); // soil
+                if (mat==2.0) response=vec3(0.22,0.19,0.060); // asphalt
+                if (mat==3.0) response=vec3(0.50,0.27,0.040); // concrete
+                if (mat==4.0) response=vec3(0.04,0.10,0.085); // metal
+                if (mat==5.0) response=vec3(0.83,0.45,0.012); // vegetation
+                if (mat>0.0) response=mix(vec3(0.40,0.24,0.045),response,nearMaterial);
+                float fill=mix(1.0,mat==5.0 ? 0.0 : substrate.w,nearMaterial);
+                float retained = pow(soak, mix(1.0+response.x,0.55,basin));
+                // Simulation already supplies the depth. Sloped and dry
+                // fragments still get the wet film but need no hollow noise.
+                if (!simOn && L.pom_params7.x>=0.5 && abs(Ng.y)>0.84 && fill>0.0 && retained>0.0) {
+                    float mask = puddlesMaskProc(wp.xz,clamp(mix(soak,sqrt(soak),basin)*L.pom_params7.y*1.5,0.0,1.0),L.pom_params7.w);
+                    float slope = smoothstep(0.84,0.985,abs(Ng.y));
+                    // Isolated spikes in the rain depth map are not puddles. Require
+                    // some neighbourhood coverage even in a wheel rut.
+                    float catchment = smoothstep(0.30,0.74,vNoise(wp.xz*0.63+vec2(13.4,7.8)));
+                    float hollow = max(mask, basin*catchment*clamp(L.pom_params7.y*1.5,0.0,1.0));
+                    float height = retained*hollow*fill - (0.12+0.19*response.x)*(1.0-0.7*basin);
+                    // Compare opposite banks at rut scale. Reject a crest when
+                    // both sides drain downhill, not just a road on a gradient.
+                    if (height>0.002/0.038) {
+                        vec3 x=vec3(0.78,0,0), z=vec3(0,0,0.78);
+                        float center=SF_HeightAt(wp);
+                        vec2 plus=vec2(SF_HeightAt(wp+x),SF_HeightAt(wp+z));
+                        vec2 minus=vec2(SF_HeightAt(wp-x),SF_HeightAt(wp-z));
+                        vec2 crown=center-max(plus,minus);
+                        float ridge=smoothstep(0.012,0.065,max(crown.x,crown.y));
+                        // Smooth drainage over several terrain triangles, so
+                        // standing water cannot end on a triangle diagonal.
+                        vec2 gradient=(plus-minus)/1.56;
+                        float grade=length(gradient);
+                        slope=(1.0-smoothstep(0.06,0.24,grade))*smoothstep(0.78,0.92,abs(Ng.y));
+                        float breakup=vNoise(wp.xz*3.1+vec2(7.2,2.7));
+                        height=max(0.0,height-0.18*breakup)*(1.0-ridge);
+                    }
+                    wd = 0.038*max(height,0.0)*slope;
+                }
+                float pool = smoothstep(0.002,0.016,wd);
+                float edge = upface*(1.0-smoothstep(30.0,38.0,zview));
+                float film = retained*edge*(1.0-pool);
+                float grazing = 1.0-clamp(V.y,0.0,1.0);
+                // Damp material has diffuse darkening and a broad sky sheen only.
+                c *= 1.0-film*response.x*mix(0.105,0.035,mat<0.0 ? nearMaterial : 0.0);
+                c += L.hemi_color.rgb*exposure*response.z*film*grazing*grazing;
+                if (pool>0.001) {
+                    float nearFade=1.0-smoothstep(7.0,19.0,zview);
+                    float rain=clamp(L.rain_params.x,0.0,1.0);
+                    vec2 waves=windSlope(wp.xz,L.sky_params.w,zview);
+                    if (rain>0.005 && nearFade>0.0) {
+                        waves += rainRipples(wp.xz,L.sky_params.w)*0.10*rain*nearFade;
+                        waves += rippleLayer(wp.xz*2.7+3.4,L.sky_params.w*1.9)*0.045*rain*nearFade;
+                    }
+#ifdef RR_PUDDLES
+                    // A grazing pixel spans several centimetres along the ground.
+                    // Fade subpixel waves before they turn into unstable ray hits.
+                    float footprint = 2.0 * length(L.cam_topT.xyz) * zview /
+                        (float(textureSize(uDepth, 0).y) * max(V.y, 0.04));
+                    waves *= 1.0 - 0.85 * smoothstep(0.025, 0.13, footprint);
+#endif
+                    waves *= pool;
+                    vec3 Nw=normalize(vec3(waves.x,1.0,waves.y));
+                    vec3 R=reflect(-V,Nw);
+                    float path=min(wd/max(V.y,0.08),5.0);
+                    float extinction=simOn ? max(L.pom_params6.y,0.01) : 0.9+response.x*2.0;
+                    float murk=1.0-exp(-path*extinction);
+                    vec3 tint=mix(vec3(0.055,0.085,0.083),vec3(0.12,0.083,0.045),response.x);
+                    vec3 body=tint*(0.25+0.75*avgLum*exposure);
+                    vec2 offset=waves*min(path,0.5)*(simOn ? L.pom_params6.z : 0.055);
+                    vec3 bed=textureLod(uResolved,clamp(sceneUV+offset,vec2(0),vec2(1)),0.0).rgb*exposure;
+                    c=mix(c,mix(mix(c,bed,0.45),body,murk),pool*edge);
+                    float rough=mix(response.y,0.075,smoothstep(0.01,0.075,wd))+rain*0.06;
+                    float fres=0.02+0.98*pow(1.0-clamp(dot(V,Nw),0.0,1.0),5.0);
+                    float k=clamp(edge*pool*fres*(0.78-rough*0.42)*L.rain_params.w,0.0,0.85);
+                    float blend=k*smoothstep(0.012,0.035,k)*(1.0-0.28*response.x);
+                    if (blend>0.0 && R.y>0.005) {
+                        vec3 lamps;
+                        vec4 scene=reflectedScene(wp+vec3(0,wd,0),R,rough,uDepth,uResolved,true,blend,lamps);
+                        float mip=2.0+rough*5.0;
+                        vec3 sky=mix(textureLod(uSky0,R,mip).rgb,textureLod(uSky1,R,mip).rgb,
+                                     clamp(L.sky_params.x,0.0,1.0));
+                        sky=mix(L.fog_color.rgb,sky,0.55+0.4*smoothstep(0.0,0.6,R.y));
+                        vec3 reflected=mix(sky,scene.rgb,scene.a);
+#if defined(RR_PUDDLES) && !defined(RT_SCALAR)
+                        // Prefilter the reflected lobe only. Keep the bed, shoreline
+                        // opacity and direct lamp highlights at the original pixel.
+                        // Ballot before reading divergent lanes at pool silhouettes.
+                        if (reflectionTier() >= 3) {
+                            uvec4 activeLanes = subgroupBallot(true);
+                            uint base = gl_SubgroupInvocationID & ~3u;
+                            vec3 sum = vec3(0.0);
+                            float total = 0.0;
+                            vec4 sampleValue = vec4(reflected, zview);
+                            for (uint i=0u; i<4u; ++i) {
+                                vec4 tap = quadSample(sampleValue,i);
+                                if (!subgroupBallotBitExtract(activeLanes,base+i)) continue;
+                                float weight = 1.0-smoothstep(0.035,0.15,abs(tap.a-zview));
+                                sum += tap.rgb * weight;
+                                total += weight;
+                            }
+                            float blur = smoothstep(0.06,0.25,rough);
+                            reflected = mix(reflected,sum/max(total,1.0),0.82*blur);
+                        }
+#endif
+                        c=mix(c,(reflected+lamps)*exposure,blend);
+                    }
+                }
+            }
+#else
             float wd  = simOn ? waterDepthAt(wp) : 0.0;
             // Real-dip placement (not the old procedural sine mask) → the SSR mirror
             // only fires in actual depressions, so flat wet ground is NOT a lake.
             float pud = simOn ? smoothstep(0.04, 0.12, wd) : puddleCoverage(wp);
 
-            float ripFade = smoothstep(18.0, 8.0, zview)
-                          * clamp(L.rain_params.x * 1.5 + 0.1, 0.0, 1.0);
+            float ripFade = (1.0 - smoothstep(8.0, 18.0, zview))
+                          * clamp(L.rain_params.x, 0.0, 1.0);
             vec2 rip = rainRipples(wp.xz, L.sky_params.w * 0.6) * (0.3 * ripFade);
             vec3 Nw  = normalize(vec3(rip.x, 1.0, rip.y));
             vec3 V   = normalize(L.eye_pos.xyz - wp);
@@ -257,9 +413,16 @@ void main()
                     }
                 }
             }
+#endif
         }
     }
 
+#endif
+#ifdef RR_PUDDLES
+    // No exposure, gamma, lens effects, dithering or sharpening in the
+    // reconstruction input. Keep non-finite highlights out of its history.
+    outColor = vec4(mix(clamp(c,vec3(0.0),vec3(64512.0)), vec3(0.0), isnan(c)), 1.0);
+#else
     // Lens raindrops: screen-space droplets "on the camera", each a tiny lens that
     // REFRACTS the scene (magnify toward the drop centre) + a bright rim, sliding
     // DOWN over time. Density/size scale with rain intensity. (SSFX hud_raindrops.)
@@ -417,6 +580,17 @@ void main()
     // ADDED to the graded pixel — sharpening in HDR was crushed by the tonemap's
     // 1/(1+x)^2 slope. Low-frequency terms (fog/bloom/CDL) cancel out of the delta.
     // Clamped to the tap neighbourhood min/max so edges sharpen without ringing.
+    // Gentle display-referred contrast. Use one luminance curve for all
+    // channels to preserve hue and the existing user colour controls.
+    float y = clamp(dot(c, LUM), 0.0, 1.0);
+    float contrast = 1.0 + 0.24 * (1.0 - y) * (y - 0.42);
+    float vibrance = 1.0 + 0.055 * (1.0 - smoothstep(0.25, 0.7,
+                     max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b))));
+    c = max(vec3(0.0), (y + (c - y) * vibrance) * contrast);
+    // Roll bright channels into white instead of hard clipping them.
+    vec3 high = max(c - 0.86, vec3(0.0));
+    c = min(c, vec3(0.86)) + high / (1.0 + high * 2.8);
+
     float sharpAmt = pc.p6.z;
     bool  casHeat  = (dbgMode > 0.5 && dbgMode < 1.5);   // r_dlss_debug 1
     if (casHeat) sharpAmt = max(sharpAmt, 0.3);          // heatmap shows even at sharp 0
@@ -482,4 +656,5 @@ void main()
     }
 
     outColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+#endif
 }

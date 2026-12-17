@@ -75,7 +75,7 @@ float specOcclusion(vec3 bentN, vec3 R, float ao)
 vec3 applyWetnessCore(inout vec3 albedo, vec3 wp, vec3 N, float wetK, float pud, float sunMask, vec3 bentN, float ao)
 {
     // DARKEN: FULL in deep puddles (pud^2 -> body fills AFTER the shine), ~NONE open.
-    albedo *= 1.0 - L.rain_params.z * wetK * mix(0.05, 1.0, pud * pud);
+    albedo *= 1.0 - L.rain_params.z * wetK * mix(0.26, 0.78, pud);
 
     vec3  toEye    = L.eye_pos.xyz - wp;
     float dist     = length(toEye);
@@ -86,12 +86,12 @@ vec3 applyWetnessCore(inout vec3 albedo, vec3 wp, vec3 N, float wetK, float pud,
     // keeps its own tight fade (18->8 m), so the extra range costs one cube tap on
     // wet pixels, not the expensive part.
     float wetFar   = max(L.puddle_geo.y, 20.0);
-    float reflFade = smoothstep(wetFar, wetFar * 0.5, dist);
+    float reflFade = 1.0 - smoothstep(wetFar * 0.5, wetFar, dist);
     if (wetK * reflFade < 0.004) return vec3(0.0);
 
     float t = L.sky_params.w;
     // Ripples ONLY in puddles (still ground off-puddle).
-    float ripFade = smoothstep(18.0, 8.0, dist) * clamp(L.rain_params.x * 1.5 + 0.1, 0.0, 1.0)
+    float ripFade = (1.0 - smoothstep(8.0, 18.0, dist)) * clamp(L.rain_params.x, 0.0, 1.0)
                   * smoothstep(0.05, 0.35, pud);
     vec2  vel   = (L.pom_params6.x > 0.5) ? simFlow(wp) : vec2(0.0);
     float velMS = length(vel) * 150.0;
@@ -108,11 +108,11 @@ vec3 applyWetnessCore(inout vec3 albedo, vec3 wp, vec3 N, float wetK, float pud,
     bool  strict = L.pom_params7.x > 1.5;
     // Puddle = flat water mirror (flatten normal toward up).
     float flat_w = strict ? clamp(pud * pud * 2.0, 0.0, 1.0) : clamp(pud * pud, 0.0, 1.0);
-    vec3  Nbase = mix(N, vec3(0.0, 1.0, 0.0), flat_w);
+    vec3  Nbase = normalize(mix(N, vec3(0.0, 1.0, 0.0), flat_w));
     vec3  Nr = Nbase;
     float crest = 0.0;
     if (ripFade > 0.01) {
-        float rainAmp = 0.40 + 0.40 * clamp(L.rain_params.x, 0.0, 1.0);
+        float rainAmp = 0.055 + 0.075 * clamp(L.rain_params.x, 0.0, 1.0);
         vec2 rip = rainRipples(wp.xz - scrl, t * 0.7) * (rainAmp * ripFade);
         if (velMS > 0.1)
             rip += rainRipples(wp.xz * 1.6 - scrl * 1.6, t * 0.9) * (clamp(velMS * 0.12, 0.0, 0.5) * ripFade);
@@ -123,37 +123,16 @@ vec3 applyWetnessCore(inout vec3 albedo, vec3 wp, vec3 N, float wetK, float pud,
     vec3 R = reflect(-V, Nr);
     float fres = pow(1.0 - clamp(dot(V, Nr), 0.0, 1.0), 3.0);
     float xf = clamp(L.sky_params.x, 0.0, 1.0);
-    // Sharp sky in puddles (LOD0); blurred off-puddle (where reflK ~ 0 anyway).
-    float reflLod = mix(5.0, 0.0, pud);
-    vec3 sky = textureLod(uSky0, R, reflLod).rgb;
-    if (xf > 0.01) sky = mix(sky, textureLod(uSky1, R, reflLod).rgb, xf);
-    // TINT. Strict = SSFX G_PUDDLES_TINT (0.66,0.63,0.6), lerped LINEARLY by coverage
-    // — a neutral darkening that shows from the first hint of a pool. Ours is a cool
-    // water body that fills at pud^2 ("shine first, then the body").
-    albedo = strict ? mix(albedo, albedo * vec3(0.66, 0.63, 0.60), clamp(pud, 0.0, 1.0))
-                    : mix(albedo, albedo * vec3(0.34, 0.40, 0.46) * (1.0 - 0.25 * pud), pud * pud);
-    // REFLECTION. Strict follows SSFX's gbuffer gloss: G = max(G, pud*0.4) plus the
-    // global G_PUDDLES_TERRAIN_EXTRA_WETNESS (saturate(wet*2)*0.15) that makes ALL
-    // rained-on ground faintly glossy, not just the pools. In a DEFERRED renderer
-    // that gloss is a hard specular lobe; ours was scaled down TWICE on the way out
-    // (a 0.35 fresnel floor AND r_wet_refl 0.6), so at coverage 0.5 the puddle showed
-    // about 7% of the sky and read as a transparent film. Strict reflects at SSFX
-    // scale: floor 0.55, and r_wet_refl re-centred on 1.0 so the knob still tunes
-    // taste without halving the effect by default.
-    // ⚠ POOL and SHEEN are DIFFERENT TERMS - merging them turned the whole ground
-    // into a mirror. SSFX's 0.4 / 0.15 are GLOSS values feeding a specular BRDF: a
-    // 0.15 lobe is a sheen that shows at grazing angles and around highlights. We
-    // multiply by a full sky cube, where 0.15 means "15% mirror, head-on included",
-    // so giving the SUM a 0.55 floor lit every wet texel on the level. Standing water
-    // does mirror when you look straight down, so the POOL keeps the floor; wet
-    // ground that is merely damp gets fresnel-ONLY, which is how wet asphalt actually
-    // behaves - dark underfoot, shining as it turns away from you.
-    float pudRefl   = min(pud, 1.0) * 0.4 * (0.55 + 0.45 * fres);
-    float sheenRefl = clamp(wetK * 2.0, 0.0, 1.0) * 0.10 * fres;
-    float reflScale = reflFade * clamp(L.rain_params.w * 1.6, 0.0, 2.0);
-    float puddleK = strict
-        ? (pudRefl + sheenRefl) * reflScale
-        : wetK * pud * (0.45 + 0.55 * fres) * reflFade * clamp(L.rain_params.w, 0.0, 2.0);
+    // Broad environment light on the wet substrate. Only the reflection
+    // composite resolves silhouettes. Preserve the colour of the road below.
+    float pool = smoothstep(0.12,0.88,pud);
+    float reflLod = mix(5.0,2.5,pool);
+    vec3 sky = textureLod(uSky0,R,reflLod).rgb;
+    if (xf>0.01) sky = mix(sky,textureLod(uSky1,R,reflLod).rgb,xf);
+    float fresnel = 0.02 + 0.98 * pow(1.0-clamp(dot(V,Nr),0.0,1.0),5.0);
+    float reflScale = wetK*reflFade*clamp(L.rain_params.w,0.0,1.5);
+    float pudRefl = pool * fresnel * (strict ? 0.52 : 0.38);
+    float puddleK = (pudRefl + 0.032*fres*(1.0-pool))*reflScale;
     // SUN GLINT (SSFX specular_phong) - ripples shatter it to sparkles.
     vec3  Ld    = normalize(-L.sun_dir.xyz);
     vec3  Hh    = normalize(Ld + V);
@@ -165,12 +144,7 @@ vec3 applyWetnessCore(inout vec3 albedo, vec3 wp, vec3 N, float wetK, float pud,
     // ONLY to the ENV sky reflection — sun glint / foam / ripple crests have their
     // own visibility (sun shadow), so leave them untouched.
     float specOcc = (L.pom_params6.w > 0.0) ? mix(1.0, specOcclusion(bentN, R, ao), L.pom_params6.w) : 1.0;
-    // ENERGY (strict): what the WATER mirrors away is not also seen through it, so
-    // the reflection replaces the bottom instead of being laid over it — that is what
-    // stops a puddle reading as clean glass on dirt. Driven by the POOL term only:
-    // damp ground has no body to hide, and attenuating it by the sheen was part of
-    // what made the whole terrain look flooded.
-    if (strict) albedo *= 1.0 - clamp(pudRefl * reflScale * specOcc, 0.0, 0.85);
+    albedo *= 1.0 - clamp(pudRefl * reflScale * specOcc, 0.0, 0.65);
     return sky * (puddleK * specOcc) + L.sun_color.rgb * (glint * 3.0) + vec3(foam) + crestCol;
 }
 
@@ -226,7 +200,7 @@ vec3 applyWetness(inout vec3 albedo, vec3 wp, vec3 N, float sunMask, vec3 bentN,
 // world_terrain: pud arrives from the caller's per-pixel sssPuddle. Terrain's
 // wetK has NO down-facing smoothstep and pud is gated by upness here - matches
 // the pre-refactor terrain applyWetness exactly.
-vec3 applyWetnessTerrain(inout vec3 albedo, vec3 wp, vec3 N, float pudIn, float sunMask, vec3 bentN, float ao)
+vec3 applyWetnessTerrain(inout vec3 albedo, vec3 wp, vec3 N, float pudIn, float sunMask, vec3 bentN, float ao, float absorption, float roughness)
 {
     float wet   = L.rain_params.y;
     float shore = shoreWet(wp);
@@ -240,7 +214,17 @@ vec3 applyWetnessTerrain(inout vec3 albedo, vec3 wp, vec3 N, float pudIn, float 
     if (shoreWetDebug()) { albedo = vec3(shore, shore * 0.3, 0.0); return vec3(0.0); }
     albedo *= 1.0 - 0.55 * shore;          // soaked is DARK — see applyWetness
     float pud  = clamp(pudIn, 0.0, 1.0) * upness;
-    vec3  lit  = applyWetnessCore(albedo, wp, N, wetK, pud, sunMask, bentN, ao);
+    // Diffuse darkening starts before standing water. Keep the weather
+    // curve separate from visibility so sheltered ground stays sheltered.
+    float rain = clamp(L.rain_params.y,0.0,1.0);
+    float soak = wet * (2.0-rain);
+    float density = absorption * max(L.rain_params.z,0.0);
+    // Keep a diffuse floor at high r_wet_darken. The shared core already
+    // darkens the bed beneath pools, so ease off there and at the shore.
+    float loss = min(0.68, density * soak) * (1.0-0.5*pud) * (1.0-shore);
+    albedo *= 1.0-loss;
+    vec3 filmN = mix(N,vec3(0,1,0),smoothstep(0.12,0.82,pud)*(1.0-0.45*roughness));
+    vec3 lit = applyWetnessCore(albedo,wp,normalize(filmN),wetK,pud,sunMask,bentN,ao);
     applyShoreFoam(albedo, wp, N);
     return lit;
 }

@@ -32,6 +32,7 @@ extern int   ps_r_rtao;            // master gate (also gates the RTAO pass itse
 extern float ps_r_rtao_range;      // half-extent of the camera bubble, metres
 extern int   ps_r_rtao_maxtris;    // hard cap on the soup (thousands of tris)
 extern int   ps_r_rtao_filter;     // drop `suppress_shadows` collision-only tris
+extern int ps_r_rt_reflections;
 extern int   ps_r_rtgi_debug;      // RT preview (vk_pass_rtgi) — also wants the bubble built
 extern int   ps_r_ddgi;            // probe volume (vk_ddgi) — likewise
 extern float ps_r_ddgi_light;      // the probe field IN THE LIGHTING — turning it up must build the bubble on its own
@@ -431,7 +432,7 @@ void OnLevelUnload()
 // never got it. `r_gather 1` then built no bubble, so DDGI::Enabled() stayed
 // false, so GatherPass::Enabled() stayed false — the feature read as "no visible
 // change" with every shader loaded and every init line printed.
-static bool RTWanted() { return ps_r_rtao != 0 || ps_r_rtgi_debug != 0 || ps_r_ddgi != 0 || ps_r_ddgi_light > 0.f
+static bool RTWanted() { return ps_r_rt_reflections != 0 || ps_r_rtao != 0 || ps_r_rtgi_debug != 0 || ps_r_ddgi != 0 || ps_r_ddgi_light > 0.f
                              || VK::GatherPass::Wanted() || VK::WRC::Wanted(); }
 
 bool                       Ready()      { return s_cur != ~0u && s_slot[s_cur].tris > 0 && RTWanted(); }
@@ -462,10 +463,11 @@ const ASFns& Fns()
     return f;
 }
 u32 ScratchAlign() { return s_scratchAlign; }
-u32 StaticInstances(VkAccelerationStructureInstanceKHR out[2])
+// Share descriptors between the static-only and combined (vk_rt_dyn) TLAS.
+// World-space BLASes use identity transforms. The custom index is the first
+// triangle in the flat attribute array shared by opaque and cutout geometry.
+static u32 FillStaticInstances(const Slot& s, VkAccelerationStructureInstanceKHR out[2])
 {
-    if (!Ready() || !pfnGetASAddr) return 0;
-    const Slot& s = s_slot[s_cur];
     const VkAccelerationStructureKHR as[2] = { s.blas, s.blasAT };
     const u32 firstTri[2] = { 0u, s.opaque };
     u32 n = 0;
@@ -479,11 +481,20 @@ u32 StaticInstances(VkAccelerationStructureInstanceKHR out[2])
         i.transform.matrix[0][0] = 1.f; i.transform.matrix[1][1] = 1.f; i.transform.matrix[2][2] = 1.f;
         i.instanceCustomIndex = firstTri[k] & 0xFFFFFF;
         i.mask  = (k == 0) ? 0x01u : 0x02u;
-        i.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        // Only opaque render meshes have reliable one-sided winding. Allow
+        // individual rays to cull their back faces. Other rays stay two-sided.
+        if (k != 0 || s.src != kSrcRender)
+            i.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         i.accelerationStructureReference = pfnGetASAddr(VulkanHW.m_Device, &ai);
         ++n;
     }
     return n;
+}
+
+u32 StaticInstances(VkAccelerationStructureInstanceKHR out[2])
+{
+    if (!Ready() || !pfnGetASAddr) return 0;
+    return FillStaticInstances(s_slot[s_cur], out);
 }
 
 const Fvector& Anchor()
@@ -820,36 +831,9 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
             VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
 
-        // Instances: identity transforms — the soup is already in world space. The
-        // ⭐custom index is the structure's FIRST TRIANGLE in that soup, which is
-        // how rt_shade.glsl gets back to one flat attribute array from two
-        // structures whose primitive indices both start at zero.
         {
             VkAccelerationStructureInstanceKHR inst[2] = {};
-            const VkAccelerationStructureKHR as[2] = { s.blas, s.blasAT };
-            const u32 firstTri[2] = { 0u, nOpaque };
-            u32 n = 0;
-            for (u32 k = 0; k < 2; ++k) {
-                if (as[k] == VK_NULL_HANDLE) continue;
-                VkAccelerationStructureDeviceAddressInfoKHR ai = {};
-                ai.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
-                ai.accelerationStructure = as[k];
-                inst[n].transform.matrix[0][0] = 1.f;
-                inst[n].transform.matrix[1][1] = 1.f;
-                inst[n].transform.matrix[2][2] = 1.f;
-                inst[n].instanceCustomIndex = firstTri[k] & 0xFFFFFF;
-                // ⭐The two structures are separately MASKABLE: 0x01 the opaque
-                // world, 0x02 the alpha-tested cutouts. With r_rt_src 1 the cutouts
-                // are the forest — 1.27 M of the 1.28 M triangles on a Pripyat spawn
-                // — and every one of them asks a texture on the way through, so a
-                // consumer that cannot afford them (the final gather at one ray per
-                // pixel) can drop them by mask instead of by building a second BVH.
-                // Everything written before this traced with 0xFF and still does.
-                inst[n].mask  = (k == 0) ? 0x01u : 0x02u;
-                inst[n].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-                inst[n].accelerationStructureReference = pfnGetASAddr(VulkanHW.m_Device, &ai);
-                ++n;
-            }
+            const u32 n = FillStaticInstances(s, inst);
             if (!WriteHost(s.instBuf, inst, n * sizeof(VkAccelerationStructureInstanceKHR))) {
                 Msg("![VK RTAO] instance buffer map failed — RT scene off");
                 VK::Prof::ZoneEnd(cmd, zone);

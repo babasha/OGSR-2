@@ -63,6 +63,7 @@ layout(location = 0) out vec2 vUV;
 layout(location = 1) out vec3  vLight;
 layout(location = 2) out vec3  vFogC;   // 10-10: the fog's share of the colour (nxFogColor x fog); vLight carries (1 - fog)
 #else
+layout(location = 5) flat out uint vTreeClass;
 layout(location = 1) flat out float vHemi;   // per-tree baked sky openness — FLAT: it comes from the instance
 layout(location = 2) out vec3 vWPos;         // world-space position (shadow lookup)
 // rgb = the probe field at this vertex, w = how much of the ambient it owns (0 =
@@ -166,6 +167,7 @@ void main()
     // is the tuned crown level — foliage ran ×1.1 against the world's ×1.25 — so it
     // still lives, in tree.frag, next to the shadow tap that attenuates it).
 #ifndef TREE_R1
+    vTreeClass = t._p0;
     vHemi = clamp(t.c_scale_hemi + t.c_bias_hemi, 0.3, 1.5);
     vWPos = worldPos.xyz;
 #endif

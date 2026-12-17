@@ -51,7 +51,10 @@
     // distance — only the POM MARCH attenuates (their dist_att, 20 m) — so their
     // road keeps its grain and its glint to the horizon.
     float dnFar  = max(L.puddle_geo.z, 30.0);
-    float dnStr  = L.pom_params4.y * smoothstep(dnFar, dnFar * 0.55, distance(L.eye_pos.xyz, vWorldPos));
+    float groundDist = distance(L.eye_pos.xyz, vWorldPos);
+    float reliefFade = 1.0 - smoothstep(dnFar * 0.55, dnFar, groundDist);
+    // R grass, G asphalt, B soil, A gravel, as in terrainMudSetup.
+    float dnStr = L.pom_params4.y * reliefFade * dot(bw, vec4(0.78,0.69,0.90,1.04));
     float cav    = 0.0;
     float glossT = 0.0;
     if (dnStr > 0.0)
@@ -62,7 +65,16 @@
     float aoStr   = L.pom_params4.z;
     float occlT   = max(cav, 1.0 - detH * detH);
     float microAO = 1.0 - aoStr * clamp(occlT, 0.0, 1.0);
-    albedo *= microAO;
+    // Vary compaction on a world-space scale independent of the tiling
+    // detail maps. Height, not brightness, decides which grains are exposed.
+    float soil = bw.b + 0.58*bw.a + 0.25*bw.r;
+    float groundH = clamp(dot(bw, chH),0.0,1.0);
+    float patches = vNoise(vWorldPos.xz*0.66) - 0.5;
+    float loose = soil * reliefFade;
+    float grit = smoothstep(0.24,0.78,groundH);
+    albedo *= microAO * (1.0 + loose * (0.22*patches + 0.14*(grit-0.5)));
+    glossT *= dot(bw,vec4(0.43,1.0,0.56,0.92)) * mix(0.72,1.08,grit);
+    glossT *= 1.0 - 0.46*cav;
 
     // Mud print shading. The soil is PRESSED IN, not painted over: the print reads
     // through geometry (POM carve + tessellation), the gradient-normal dimple and

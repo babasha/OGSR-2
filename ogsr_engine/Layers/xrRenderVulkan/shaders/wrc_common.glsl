@@ -294,6 +294,21 @@ vec3 wrcDebugColor(uint checksum)
     return vec3(float(h & 0xFFu), float((h >> 8) & 0xFFu), float((h >> 16) & 0xFFu)) * (1.0 / 255.0);
 }
 
+// Only the first request for a cell due for shading needs a material.
+// The caller must submit that hit even when the old radiance is usable.
+#define WRC_NO_UPDATE 0xffffffffu
+
+void wrcSubmit(uint idx, vec3 P, vec3 N, vec3 albedo)
+{
+    wrcCell[idx].px   = P.x;
+    wrcCell[idx].py   = P.y;
+    wrcCell[idx].pz   = P.z;
+    wrcCell[idx].surf = wrcPackSurf(N, albedo);
+    const uint n = atomicAdd(wrcCtrl.listCount, 1u);
+    if (n < wrc.ctl.z) wrcList[n] = idx;
+    else               atomicAdd(wrcCtrl.overflow, 1u);
+}
+
 // ---------------------------------------------------------------------------
 //  THE QUERY. Reads the cache AND registers the cell as wanted, in one pass over
 //  the probe chain — the two cannot be separated without walking it twice, and
@@ -303,8 +318,9 @@ vec3 wrcDebugColor(uint checksum)
 //  probe chain full). Never returns a partial answer: a half-filled cell is
 //  indistinguishable from a wrong one at the call site.
 // ---------------------------------------------------------------------------
-float wrcQuery(vec3 P, vec3 N, vec3 albedo, out vec3 rad, out uint outKey)
+float wrcQuery(vec3 P, vec3 N, out vec3 rad, out uint outKey, out uint updateIdx)
 {
+    updateIdx = WRC_NO_UPDATE;
     rad    = vec3(0.0);
     outKey = 0u;
     if (wrc.params.z <= 0.0) return 0.0;
@@ -360,24 +376,11 @@ float wrcQuery(vec3 P, vec3 N, vec3 albedo, out vec3 rad, out uint outKey)
     if (wrcCell[idx].touch != frame) {
         const uint old = atomicExchange(wrcCell[idx].touch, frame);
         if (old != frame) {
-            // FIRST requester this frame, and the only invocation allowed to write
-            // the descriptor — which is why these plain stores need no atomics.
-            // Refreshed every frame on purpose: the newest hit is the best estimate
-            // of where in the cell the surface actually is.
-            wrcCell[idx].px   = P.x;
-            wrcCell[idx].py   = P.y;
-            wrcCell[idx].pz   = P.z;
-            wrcCell[idx].surf = wrcPackSurf(N, albedo);
-
-            // Queue it for shading if it has never been shaded, or if its answer
-            // is old enough to be worth redoing. THIS is the amortisation: a cell
-            // read by a thousand rays over eight frames is shaded once.
+            // Keep the eviction timestamp fresh on every frame. The descriptor
+            // is consumed only by the shade queue, so refresh it on enqueue.
             const uint sh = wrcCell[idx].shaded;
-            if (sh == 0u || (frame + 1u - sh) >= wrc.ctl.w) {
-                const uint n = atomicAdd(wrcCtrl.listCount, 1u);
-                if (n < wrc.ctl.z) wrcList[n] = idx;
-                else               atomicAdd(wrcCtrl.overflow, 1u);
-            }
+            if (sh == 0u || (frame + 1u - sh) >= wrc.ctl.w)
+                updateIdx = idx;
         }
     }
 

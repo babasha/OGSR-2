@@ -47,6 +47,6 @@ void main()
     // Same SSFX wind the colour pass applies (detail.vert) so the cast cutout
     // tracks the visible blade; wind_params.w = per-type DO_NO_WAVING scale.
     WindSetup W = ssfx_wind_setup(pc.wind_params, pc.wsetup_grass, pc.wind_anim.w);
-    worldPos   += ssfx_wind_grass(worldPos, aHeight, W, pc.wind_anim.xy) * pc.wind_params.w;
+    worldPos   += ssfx_wind_grass(worldPos, aHeight, aPos.y * aInstRow1.y, W, pc.wind_anim.xy) * pc.wind_params.w;
     gl_Position = pc.vp * vec4(worldPos, 1.0);
 }

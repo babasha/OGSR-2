@@ -11,6 +11,7 @@
 #include "surface_field.glsl"    // SF_Concavity — real ground dips for puddle placement (r_puddle_geo)
 #include "light_shade.glsl"      // shadeDynLight/dynLights/dynLightsTerrain
 #include "flow_sim_sample.glsl"  // simWater*/simFlow/groundHm/waterDebugColor/flowWaves
+#include "terrain_wet_material.glsl"
 #include "wetness.glsl"          // applyWetnessTerrain + applyWetnessCore
 #include "surface_field.glsl"    // SF_* (smart heightmap; r_sf_debug viz)
 #include "surface_class.glsl"    // SC_* surface classification (r_sf_debug 5)

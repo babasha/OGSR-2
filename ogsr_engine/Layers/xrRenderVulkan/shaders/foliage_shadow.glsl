@@ -8,6 +8,8 @@
 #ifndef FOLIAGE_SHADOW_GLSL
 #define FOLIAGE_SHADOW_GLSL
 
+#include "window_spill.glsl"
+
 float spotShadow1(vec3 wp, float range, int tile)
 {
     vec4 c = L.spot_pool_vp[tile] * vec4(wp, 1.0);
@@ -109,6 +111,8 @@ vec3 dynLightsFoliage(vec3 wp)
         // Dynamic shadow (spot tile / point cube): NPCs/props around a campfire or
         // under a lamp cast onto the foliage, not just the terrain.
         att *= foliageLightShadow(i, wp);
+        int cube = pointCubeOf(i);
+        if (cube >= 0) att += windowSpillF(wp, L.lights[i].pos, cube, d, winLamp[i].z, L.rain_vp, L.hemi_color.rgb + 0.25 * L.sun_color.rgb);
         acc += L.lights[i].color.rgb * (att * 0.7);
     }
     return acc;

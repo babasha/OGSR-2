@@ -1154,8 +1154,8 @@ void Update(VkCommandBuffer cmd)
         // the knobs someone actually wants to turn.
         const float kDay = 1.10f, kNight = 0.195f;
         const float t = _max(0.f, _min(1.f, logf(kDay / _max(lOut, 1e-4f)) / logf(kDay / kNight)));
-        const float bDay   = _max(1.f, _min(6.f, ps_r_gi_indoor));
-        const float bNight = _max(1.f, _min(6.f, ps_r_gi_indoor_night));
+        const float bDay   = _max(0.25f, _min(6.f, ps_r_gi_indoor));
+        const float bNight = _max(0.25f, _min(6.f, ps_r_gi_indoor_night));
         c.indoor[0] = bDay + (bNight - bDay) * t;
         s_indoorBoostNow = c.indoor[0];   // the pixel debugger reads it per dump
 
@@ -1165,7 +1165,7 @@ void Update(VkCommandBuffer cmd)
         static float s_lastB = -1.f;
         if (_abs(c.indoor[0] - s_lastB) > 0.05f) {
             s_lastB = c.indoor[0];
-            Msg("[VK GI] indoor boost %.2f (outdoor illum %.3f = sun %.3f x %.2f + sky %.3f, night mix %.2f)",
+            Msg("[VK GI] indoor multiplier %.2f (outdoor illum %.3f = sun %.3f x %.2f + sky %.3f, night mix %.2f)",
                 c.indoor[0], lOut, sunLum, _max(0.f, toSun.y), skyLum, t);
         }
     }

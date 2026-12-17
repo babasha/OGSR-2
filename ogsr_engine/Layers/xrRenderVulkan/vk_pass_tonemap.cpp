@@ -11,6 +11,8 @@
 #include "vk_descriptors.h"       // VK::DescriptorWriter
 #include "vk_rendering.h"     // VK::RenderingBuilder
 #include "vk_pass_tonemap.h"
+#include "vk_reflections.h"
+#include "vk_image.h"
 
 // Editor viewport state (CRender_Vulkan.cpp) — 0 objects means an EMPTY viewport, the only
 // case where the metered auto-exposure has nothing to average. Declared at file scope on
@@ -77,6 +79,18 @@ extern float ps_r_sun_beam_splash_thr; // in-scatter luminance threshold before 
 namespace VK {
 
 namespace {
+    ReflectionPass s_reflections, s_puddles;
+    struct WetInput {
+        VkExtent2D ext{};
+        VkImage image{};
+        VmaAllocation alloc{};
+        VkImageView view{};
+        void Destroy() {
+            if (view) vkDestroyImageView(VulkanHW.m_Device, view, nullptr);
+            if (image) vmaDestroyImage(VulkanHW.m_Allocator, image, alloc);
+            *this = WetInput{};
+        }
+    } s_wet;
     constexpr u32 kMaxImages = 8;
 
     VkPipeline            s_Pipeline       = VK_NULL_HANDLE;
@@ -87,7 +101,7 @@ namespace {
     VkShaderModule        s_FSLean         = VK_NULL_HANDLE;
     VkDescriptorSetLayout s_SetLayout      = VK_NULL_HANDLE;
     VkDescriptorPool      s_Pool           = VK_NULL_HANDLE;
-    VkDescriptorSet       s_Set[kMaxImages] = {};
+    VkDescriptorSet       s_Set[kMaxImages + ReflectionPass::count] = {};
     VkSampler             s_Sampler        = VK_NULL_HANDLE;
     u32                   s_boundGen       = 0;   // SceneColor generation the sets were written for
     u32                   s_boundBloomGen  = 0;   // BloomPass RT generation (binding 1)
@@ -162,10 +176,8 @@ namespace {
     // image ramps for r_exp_adapt seconds — the "exposure jumps between rooms"
     // complaint. The robust modes read back the mip FOUR LEVELS BELOW the top
     // instead (sides 16..31 texels, a few hundred tile means, ≤ 8 KB) and reduce
-    // it on the CPU: mode 1 = log-average (the photographic/Reinhard meter — a
-    // ×100 window tile shifts log-space by its share, not by its magnitude),
-    // mode 2 = median (ignores outright what fraction the outlier is). Mode 0
-    // reproduces the old 1×1 read verbatim.
+    // it on the CPU. Outside, blend arithmetic and log averages. Under a
+    // roof, move toward the geometric mean of the middle 20% of the tiles.
     // ⭐A side profit: the old path fed max(lum, 1e-4) a whole-frame mean that a
     // single NaN texel had already poisoned (std::max(NaN, x) is NaN — see the
     // froxel-NaN saga). Here a NaN kills only its own tile, and the guard skips it.
@@ -175,6 +187,31 @@ namespace {
     u16           s_expW[kExpFrames] = {};         // copied extent per ring slot (the meter
     u16           s_expH[kExpFrames] = {};         //   mode can change between copy and read)
     u32           s_expFrame    = 0;               // ring cursor / frames processed
+    // Geometric mean of the middle fifth limits the influence of bright windows.
+    float IndoorMeter(float* tiles, u32 count)
+    {
+        const u32 lo = count * 2 / 5;
+        const u32 hi = count - lo;
+        if (lo) {
+            std::nth_element(tiles, tiles + lo, tiles + count);
+            std::nth_element(tiles + lo, tiles + hi, tiles + count);
+        }
+        double sum = 0.0;
+        for (u32 i = lo; i < hi; ++i)
+            sum += std::log(std::max(tiles[i], 1e-4f));
+        return float(std::exp(sum / (hi - lo)));
+    }
+
+    // Integrate in stops. A two-stop transition has the same shape at
+    // every starting exposure. Retain the separate bright/dark time constants.
+    float AdaptExposure(float current, float target, float dt, float tau)
+    {
+        if (tau <= 0.001f || current <= 0.f || target <= 0.f) return target;
+        const float a = 1.f - std::exp(-dt / tau);
+        return current * std::exp2(a * std::log2(target / current));
+    }
+
+
     float         s_exposure    = 1.0f;            // the smoothed, applied exposure
     bool          s_expValid    = false;           // false until the first valid readback
     float         s_enclosed    = 0.0f;            // eased "camera is under a roof" (0 open .. 1 closed)
@@ -194,7 +231,7 @@ namespace {
     // have broken the street. The missing input is enclosure, and it is a few CPU
     // rays: up from the camera, tilted, against the level's collision model — the
     // same "is there a roof" test the GI's rtIndoorUp does on the GPU. Under a roof
-    // the meter slides to the median and the ceiling rises; in the open nothing
+    // the meter slides to the central band and the ceiling rises; in the open nothing
     // changes, bit for bit. Crowns are not in cform, so a forest still meters open.
     // Eased over ~0.4 s so a doorway is a crossfade, not a step.
     // RENDER_THREAD_PLAN step 8: the rays (CDB collider on the live static model) are Tonemap_ExtractEnclosure's job,
@@ -223,6 +260,7 @@ namespace {
         }
         return target;
     }
+
     float CameraEnclosure(float reach, float dt)
     {
         (void)reach;
@@ -293,7 +331,7 @@ bool Init()
     // 5 = SSIL indirect light (half-res), 6 = RESOLVED base colour (display res; the DLSS
     // upscaled output when upscaling, else the render-res scene). All FS.
     constexpr auto kTex = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    if (!VK::MakeDescriptorSets({ kTex, kTex, kTex, kTex, kTex, kTex, kTex }, kMaxImages,
+    if (!VK::MakeDescriptorSets({ kTex, kTex, kTex, kTex, kTex, kTex, kTex }, kMaxImages + ReflectionPass::count,
                                 s_SetLayout, s_Pool, s_Set,
                                 VK_SHADER_STAGE_FRAGMENT_BIT, "Tonemap"))
         return false;
@@ -318,6 +356,7 @@ bool Init()
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     plci.setLayoutCount = (sets[1] != VK_NULL_HANDLE) ? 2u : 1u; plci.pSetLayouts = sets;
     plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
+    s_puddles.push = s_reflections.push = pcr;
     if (vkCreatePipelineLayout(VulkanHW.m_Device, &plci, nullptr, &s_PipelineLayout) != VK_SUCCESS) {
         Msg("![VK Tonemap] pipeline layout failed"); return false;
     }
@@ -352,6 +391,9 @@ bool Init()
 void Destroy()
 {
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
+    s_reflections.Destroy();
+    s_puddles.Destroy();
+    s_wet.Destroy();
     if (s_Pipeline)       { vkDestroyPipeline(VulkanHW.m_Device, s_Pipeline, nullptr); s_Pipeline = VK_NULL_HANDLE; }
     if (s_PipelineLean)   { vkDestroyPipeline(VulkanHW.m_Device, s_PipelineLean, nullptr); s_PipelineLean = VK_NULL_HANDLE; }
     if (s_PipelineLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, s_PipelineLayout, nullptr); s_PipelineLayout = VK_NULL_HANDLE; }
@@ -379,7 +421,78 @@ void Tonemap_ExtractEnclosure()
     s_enclosureSlots.cur().tag    = RV().frameIndex;
 }
 
-void Pass_TonemapComposite(FrameContext& ctx)
+bool PrepareRRPuddles(FrameContext& ctx, VkImage& input, VkImageView& view)
+{
+    if (!(ps_r_rt_reflections & 2) || !EnvLight::HasWetGround() || !s_Pipeline ||
+        !EnvLight::GetCurrentSet() || !Swapchain.m_DepthView || s_puddles.failed ||
+        (ps_r_tonemap_lean && s_PipelineLean)) return false;
+    const auto cmd = ctx.cmd;
+    const auto ext = ctx.extent;
+    if (!s_puddles.Prepare(cmd, s_SetLayout, EnvLight::GetSetLayout(),
+                            "puddle_rr.frag.spv", "puddle_rr_scalar.frag.spv")) return false;
+
+    auto& hdr = s_puddles.pipes[0];
+    auto& post = s_puddles.pipes[1];
+    if (!hdr || !post) {
+        auto fs = g_ShaderManager->Load("tonemap_post_rr.frag.spv");
+        if (fs) {
+            hdr = Fullscreen::CreatePipeline(s_VS, s_puddles.fs, SceneColor::Format(),
+                s_puddles.layout, Fullscreen::OpaqueAttachment(), "PuddleRR");
+            post = Fullscreen::CreatePipeline(s_VS, fs, Swapchain.m_Format,
+                s_PipelineLayout, Fullscreen::OpaqueAttachment(), "TonemapPostRR");
+        }
+        if (!hdr || !post) { s_puddles.failed = true; return false; }
+    }
+    if (s_wet.image && (ext.width != s_wet.ext.width || ext.height != s_wet.ext.height)) {
+        VK_DeviceWaitIdleLocked();
+        s_wet.Destroy();
+    }
+    if (!s_wet.image) {
+        if (!CreateImage2D(SceneColor::Format(), ext, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT, s_wet.image, s_wet.alloc, "PuddleRR")) return false;
+        s_wet.view = CreateImageView(s_wet.image, SceneColor::Format());
+        if (!s_wet.view) { s_wet.Destroy(); return false; }
+        s_wet.ext = ext;
+        Msg("[VK RR] puddle reflections before reconstruction: %ux%u", ext.width, ext.height);
+    }
+    const auto slot = CommandManager.GetCurrentFrame() % ReflectionPass::count;
+    const auto set = s_Set[kMaxImages + slot];
+    VkDescriptorImageInfo scene{s_Sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo depth{s_Sampler, Swapchain.m_DepthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    DescriptorWriter dw(set);
+    dw.Image(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, depth);
+    dw.Image(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, scene);
+    dw.Flush();
+
+    const int zone = Prof::ZoneBegin(cmd, "PuddleRR");
+    ImageBarrier(cmd, input, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    ImageBarrier(cmd, Swapchain.m_DepthImage, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+    // One scratch image on the graphics queue. Finish the previous NGX read
+    // before discarding its contents, even when several frames are in flight.
+    ImageBarrier(cmd, s_wet.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    RenderingBuilder(ext).Color(s_wet.view, VK_ATTACHMENT_LOAD_OP_DONT_CARE).BeginPlain(cmd);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hdr);
+    const VkDescriptorSet sets[] = {set, EnvLight::GetCurrentSet()};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_puddles.layout, 0, 2, sets, 0, nullptr);
+    TonemapPush push{};
+    push.p5[0] = s_expValid ? s_exposure : 1.f;
+    push.p0[2] = MiddleGray();
+    vkCmdPushConstants(cmd, s_puddles.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+    ImageBarrier(cmd, input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    ImageBarrier(cmd, Swapchain.m_DepthImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+    Prof::ZoneEnd(cmd, zone);
+    input = s_wet.image;
+    view = s_wet.view;
+    return true;
+}
+
+void Pass_TonemapComposite(FrameContext& ctx, bool puddlesResolved)
 {
     if (s_Pipeline == VK_NULL_HANDLE || ctx.cmd == VK_NULL_HANDLE) return;
     const u32 idx = ctx.imageIndex;
@@ -418,7 +531,7 @@ void Pass_TonemapComposite(FrameContext& ctx)
         if (s_expMapped && s_expFrame >= kExpFrames) {
             // Reduce whatever extent THIS slot was copied with (the mode is live, so
             // the ring can hold a 1×1 and a 20×11 at once). One walk feeds all three
-            // estimators; the median's partial sort runs on ≤ 1024 floats.
+            // estimators; the indoor meter runs on ≤ 1024 floats.
             const u32  nw = std::max<u32>(1, s_expW[slot]);
             const u32  nh = std::max<u32>(1, s_expH[slot]);
             const u32  n  = std::min(nw * nh, kMeterMaxTexels);
@@ -448,7 +561,7 @@ void Pass_TonemapComposite(FrameContext& ctx)
                     b = HalfToFloat(h[i * 4 + 2]);
                 }
                 float lum = r * 0.2126f + g * 0.7152f + b * 0.0722f;
-                if (!(lum >= 0.0f)) continue;            // NaN/negative guard: kill the tile, not the meter
+                if (!(lum >= 0.0f) || !std::isfinite(lum)) continue;            // Ignore invalid tiles before computing either mean.
                 lum = std::min(lum, 65504.0f);
                 if (lum > maxLum) { maxLum = lum; maxAt = i; }
                 if (lum < 1e-4f) ++nBlack;
@@ -459,14 +572,8 @@ void Pass_TonemapComposite(FrameContext& ctx)
             }
             float dt  = (RV().fTimeDelta > 0.f && RV().fTimeDelta < 0.25f) ? RV().fTimeDelta : 0.016f;
             dt += s_expDtAcc; s_expDtAcc = 0.f;   // r_expo_interval: the frames this meter skipped
-            // The median is computed whenever the enclosure blend below can use it.
-            // ≤ 1024 floats, one partial sort — cheaper than the readback that fed it.
             const float closed = std::min(1.f, CameraEnclosure(ps_r_expo_indoor_dist, dt));
-            float median = 1e-4f;
-            if (cnt && closed > 0.f) {
-                std::nth_element(lums, lums + cnt / 2, lums + cnt);
-                median = lums[cnt / 2];
-            }
+            const float indoor = (cnt && closed > 0.f) ? IndoorMeter(lums, cnt) : 1e-4f;
             float metered;
             if (cnt == 0)          metered = 1e-4f;                       // every tile NaN — hold the floor
             else {
@@ -482,14 +589,14 @@ void Pass_TonemapComposite(FrameContext& ctx)
                 const double t     = double(std::min(std::max(ps_r_expo_meter_mix, 0.0f), 1.0f));
                 metered = float(exp(log(arith) * (1.0 - t) + log(lavg) * t));
             }
-            // Under a roof: slide the estimate to the median (the window stops
-            // voting) and let the ceiling rise (r_expo_indoor_max x r_expo_max) —
+            // Under a roof: slide the estimate to the central band (small windows carry less
+            // weight) and let the ceiling rise (r_expo_indoor_max x r_expo_max) —
             // the eye adapts far further indoors than the outdoor clamp width
             // allows, and that width was measured against pitch pumping in the
             // open, which a roof rules out. Both blends are log-space and 0 in the
-            // open, so the street is untouched bit for bit.
+            // open, so the outdoor metering target stays unchanged.
             if (closed > 0.f && cnt) {
-                const double lm = log(std::max(metered, 1e-4f)), ld = log(std::max(median, 1e-4f));
+                const double lm = log(std::max(metered, 1e-4f)), ld = log(std::max(indoor, 1e-4f));
                 metered = float(exp(lm * (1.0 - closed) + ld * closed));
             }
             const float expMax = ExpMax() * (1.f + (std::max(1.f, ps_r_expo_indoor_max) - 1.f) * closed);
@@ -501,9 +608,9 @@ void Pass_TonemapComposite(FrameContext& ctx)
                     s_dbgLast = s_expFrame;
                     const float arith = cnt ? float(sum / cnt) : 0.f;
                     const float lavg  = cnt ? float(exp(logSum / cnt)) : 0.f;
-                    Msg("[VK Expo] meter %ux%u mix %.2f | arith %.4f logavg %.4f median %.5f | enclosed %.2f -> metered %.4f max %.2f | target %.3f applied %.3f"
+                    Msg("[VK Expo] meter %ux%u mix %.2f | arith %.4f logavg %.4f central %.5f | enclosed %.2f -> metered %.4f max %.2f | target %.3f applied %.3f"
                         " | tiles: %u nan-skipped, %u black(<1e-4), %u blown(>100), brightest %.1f at (%u,%u)",
-                        nw, nh, ps_r_expo_meter_mix, arith, lavg, median, closed, metered, expMax, target, s_exposure,
+                        nw, nh, ps_r_expo_meter_mix, arith, lavg, indoor, closed, metered, expMax, target, s_exposure,
                         n - cnt, nBlack, nBlown, maxLum, maxAt % nw, maxAt / nw);
                 }
             }
@@ -519,9 +626,11 @@ void Pass_TonemapComposite(FrameContext& ctx)
             // linear mode, whose steady-state exposure sits higher). Adaptation
             // stays smooth for every later change — that part is eye-adaptation
             // by design.
-            if (!s_expValid || tau <= 0.001f) s_exposure  = target;
-            else                              s_exposure += (target - s_exposure) * (1.0f - expf(-dt / tau));
-            s_expValid = true;
+            // Invalid readbacks must not brighten the scene or seed history.
+            if (cnt) {
+                s_exposure = s_expValid ? AdaptExposure(s_exposure, target, dt, tau) : target;
+                s_expValid = true;
+            }
         }
         // The editor used to pin ps_r2_img_gamma = 2.2 and ps_r2_img_cg here. Both are
         // gone: the CDL pin was a no-op (0.5,0.5,0.5 IS the default, and nothing in the
@@ -698,8 +807,21 @@ void Pass_TonemapComposite(FrameContext& ctx)
     VK::RenderingBuilder(outExt)
         .Color(Swapchain.m_ImageViews[idx], VK_ATTACHMENT_LOAD_OP_DONT_CARE)   // fullscreen overwrite
         .BeginPlain(cmd);
-
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lean ? s_PipelineLean : s_Pipeline);
+    VkPipeline selected = lean ? s_PipelineLean : s_Pipeline;
+    if (puddlesResolved && resolvedUp) selected = s_puddles.pipes[1];
+    // Dry: every RT_REFLECTIONS line of tonemap.frag sits behind the shader's own
+    // wet gate ((wet > 0.01 || simOn) && rain_params.z >= 0), which HasWetGround()
+    // mirrors on the CPU. The plain pipeline then writes the same pixels without
+    // the ray-query variant's register footprint.
+    else if (!lean && (ps_r_rt_reflections & 2) && EnvLight::HasWetGround() &&
+        s_reflections.Prepare(cmd, s_SetLayout, EnvLight::GetSetLayout(), "tonemap_rt.frag.spv")) {
+        auto& variant = s_reflections.pipes[0];
+        if (!variant) variant = Fullscreen::CreatePipeline(s_VS, s_reflections.fs, Swapchain.m_Format,
+            s_reflections.layout, Fullscreen::OpaqueAttachment(), "TonemapRT");
+        if (variant) selected = variant;
+        else s_reflections.failed = true;
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, selected);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_PipelineLayout, 0, 1, &s_Set[idx], 0, nullptr);
     // Set 1: the shared EnvLight set (rain map + camera terms for SSR puddles).
     if (VkDescriptorSet env = EnvLight::GetCurrentSet())

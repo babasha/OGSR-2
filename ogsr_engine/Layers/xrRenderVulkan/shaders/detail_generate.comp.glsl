@@ -120,7 +120,7 @@ layout(push_constant) uniform PushConstants
 
 #if defined(DETAIL_CACHE_BAKE) || defined(DETAIL_CACHE_CULL)
 // nfs40: the R1-style tuft cache (set 2). Entry per (cell, position): posScale = world position + pre-fade scale,
-// meta = (objId or 0xFF = nothing here, yaw bits, slot lighting, radius bits). Header per cell: x/y = slot coord (int
+// meta = (objId:8 | coverage:8, yaw bits, slot lighting, radius bits). ID 0xFF is empty. Header x/y = slot coord (int
 // bits), z/w = terrain y range (z > w = empty slot). Bake list: (cell, sx, sz, 0) for the slots that entered the window.
 struct CacheEntry { vec4 posScale; uvec4 meta; };
 layout(set = 2, binding = 0) buffer CacheEntries { CacheEntry e[]; } cacheE;
@@ -262,7 +262,7 @@ uint getSlotId(uint ids, uint objIdx)
 }
 
 // ============================================================================
-// Main: generate one grass instance per thread
+// Main: generate one grass tuft per thread
 // ============================================================================
 #if !defined(DETAIL_CACHE_BAKE) && !defined(DETAIL_CACHE_CULL)   // nfs40: the cache passes have their own main()
 void main()
@@ -345,7 +345,9 @@ void main()
     uint shift_z = hash(posSeed ^ 0xA200u) & 15u;
 
     // ---- Palette dither: select which object to place ----
-    // InterpolateAndDither for each of 4 object slots
+    // One tuft can win at a position. The four palettes share a dither
+    // threshold, so their maximum is the probability that any tuft wins.
+    int coverage = 0;
 #ifdef DETAIL_GEN_LEAN2
     // nfs38: no arrays (NAK put sel[4]/ids[4] and the dither table in local memory). The dither threshold
     // depends on the position only, so it is computed once; the selected types are a bit mask, and the r-th
@@ -357,6 +359,7 @@ void main()
         if (((slot.ids >> (i * 8u)) & 0xFFu) == ID_EMPTY) continue;
         const uint pal = (i == 0u) ? slot.palette0 : (i == 1u) ? slot.palette1 : (i == 2u) ? slot.palette2 : slot.palette3;
         const int  c   = clamp(int(interpolateAlpha(pal, gxA, gzA, d_size) + 0.5), 0, 255);
+        coverage = max(coverage, c);
         if (float(c) > threshold) { selMask |= 1u << i; ++selCount; }
     }
     if (selCount == 0u) return;
@@ -384,6 +387,7 @@ void main()
         // Round to int and clamp (matches CPU: iFloor(alpha + .5f), clamp 0-255)
         int c = int(alpha + 0.5);
         c = clamp(c, 0, 255);
+        coverage = max(coverage, c);
 
         uint row = (gridZ + shift_z) & 15u;
         uint col = (gridX + shift_x) & 15u;
@@ -587,6 +591,7 @@ void main()
                                                   : gen.genCounts.z;
     uint numObjTypes = gen.genCounts.y;
     uint sectionSize = outputCapacity / max(numObjTypes, 1u);
+    uint emitCount = 1u;
 
 #ifdef DETAIL_GEN_LEAN
     // nfs34: subgroup-aggregated append -- the lanes of one object type share one atomicAdd (a warp holds a few types).
@@ -607,18 +612,23 @@ void main()
         }
     }
 #else
-    uint localIdx = atomicAdd(atomics.counters[objId], 1u);
+    // Only the full generator adds an inner layer. Its blades share the
+    // original root, culling sphere and probe sample. Shrink from 3 to 7 m
+    // in both colour and shadow generation. Skip rigid detail meshes.
+    float inner = (obj.flags & 1u) == 0u ? 1.0 - smoothstep(9.0, 49.0, distSq) : 0.0;
+    if (s * inner > 0.02) emitCount = 2u;
+    uint localIdx = atomicAdd(atomics.counters[objId], emitCount);
 #endif
 
-    if (localIdx >= sectionSize)
+    if (localIdx + emitCount > sectionSize)
     {
-        // Over capacity — undo the increment so counter stays at sectionSize
-        // (prevents inflated instanceCount in indirect draw). Count the drop:
-        // silent per-type overflow = whole grass regions missing (holes) —
-        // slots [64..127] (GPU_MAX_OBJ_TYPES + objId) are read back and logged.
-        atomicAdd(atomics.counters[objId], 0xFFFFFFFFu); // -1
-        atomicAdd(atomics.counters[64u + objId], 1u);
-        return;
+        // Keep the base tuft when only one entry fits. Count each lost
+        // instance for auto-grow and never cross the next type's section.
+        uint dropped = min(emitCount, localIdx + emitCount - sectionSize);
+        atomicAdd(atomics.counters[objId], 0u - dropped);
+        atomicAdd(atomics.counters[64u + objId], dropped);
+        emitCount -= dropped;
+        if (emitCount == 0u) return;
     }
 
     uint outIdx = objId * sectionSize + localIdx;
@@ -653,13 +663,28 @@ void main()
     inst.row0 = vec4( cs * s, 0.0,    sn * s, worldPos.x);
     inst.row1 = vec4( 0.0,    s,      0.0,    worldPos.y);
     inst.row2 = vec4(-sn * s, 0.0,    cs * s, worldPos.z);
-    inst.color = vec4(c_dir, uintBitsToFloat(giPacked), float(objId), c_hemi);
+    inst.color = vec4(c_dir, uintBitsToFloat(giPacked), float(coverage) / 255.0, c_hemi);
 
     // field by field: a whole-struct store into an SSBO made Adreno 750 fail the pipeline (Android, 14-10: no grass)
     visInst.instances[outIdx].row0  = inst.row0;
     visInst.instances[outIdx].row1  = inst.row1;
     visInst.instances[outIdx].row2  = inst.row2;
     visInst.instances[outIdx].color = inst.color;
+#ifndef DETAIL_GEN_LEAN
+    if (emitCount == 2u) {
+        // Rotate the shorter layer by ~53 degrees. Orthogonal copies of
+        // crossed cards would overlap. Retain packed GI bits unchanged.
+        vec2 axis = mat2(0.6, 0.8, -0.8, 0.6) * vec2(cs, sn) * (s * inner * 0.95);
+        inst.row0.xz = axis;
+        inst.row2.xz = vec2(-axis.y, axis.x);
+        inst.row1.y = s * inner * 0.78;
+        inst.color.a *= 0.85;
+        visInst.instances[outIdx + 1u].row0  = inst.row0;
+        visInst.instances[outIdx + 1u].row1  = inst.row1;
+        visInst.instances[outIdx + 1u].row2  = inst.row2;
+        visInst.instances[outIdx + 1u].color = inst.color;
+    }
+#endif
 }
 #endif
 
@@ -699,11 +724,13 @@ void main()
     uint shift_z = hash(posSeed ^ 0xA200u) & 15u;
     const float threshold = getDither((gridX + shift_x) & 15u, (gridZ + shift_z) & 15u);
     const uint  gxA = min(gridX, d_size - 1u), gzA = min(gridZ, d_size - 1u);
+    int coverage = 0;
     uint selMask = 0u, selCount = 0u;
     for (uint i = 0u; i < 4u; ++i) {
         if (((slot.ids >> (i * 8u)) & 0xFFu) == ID_EMPTY) continue;
         const uint pal = (i == 0u) ? slot.palette0 : (i == 1u) ? slot.palette1 : (i == 2u) ? slot.palette2 : slot.palette3;
         const int  c   = clamp(int(interpolateAlpha(pal, gxA, gzA, d_size) + 0.5), 0, 255);
+        coverage = max(coverage, c);
         if (float(c) > threshold) { selMask |= 1u << i; ++selCount; }
     }
     if (selCount == 0u) return;
@@ -736,7 +763,7 @@ void main()
     const float radius = obj.bvRadius * scale;
     const float yaw = hashFloat01(hash(posSeed ^ 0xE100u)) * 6.2831853;
     cacheE.e[outE].posScale = vec4(rx, terrainY, rz, scale);
-    cacheE.e[outE].meta = uvec4(objId, floatBitsToUint(yaw), slot.lighting, floatBitsToUint(radius));
+    cacheE.e[outE].meta = uvec4(objId | (uint(coverage) << 8), floatBitsToUint(yaw), slot.lighting, floatBitsToUint(radius));
 }
 #elif defined(DETAIL_CACHE_CULL)
 // nfs40 cull: one thread per (window slot, position), as the generator; reads the cached tuft instead of making it.
@@ -763,7 +790,7 @@ void main()
         if (!frustumTestSphere(cc, r)) return;
     }
     const CacheEntry ce = cacheE.e[cell * posPerSlot + posLocal];
-    const uint objId = ce.meta.x;
+    const uint objId = ce.meta.x & 0xFFu;
     if (objId == 0xFFu) return;
     const vec3  worldPos = ce.posScale.xyz;
     const float scale    = ce.posScale.w;
@@ -811,7 +838,7 @@ void main()
     inst.row0 = vec4( cs * s, 0.0,    sn * s, worldPos.x);
     inst.row1 = vec4( 0.0,    s,      0.0,    worldPos.y);
     inst.row2 = vec4(-sn * s, 0.0,    cs * s, worldPos.z);
-    inst.color = vec4(c_dir, 0.0, float(objId), c_hemi);
+    inst.color = vec4(c_dir, 0.0, float(ce.meta.x >> 8) / 255.0, c_hemi);
     // field by field: a whole-struct store into an SSBO made Adreno 750 fail the pipeline (Android, 14-10: no grass)
     visInst.instances[outIdx].row0  = inst.row0;
     visInst.instances[outIdx].row1  = inst.row1;

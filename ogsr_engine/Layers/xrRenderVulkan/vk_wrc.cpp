@@ -89,8 +89,6 @@ bool s_needClear = true;
 u32  s_frame     = ~0u;
 u32  s_slot      = 0;
 u32  s_decayCur  = 0;      // where the next eviction slice starts
-u32  s_auditUntil = 0;     // frame the self-audit window closes (see StatsWanted)
-bool s_wasLive    = false; // ...and what opens it: the cache going from off to on
 u32  s_liveCells = 0;      // last known occupancy estimate (from the stats readback)
 
 VkDescriptorSetLayout s_shadeSetLayout = VK_NULL_HANDLE;
@@ -198,22 +196,11 @@ bool EnsureBuffers()
     return true;
 }
 
-// One line, throttled, naming what the cache is actually doing. Everything else
-// in this arc has already proved that "init OK" in a log proves nothing: a pass
-// can be fully initialised, fully bound, and never dispatched. These are the
-// numbers that tell a live cache from a dead one.
-// ⭐⭐⭐ THE CACHE AUDITS ITSELF WHEN IT COMES UP, WITHOUT BEING ASKED.
-//
-// Three runs in a row measured nothing because the diagnostic was behind a second
-// console command that nobody typed — the feature was switched on, it ran, it hit,
-// and the log stayed silent about whether any of it mattered. A number that needs
-// a second command is a number that does not exist.
-//
-// So the first ~900 frames after the cache goes live report themselves, then the
-// window closes and the atomics go away. r_wrc_stats 1 keeps them on for longer.
+// The diagnostic recomputes the uncached lattice result on cache hits and
+// serializes counters across gather rays. Only pay for it on explicit request.
 bool StatsWanted()
 {
-    return ps_r_wrc_stats != 0 || (s_auditUntil != 0 && RV().frameIndex < s_auditUntil);
+    return ps_r_wrc_stats != 0;
 }
 
 void ReportStats(u32 slot)
@@ -408,19 +395,6 @@ void Update(VkCommandBuffer cmd, const ShadeInputs& in)
     s_slot  = CommandManager.GetCurrentFrame() % kFramesInFlight;
 
     const int zone = VK::Prof::ZoneBegin(cmd, "WRC");
-
-    // Open the self-audit window the moment the cache comes up, so switching it on
-    // is the whole recipe — no second command, no remembering a flag name.
-    {
-        const bool live = Enabled();
-        if (live && !s_wasLive) {
-            s_auditUntil = RV().frameIndex + 900;
-            Msg("[VK WRC] self-audit for ~900 frames: hit rate, reads per cell and how far "
-                "the cache's answer is from the lattice it replaces (r_wrc_stats 1 to keep it on)");
-        }
-        if (!live && s_wasLive) s_auditUntil = 0;
-        s_wasLive = live;
-    }
 
     // ---- constants --------------------------------------------------------
     // ⚠ THE FRAME INDEX IS NEVER 0. It is written into `touch` and compared

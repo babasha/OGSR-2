@@ -28,6 +28,7 @@
 #include "vk_env_snapshot.h"
 #include "vk_render_view.h"
 #include "vk_DetailManager.h"
+#include "vk_pass_rtao.h"
 #include "vk_color_space.h"   // ColorSpace::LinearizeRGB — env colours are authored sRGB
 #include "vk_pass_context.h"
 #include "vk_swapchain.h"
@@ -40,6 +41,8 @@
 // Console cvar at GLOBAL scope: a block-scope extern inside namespace VK declares VK::*
 // (MSVC resolves it to the global anyway; GCC/Clang follow the standard and fail at link).
 extern int ps_r_profiler;
+extern float ps_r_rtao_grass;
+extern int ps_r_ssao_debug;
 
 #include "../../xr_3da/IGame_Persistent.h"
 #include "../../xr_3da/IGame_Level.h"           // g_pGameLevel, CurrentEntity, Objects
@@ -61,6 +64,7 @@ extern float ps_r_sun_grass_dist;       // r_sun_grass_dist — sun grass-shadow
 extern int ps_r_sun_grass, ps_r_spot_grass, ps_r_point_grass, ps_r_vsm, ps_r_vsm_grass;   // nfs33: caster consumers
 extern int ps_r_grass_gen;   // r_grass_gen (vk_console_min.cpp): 0 full generator (PC), 1 lean, 2 lean2, 3 tuft cache
 extern int ps_r_grass_r1;    // r_grass_r1  (vk_console_min.cpp): 0 full grass FS (PC), 1 R1 FS, 2 R1 per vertex
+extern int ps_r_grass_prepass;   // r_grass_prepass (vk_console_min.cpp): depth twin first, lit pass without depth write
 
 namespace VK
 {
@@ -77,12 +81,16 @@ void CDetailManager::ExtractFrustumPlanes(const Fmatrix& m, Fvector4 planes[6]) 
 void CDetailManager::ExtractInteractors()
 {
     const Fvector eye = RV().vCameraPosition;
-    m_Interactors.cur().v[0].set(eye.x, eye.y, eye.z, 1.2f);
-    for (u32 i = 1; i < MAX_GRASS_INTERACTORS; ++i)
-        m_Interactors.cur().v[i].set(0.0f, 0.0f, 0.0f, 0.0f);
+    auto& actors = m_Interactors.cur();
+    for (auto& actor : actors.v) actor.set(0.f, 0.f, 0.f, 0.f);
     if (g_pGameLevel) {
         constexpr float kMaxDistSq = 15.0f * 15.0f;
         CObject* player = g_pGameLevel->CurrentEntity();
+        // Feet, not the lens. Spectator cameras must not mow a moving hole.
+        if (player) {
+            const Fvector& p = player->Position();
+            actors.v[0].set(p.x, p.y, p.z, 0.68f);
+        }
 
         struct Slot { float distSq; CObject* obj; } closest[3] = {
             { kMaxDistSq, nullptr }, { kMaxDistSq, nullptr }, { kMaxDistSq, nullptr }
@@ -91,7 +99,8 @@ void CDetailManager::ExtractInteractors()
         const u32 oc = g_pGameLevel->Objects.o_count();
         for (u32 i = 0; i < oc; ++i) {
             CObject* O = g_pGameLevel->Objects.o_get_by_iterator(i);
-            if (!O || O == player || !O->getVisible()) continue;
+            if (!O || O == player || !O->getVisible() || O->H_Parent() ||
+                !(O->spatial.type & STYPE_REACTTOSOUND)) continue;
             const Fvector p = O->Position();
             const float dx = p.x - eye.x, dz = p.z - eye.z;
             const float d2 = dx * dx + dz * dz;
@@ -112,11 +121,24 @@ void CDetailManager::ExtractInteractors()
             if (!closest[c].obj) continue;
             Fvector p = closest[c].obj->Position();
             float r = closest[c].obj->Radius();
-            r = _min(_max(r, 0.5f), 2.0f);
-            m_Interactors.cur().v[1 + c].set(p.x, p.y, p.z, r);
+            r = _min(_max(r * 0.65f, 0.35f), 0.75f);
+            actors.v[1 + c].set(p.x, p.y, p.z, r);
         }
     }
-    m_Interactors.cur().frame = RV().frameIndex;
+    actors.frame = RV().frameIndex;
+    const bool continuous = m_LastActorFrame != 0xFFFFFFFFu && m_LastActorFrame + 1 == actors.frame;
+    memcpy(actors.prev, continuous ? m_LastActors : actors.v, sizeof(actors.prev));
+    memcpy(m_LastActors, actors.v, sizeof(m_LastActors));
+    m_LastActorFrame = actors.frame;
+}
+
+void CDetailManager::CopyInteractors(float (&poses)[2][MAX_GRASS_INTERACTORS][4])
+{
+    const auto& actors = m_Interactors.cur();
+    if (actors.frame != RV().frameIndex) return; // zeroed LightUBO
+    static_assert(sizeof(poses[0]) == sizeof(actors.v));
+    memcpy(poses[0], actors.v, sizeof(actors.v));
+    memcpy(poses[1], actors.prev, sizeof(actors.prev));
 }
 
 // ----- PrepareFrame ---------------------------------------------------------
@@ -255,17 +277,6 @@ void CDetailManager::PrepareFrame(const VK::FrameContext& ctx)
         m_MvWindParamsPrev = m_GfxConstants.wind_params;
         m_MvWindAnimPrev   = m_GfxConstants.wind_anim;
         m_MvWindPrevValid  = true;
-    }
-
-    // Character interaction: vInteractors[0] = player, [1..3] = nearest 3 NPCs within 15 m (walked in
-    // ExtractInteractors, PREPARE phase). Empty slots have radius=0 so the shader skips them.
-    if (m_Interactors.cur().frame == RV().frameIndex) {
-        for (u32 i = 0; i < MAX_GRASS_INTERACTORS; ++i)
-            m_GfxConstants.vInteractors[i] = m_Interactors.cur().v[i];
-    } else {
-        m_GfxConstants.vInteractors[0].set(eye.x, eye.y, eye.z, 1.2f);
-        for (u32 i = 1; i < MAX_GRASS_INTERACTORS; ++i)
-            m_GfxConstants.vInteractors[i].set(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
     m_Frame.valid = true;
@@ -809,7 +820,16 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
     const int grassR1 = ps_r_grass_r1;
     if (grassR1 >= 1 && m_GfxPipelineR1 != VK_NULL_HANDLE) gfxPipe = m_GfxPipelineR1;
     if (grassR1 >= 2 && m_GfxPipelineR1V != VK_NULL_HANDLE) gfxPipe = m_GfxPipelineR1V;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxPipe);
+    // r_grass_prepass: lay the depth with the cheap cutout-only twin first, then
+    // shade with a pipeline that tests but does not write depth. The lit FS keeps
+    // its `discard`, so with depth WRITE on the hardware has to run it before the
+    // depth test for every blade layer; without the write early-Z rejects the
+    // hidden layers. Full grass FS only (the R1 variants stay single-pass).
+    VkPipeline litNoZW = VK_NULL_HANDLE;
+    if (ps_r_grass_prepass && grassR1 == 0 && m_GfxPipelineDepth != VK_NULL_HANDLE)
+        litNoZW = (gfxPipe == m_GfxPipelineInst) ? m_GfxPipelineInstNoZW : m_GfxPipelineNoZW;
+    const bool prepass = (litNoZW != VK_NULL_HANDLE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prepass ? m_GfxPipelineDepth : gfxPipe);
     vkCmdPushConstants(cmd, m_GfxPipelineLayout,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(m_GfxConstants), &m_GfxConstants);
@@ -819,7 +839,15 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 m_GfxPipelineLayout, 1, 1, &envSet, 0, nullptr);
 
-    // Per-type: bind diffuse, bind VBs, bind IB, draw indirect.
+    // Evaluate once at draw time, after the prepass and RTAO scene update.
+    const float grassAO = ps_r_rtao_grass > 0.f && ps_r_ssao_debug <= 1 &&
+        SSAOPass::Strength() > 0.f && RTAOPass::Enabled() ? ps_r_rtao_grass : 0.f;
+
+    // Per-type: bind diffuse, bind VBs, bind IB, draw indirect. Run once, or twice
+    // with r_grass_prepass (depth twin, then the lit pipeline). Push constants and
+    // set 1 survive the rebind: every grass pipeline shares m_GfxPipelineLayout.
+    for (int pass = 0; pass < (prepass ? 2 : 1); ++pass) {
+    if (pass == 1) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, litNoZW);
     for (u32 i = 0; i < nObj; ++i) {
         const VK::CDetail* obj = objects[i];
         if (!obj || !obj->m_VertexBuffer || !obj->m_IndexBuffer) continue;
@@ -834,14 +862,15 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
         const float windScale = (ps_r_grass_nowave && (obj->m_Flags & DO_NO_WAVING)) ? 0.0f : 1.0f;
         // ⚠Stages must match the DECLARED range, not the stage that happens to read
         // the field. This layout declares ONE range covering VS+FS (vk_DetailManager.cpp),
-        // so a partial update naming only VERTEX is illegal even though only the vertex
-        // shader reads wind_params — VUID-vkCmdPushConstants-offset-01796, caught 16-08.
+        // so this partial update covers both stages (AO in FS, wind in VS)
+        // for wind_params — VUID-vkCmdPushConstants-offset-01796, caught 16-08.
         // (The MV pass below looks identical but is NOT the same case: its layout
         // declares a VERTEX-only range, so VERTEX-only there is correct.)
+        const float perType[2] = {grassAO * obj->GrassAOWeight(), windScale};
         vkCmdPushConstants(cmd, m_GfxPipelineLayout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           offsetof(DetailGfxPushConstants, wind_params) + 3u * sizeof(float),
-                           sizeof(float), &windScale);
+                           offsetof(DetailGfxPushConstants, wind_params) + 2u * sizeof(float),
+                           sizeof(perType), perType);
 
         VkBuffer vbs[2] = { obj->m_VertexBuffer->GetHandle(), m_VisibleSSBO->GetHandle() };
         VkDeviceSize off[2] = { 0, u64(i) * u64(sectionSize) * sizeof(DetailInstance) };
@@ -853,6 +882,7 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
             i * sizeof(VkDrawIndexedIndirectCommand),
             1, sizeof(VkDrawIndexedIndirectCommand));
     }
+    }   // pass
 
     vkCmdEndRendering(cmd);
     // No exit transition: image stays COLOR_ATTACHMENT for Pass_Sky / UI.
@@ -892,6 +922,11 @@ void CDetailManager::RenderMotion(const VK::FrameContext& ctx, const Fmatrix& cu
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_MotionPipeline);
 
+    VkDescriptorSet envSet = VK::EnvLight::GetCurrentSet();
+    if (!envSet) return;
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            m_MotionPipelineLayout, 1, 1, &envSet, 0, nullptr);
+
     DetailMotionPushConstants pc{};
     pc.curVP            = curVP;
     pc.prevVP           = prevVP;
@@ -900,7 +935,7 @@ void CDetailManager::RenderMotion(const VK::FrameContext& ctx, const Fmatrix& cu
     pc.wind_anim        = m_GfxConstants.wind_anim;
     pc.wind_params_prev = m_MvWindParamsPrev;
     pc.wind_anim_prev   = m_MvWindAnimPrev;
-    pc.jitter.set(jitterNdcX, jitterNdcY, 0.0f, 0.0f);   // re-applied to gl_Position (jitter-free MV)
+    pc.jitter.set(jitterNdcX, jitterNdcY, m_GfxConstants.vConsts.x, m_GfxConstants.vConsts.y);   // re-applied to gl_Position (jitter-free MV)
     vkCmdPushConstants(cmd, m_MotionPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
 
     for (u32 i = 0; i < nObj; ++i) {

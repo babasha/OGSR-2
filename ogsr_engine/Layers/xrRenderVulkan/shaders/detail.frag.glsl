@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define DETAIL_ACTORS
 #define VSM_GRASS_DIRECT           // grass samples the VSM static atlas at its OWN 3D pos (b15/16/23)
 #include "vsm_sample.glsl"         // vsmSunShadow (set 1 b14) + vsmSunShadowGrassDirect
 #include "light_ubo.glsl"          // DynLight + Lighting UBO (set 1 b0) + samplers (set 1 b1..13)
@@ -15,7 +16,7 @@
 // just been re-lit. In a forest or a field that vegetation IS most of the frame, so
 // the feature was invisible for the most ordinary of reasons: it was not applied to
 // what the camera actually sees.
-#include "ddgi_receiver.glsl"   // ddgiAmbient — the same replacement the world does
+#include "ddgi_receiver.glsl"
 
 // xrRenderVulkan - detail (grass) fragment shader. set 0/binding 0 = per-type
 // diffuse (alpha-cutoff 0.5, punch-out). set 1 = the shared EnvLight, now via
@@ -32,10 +33,6 @@ float rainVisGrass(vec3 wp)
         return 1.0;
     return (n.z - 0.0015 <= texture(uRainMap, uv).r) ? 1.0 : 0.0;
 }
-
-// GTAO at this pixel - grass isn't in the prepass, so this is the AO of the GROUND
-// behind the blade (grass in a dark corner sits in the same ambient as the dirt).
-// gtaoVis / ssilBoost come from ao_sampled.glsl (they read light_ubo's uAO/uIL/L).
 
 // Sky ambient (grass samples straight up — no real normal, same light as the
 // terrain beneath it) now comes from the shared header, so grass gets the SH9
@@ -70,7 +67,7 @@ vec3 grassSkySheen(vec3 wp, float openness, float wetF)
 // ⭐ THE WHOLE BLOCK, from the shared header — not a hand-copied twin of
 // detail.vert's (the two copies' field comments had already diverged; the
 // offsets were next). Same cure as tree_gfx_push.glsl.
-#include "detail_gfx_push.glsl"   // DetailConstants (224 B) — matches DetailGfxPushConstants
+#include "detail_gfx_push.glsl"   // DetailConstants (144 B) — matches DetailGfxPushConstants
 
 // ---- INTERPOLANTS: 8 components (was 13) — see detail.vert for the diet.
 // vHemi/vSunOcc are `flat` (per-slot values from the instance record); the sun
@@ -78,6 +75,7 @@ vec3 grassSkySheen(vec3 wp, float openness, float wetF)
 layout(location = 0) in vec2  vUV;
 layout(location = 1) flat in float vHemi;    // baked per-slot hemi occlusion
 layout(location = 2) in float vHeight;
+layout(location = 6) flat in float vCoverage;
 layout(location = 3) flat in float vSunOcc;  // baked per-slot sun occlusion
 layout(location = 4) in vec3  vWPos;
 #ifdef GRASS_GI_INST
@@ -105,32 +103,64 @@ float sunShadow1(vec3 worldPos)
     return (ndc.z - 0.0015 <= texture(uShadow, uv).r) ? 1.0 : 0.0;
 }
 
-// r_grass_debug 1..11 isolation views — a BODY include (needs the varyings, pc,
-// L and sunShadow1 above). Debug-only; first against the wall when the grass
-// grows its world-state variant mask.
+// Grass skips the opaque prepass. AO, SSIL and the final gather belong
+// to the surface BEHIND the blade. Borrow them only at a confirmed contact.
+// The VSM guide stores radial distance, the gather stores axial view depth.
+float grassGroundWeight(float distanceM)
+{
+    float root = 1.0 - smoothstep(0.03, 0.36, vHeight);
+    if (root <= 0.0) return 0.0;
+    vec2 uv = gl_FragCoord.xy * L.ao_params.xy;
+    float gap;
+    if (L.shadow_params.w > 0.5)
+        gap = abs(textureLod(uVsmMask, uv, 0.0).g - distanceM);
+    else if (L.ddgi_params.z > 0.0) {
+        // A filtered depth at a silhouette can invent a contact in empty space.
+        ivec2 size = textureSize(uGather, 0);
+        ivec2 px = clamp(ivec2(uv * size), ivec2(0), size - 1);
+        gap = abs(texelFetch(uGather, px, 0).a - dot(vWPos - L.eye_pos.xyz, L.cam_dir.xyz));
+    } else
+        return 0.0;
+    return root * (1.0 - smoothstep(0.025, 0.12, gap));
+}
+
+float grassVisibility(float distanceM, out float contact)
+{
+    contact = grassGroundWeight(distanceM);
+    float strength = L.ao_params.z > 0.0 ? pc.wind_params.z : 0.0;
+    float height = smoothstep(0.02, 0.88, vHeight);
+    float nearWeight = 1.0 - smoothstep(18.0, 32.0, distanceM);
+    // Dense clusters also trap light between the stems. Keep the open
+    // tips and sparse tufts, and bound this term by the same AO control.
+    float interior = (1.0 - height) * (1.0 + height * vCoverage);
+    float roots = strength * nearWeight * interior * mix(0.35, 1.0, vCoverage);
+    // RTAO already darkens the soil using the same painted density. Bound
+    // visibility by the stronger term to avoid double shading at the base.
+    float ground = contact > 0.0 ? mix(1.0, gtaoVis(), contact) : 1.0;
+    return min(ground, 1.0 - roots);
+}
+
 #include "detail_debug.glsl"      // grassDebugColor
+
+#include "foliage_light.glsl"
+
+#include "detail_sample.glsl"
 
 void main()
 {
-    vec4 diff = texture(uDiffuse, vUV, L.spot_flash.z);   // DLSS mip bias (0 native)
-    // Alpha UNBIASED — the biased alpha mip shrinks blade coverage at the cutoff
-    // (same black-holes physics as the tree crowns under DLSS upscaling).
-    if (L.spot_flash.z != 0.0) diff.a = texture(uDiffuse, vUV).a;
-    // Mip-fade compensation (r_grass_asharp, pc.vConsts.y), DISTANCE-driven: alpha
-    // MIPs average the blade against its transparent background, so far grass
-    // dissolves see-through. NOT lod-driven — textureQueryLod is high on thin
-    // blades even right at the camera (minification is geometric, not distance),
-    // which striped/fringed near grass in-game. Distance ramp: untouched inside
-    // 15 m, full boost (1 + 4·asharp) by 60 m.
-    // camDist: ONE length for the mip-fade, the AO parallax fade and the fog —
-    // this used to be computed three times from the same two vectors.
     float camDist = length(vWPos - L.eye_pos.xyz);
-    diff.a *= 1.0 + smoothstep(15.0, 60.0, camDist) * 4.0 * pc.vConsts.y;
-    // Alpha-test cutoff is live-tunable via r_grass_aref (pc.vConsts.x). Lower =
-    // fatter/denser blades (kills the "see-through" look); fall back to 0.5 if
-    // the push slot is ever zero.
-    float aref = pc.vConsts.x > 0.001 ? pc.vConsts.x : 0.5;
-    if (diff.a < aref) discard;
+    // Get a two-sided plane orientation before the cutout. This controls
+    // broad sky exposure only, never probe bias or specular reflection.
+    vec3 plane = cross(dFdx(vWPos), dFdy(vWPos));
+    float up = abs(plane.y) * inversesqrt(max(dot(plane, plane), 1e-24));
+    vec4 diff = sampleGrass(uDiffuse, vUV, camDist, pc.vConsts.xy);
+#ifdef GRASS_DEPTH_ONLY
+    // r_grass_prepass: the depth twin. Same VS, same cutout code on the same
+    // interpolants, so it keeps exactly the fragments the colour pass keeps;
+    // colour writes are masked off in the pipeline. Everything below is lighting.
+    outColor = vec4(0.0);
+    return;
+#endif
 
 #ifdef DETAIL_R1
     // nfs22 (Switch): R1 detail lighting -- the tuft's baked sun occlusion and sky openness times the environment's sun
@@ -146,14 +176,15 @@ void main()
 
     // r_grass_debug: lighting-component isolation views (see grassDebugColor).
     int gdbg = int(L.spot_params.z + 0.5);
-    if (gdbg > 0) {
-        outColor = vec4(grassDebugColor(gdbg, diff.rgb), 1.0);
+    if (gdbg > 0 && gdbg != 9) {
+        outColor = vec4(grassDebugColor(gdbg), 1.0);
         return;
     }
 
     // r_ssao_debug 1: grass shows the APPLIED AO factor too (see world_frag_body).
     if (L.ao_params.w > 0.5) {
-        outColor = vec4(vec3(gtaoVis()), 1.0);
+        float contact;
+        outColor = vec4(vec3(grassVisibility(camDist, contact)), 1.0);
         return;
     }
     // r_sf_debug 5: surface classification - grass (cyan).
@@ -187,63 +218,44 @@ void main()
         float sunSh = (L.shadow_params.w > 0.5)
             ? vsmSunShadowGrassDirect(vWPos, L.spot_params.w)
             : sunShadow1(vWPos);
-        sunPart *= sunSh;
+        // Only exposed tips receive the full forward-scattering lobe.
+        // Leave diffuse light, snow, and already-shadowed leaves alone.
+        vec3 leaf = foliageSun(diff.rgb, vWPos, snow, 1.0);
+        float shelter = vCoverage * (1.0 - smoothstep(0.08, 0.92, vHeight));
+        sunPart *= sunSh * (leaf - max(leaf - 1.0, vec3(0.0)) * shelter);
     }
 
-    // Ambient = sky-cube light x baked per-slot hemi occlusion (vColor.r). L.ambient
-    // = real env ambient (carries r_ambient_floor). GTAO gates it (sun/dyn untouched).
-    // GTAO/SSIL are SCREEN-SPACE, resolved on the opaque surface BEHIND the blade
-    // (grass skips the prepass). Right next to that surface this is the correct
-    // ambient (dark-corner case the gtaoVis comment describes); when the background
-    // sits METERS behind the blade, its occlusion band (fence-base corner AO, a
-    // building's shadowed wall) painted itself onto the lit foreground tuft — the
-    // "shadow seen through the grass". Same parallax principle as the direct VSM
-    // sun sampling above: fade both toward neutral by how far behind the blade the
-    // mask's recorded surface sits (mask G = resolved surface view distance; VSM
-    // sessions only — without the mask the distance source doesn't exist).
-    float aoPar = 0.0;
-    if (L.shadow_params.w > 0.5) {
-        float mg = texture(uVsmMask, gl_FragCoord.xy * L.ao_params.xy).g;
-        aoPar = smoothstep(0.15, 0.6, mg - camDist);
-    }
-    // The analytic sky fill this blade used to live on, kept as its own name because
-    // the probe field REPLACES exactly this quantity — same rule, same reason as the
-    // world receivers (adding would count the sky twice; see ddgi_receiver.glsl).
-    //
-    // ⚠ A BLADE HAS NO NORMAL. It is a crossed billboard, and every ambient term here
-    // already answers "what arrives from straight up" (skyAmbientUp, the up-reflected
-    // sheen). The field is sampled the same way for the same reason — asking it along
-    // a fake per-vertex normal would make two blades of one tuft disagree about the
-    // light in a way nothing in the scene justifies.
-    // `vHemi` is the BAKED openness this shader already trusts for sky access, so
-    // it plays the part bakeOcc x dynHemi plays in the world sum.
-    const vec3 gUp   = vec3(0.0, 1.0, 0.0);
-    const vec3 skyFillG = skyAmbientUp() * (vHemi * L.sky_params.y);
+    float contact;
+    float visibility = grassVisibility(camDist, contact);
+    // The final gather is resolved at opaque depth, even when all
+    // bilateral taps miss. Use world-space probes across the whole tuft.
+    float giFade = L.ddgi_params.x > 0.0 ? ddgiVolumeFade(vWPos) : 0.0;
+    float weight = L.ddgi_params.x * giFade;
+    vec3 fill = skyAmbientUp() * (vHemi * L.sky_params.y);
+    if (weight > 0.0) {
 #ifdef GRASS_GI_INST
-    // The field sample is per-TUFT (vGI9); the WEIGHT is rebuilt here at the
-    // blade's own position — k = r_ddgi_light × volume fade, exactly what the
-    // per-pixel path folded inside ddgiAmbient — so the volume-edge crossfade
-    // stays per-pixel smooth. The fade is then REUSED for the flat-ambient gate
-    // below (the tree does the same through vGI.w: taken once, never recomputed).
-    // ddgiAmbientFromField keeps the genuinely per-pixel parts: the single
-    // gather tap and the baked-sky multiply.
-    const float giFadeG  = ddgiVolumeFade(vWPos);
-    const vec3  ambFillG = ddgiAmbientFromField(skyFillG,
-                               vec4(unpackRGB9E5(vGI9), L.ddgi_params.x * giFadeG), vHemi,
-                               dot(vWPos - L.eye_pos.xyz, L.cam_dir.xyz));
-    vec3 ambient = (ambFillG + L.ambient.rgb * (1.0 - L.ddgi_params.w * giFadeG))
+        vec3 gi = unpackRGB9E5(vGI9);
 #else
-    const vec3 ambFillG = ddgiAmbient(skyFillG, vWPos, gUp,
-                                      normalize(L.eye_pos.xyz - vWPos), vHemi);
-    // r_gi_flat, in step with the world receivers: whatever share of the fill the
-    // field is answering, the flat weather constant gives up. Grass and ground have
-    // to fade it by the SAME factor or the ground darkens away from what stands on it.
-    // ⚠ ddgiVolumeFade for the same reason as the world receivers (see
-    // world_frag_body): frame-uniform, it strips the fill past the volume edge.
-    vec3 ambient = (ambFillG + L.ambient.rgb * (1.0 - L.ddgi_params.w * ddgiVolumeFade(vWPos)))
+        const vec3 upN = vec3(0.0, 1.0, 0.0);
+        vec3 gi = ddgiSampleIrradiance(vWPos, upN, normalize(L.eye_pos.xyz - vWPos), upN);
 #endif
-                 * coloredAO(mix(gtaoVis(), 1.0, aoPar), diff.rgb)
-                 * mix(ssilBoost(), vec3(1.0), aoPar);   // + SSIL bounce (ambient only, same parallax fade)
+        fill = mix(fill, gi * mix(1.0, vHemi, L.ddgi_params.y), weight);
+    }
+    vec3 ambient = (fill + L.ambient.rgb * (1.0 - L.ddgi_params.w * giFade))
+                 * coloredAO(visibility, diff.rgb);
+    if (contact > 0.0) ambient *= mix(vec3(1.0), ssilBoost(), contact);
+
+    // Leaves buried inside a clump see less sky. Taper the response
+    // towards the open tips and the distant LOD.
+    float nearWeight = 1.0 - smoothstep(8.0, 24.0, camDist);
+    float exposed = smoothstep(0.02, 0.83, vHeight);
+    float skyAccess = mix(0.52, 1.0, exposed) * mix(0.65, 1.0, up);
+    ambient *= mix(1.0, skyAccess, nearWeight);
+
+    if (gdbg == 9) {
+        outColor = vec4(ambient, 1.0);
+        return;
+    }
 
     vec3 col = diff.rgb * (ambient + sunPart + dynLightsFoliage(vWPos));
 

@@ -223,6 +223,20 @@ float   s_zCentre     = 0.f;                  // light-space centre of the depth
 // s_lodBias its integer quantization with a deadband (no boundary flip-flop).
 float s_throttleVal = 0.f;
 u32   s_lodBias     = 0;
+// FAILED-PROBE BACK-OFF. A step DOWN is a probe of the finer level. Street, budget 1.6:
+// bias 1 costs 1.17 ms, bias 0 costs 2.35, so every probe failed within ~5 frames and
+// the controller drifted back down 0.25 in ~27 calm frames: a 1 Hz limit cycle (8% of
+// frames at bias 0, +1.2 ms GPU each, plus a shadow-resolution pop each time). After a
+// probe fails (bias back up within kProbeWindow frames) the next one waits 2 s, doubling
+// to 32 s; a probe that survives kProbeWindow frames resets the wait. While it waits,
+// the controller is held at the deadband edge so the probe, when it comes, starts from
+// the same state as before (no longer climb back from a decayed s_throttleVal).
+u32   s_thFrameNo    = 0;
+u32   s_thProbeFrame = 0;      // frame of the last step down (0 = none pending)
+u32   s_thBackoff    = 0;      // frames to wait after a failed probe (0 = no failure yet)
+u32   s_thHoldUntil  = 0;
+constexpr u32 kProbeWindow = 30;
+constexpr u32 kBackoffMin  = 120, kBackoffMax = 1920;   // ~2 s .. ~32 s at 60 fps
 
 // Throttle/dirty TELEMETRY (r_vsm_debug or r_profiler): 3-second windows so the log can
 // attribute "who eats what" — Total VSM cost avg/max + % of frames over budget, % of time
@@ -1636,9 +1650,26 @@ void BeginFrame(const Fvector& camPos, VkExtent2D screen)
         // a boundary (relief now), bias DOWN only after it recedes 0.25 below it — with the
         // -0.01 down-step that's ≥25 calm frames, so the marked level set never flip-flops.
         const u32 prevBias = s_lodBias;
+        ++s_thFrameNo;
+        const bool held = ps_r_vsm_throttle && ps_r_vsm_cache && s_thFrameNo < s_thHoldUntil;
+        if (held && s_lodBias > 0u && s_throttleVal < float(s_lodBias) - 0.24f)
+            s_throttleVal = float(s_lodBias) - 0.24f;   // park at the deadband edge
+        if (s_thProbeFrame && s_thFrameNo - s_thProbeFrame > kProbeWindow) {
+            s_thProbeFrame = 0; s_thBackoff = 0;         // the finer level held: probe freely again
+        }
         const u32 q = (u32)s_throttleVal;
-        if (q > s_lodBias) s_lodBias = q;
-        else if (s_lodBias > 0u && s_throttleVal < float(s_lodBias) - 0.25f) s_lodBias--;
+        if (q > s_lodBias) {
+            if (s_thProbeFrame && s_thFrameNo - s_thProbeFrame <= kProbeWindow) {   // the probe failed
+                s_thBackoff   = s_thBackoff ? _min(s_thBackoff * 2u, kBackoffMax) : kBackoffMin;
+                s_thHoldUntil = s_thFrameNo + s_thBackoff;
+                s_thProbeFrame = 0;
+            }
+            s_lodBias = q;
+        }
+        else if (!held && s_lodBias > 0u && s_throttleVal < float(s_lodBias) - 0.25f) {
+            s_lodBias--;
+            s_thProbeFrame = s_thFrameNo;
+        }
         s_thBiasHist[s_lodBias >= 2u ? 2u : s_lodBias]++;
         if (s_lodBias != prevBias)   // rare + THE key A/B event → always log
             Msg("[VK VSM] throttle: bias %u -> %u (ctl=%.2f, VSMtotal=%.2fms, budget=%.2f)",
@@ -2270,7 +2301,9 @@ void MarkPages(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen, c
     if (RImplementation.Trees && RImplementation.Trees->IsBuilt()) {
         const VkBuffer hzbMax = (ps_r_vsm_hzb && s_pageMax) ? s_pageMax->GetHandle() : VK_NULL_HANDLE;
         const int zbTreeS = binSub ? VK::Prof::ZoneBegin(cmd, "Bins/TreeS") : -1;
-        RImplementation.Trees->VsmBin(cmd, s_pageTable->GetHandle(), s_slotDirty->GetHandle(), s_dynPageUsed->GetHandle(), s_ubo[cur]->GetHandle(), s_pageList->GetHandle(), hzbMax);   // static (far) trees — always
+        // 4th buffer = the residency's clear-draw command, whose instanceCount (word 1) is the dirty page count: the static bin
+        // skips its page walks when it is 0 (vsm_tree_bin mode 0). Mode 0 never touched the dynUsed slot before.
+        RImplementation.Trees->VsmBin(cmd, s_pageTable->GetHandle(), s_slotDirty->GetHandle(), s_drawClear->GetHandle(), s_ubo[cur]->GetHandle(), s_pageList->GetHandle(), hzbMax);   // static (far) trees — always
         if (zbTreeS >= 0) VK::Prof::ZoneEnd(cmd, zbTreeS);
         if (!s_dynSkip) {   // near wind crowns — throttled with the rest of the dyn pass
             // NB: this zone also absorbs the hull_cmd barrier's drain of every prior bin

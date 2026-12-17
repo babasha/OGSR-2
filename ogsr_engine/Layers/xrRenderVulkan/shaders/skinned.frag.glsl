@@ -12,6 +12,7 @@
 #include "cluster_lights.glsl"    // clustered forward (set 2 bindings 17-19, r_clustered)
 #include "shadow_common.glsl"     // spotShadowF/pointShadowF/cascTap/cascSample/sunShadow
 #include "env_common.glsl"        // gtaoVis*/coloredAO/ssilBoost/skyAmbient/ibl* (pulls sky_ambient)
+#include "ddgi_receiver.glsl"
 #include "nx_fog.glsl"            // 10-10: the fog fades into the sky behind (r_fog_sky)
 #include "world_variants.glsl"    // SPEC_IBL/DEBUG/LAMPSH/RRGUIDE -- the world's frame variants (before light_shade)
 #include "light_shade.glsl"       // shadeDynLight/dynLights
@@ -132,6 +133,7 @@ void main()
     // for the HUD (its bones are view-relative - v_wpos is not a world position).
     // The NPC is its OWN caster in the map - sample offset along the normal so
     // thin limbs don't self-shadow (acne would eat the whole sun term).
+    float sunGain = 1.0;
     if (ndl > 0.0 && !hud) {
         // VSM screen-space mask (r_vsm) vs cascade. NOTE: the VSM atlas has no skinned
         // casters yet → NPC self-shadow returns with that work; static-cast shadows
@@ -139,6 +141,8 @@ void main()
         float sunSh = (L.puddle_geo.w > 0.5) ? pc.hemi      // no shadow maps: the object's own sky visibility stands in
                     : (L.shadow_params.w > 0.5) ? vsmSunShadow(gl_FragCoord.xy * L.ao_params.xy)
                                                 : sunShadow(v_wpos + N * 0.05);
+        if (L.puddle_geo.w < 0.5)
+            sunGain = windowSunGain(v_wpos, L.rain_vp, pc.hemi, sunSh, L.sun_color.rgb);
         ndl *= sunSh;
     }
 
@@ -154,17 +158,33 @@ void main()
     // so a sky-cube sample in N is meaningless there).
     // GTAO gates ambient/hemi like the world shaders - never for the HUD
     // (hands would inherit the AO of whatever wall is behind them on screen).
-    vec3 occ = !hud ? coloredAO(gtaoVisSkinned(), base.rgb) * ssilBoost() : vec3(1.0);   // HUD path = vec3(1) → no IL on hands
-    vec3 skyFill = !hud ? skyAmbient(N) * (L.sky_params.y * 0.7 * pc.hemi)
-                                      : vec3(0.0);   // HUD: light fully replaced below
-    vec3 light = L.ambient.rgb * occ
-               + skyFill * occ
-               + sun * ndl;
-
-    // Dynamic point/spot lights - skip for the HUD (v_wpos is not world-space
-    // there; the flat hudLight floor below keeps hands readable instead).
-    if (!hud)
+    vec3 light = sun * (ndl * sunGain);
+    if (!hud) {
+        vec3 bent = gtaoBentN(N);
+        float visibility = gtaoVisSkinned();
+        vec3 ao = coloredAO(visibility, base.rgb);
+        vec3 detail = ssilBoost();
+        vec3 sky = skyAmbient(bent) * (L.sky_params.y * 0.7 * pc.hemi);
+        vec3 indirect = sky * (ao * detail);
+        float flatK = 1.0;
+        // The screen gather belongs to the opaque prepass surface. Glass
+        // and view-relative HUD geometry cannot use that receiver.
+        if (!isGlass && L.ddgi_params.x > 0.0) {
+            vec3 unused;
+            indirect = ddgiSurfaceAmbient(sky, v_wpos, N, bent, pc.hemi,
+                                          visibility, ao, detail, flatK, unused);
+        }
+        vec3 fill = L.ambient.rgb * (ao * detail) * flatK + indirect;
+        // Deeply sheltered models have no sky term. Keep some diffuse room
+        // light when probes are absent or too dark, retaining contact AO.
+        if (!isGlass && pc.hemi < 0.5) {
+            float shelter = 1.0 - smoothstep(0.0, 0.5, pc.hemi);
+            vec3 room = L.ambient.rgb + min(3.0 * L.ambient.rgb, vec3(0.030));
+            fill = mix(fill, max(fill, room * (ao * detail)), shelter);
+        }
+        light += fill;
         light += dynLights(v_wpos, N);
+    }
 
     // First-person HUD (hands/weapon): the bones live in a view-relative space, so
     // dotting their normals against the world-space sun gives an unreliable (often

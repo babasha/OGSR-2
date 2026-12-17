@@ -78,6 +78,15 @@ layout(std430, set = RT_SET, binding = RT_B_MATS)   readonly buffer RtMats   { u
 // multi-bounce feedback ring, and this knob is exactly how someone would get there.
 float rtAlbedoBoost = 1.0;
 
+// Limit the reflectance of a bounce without clipping R, G and B separately.
+// A warm wall should still return warm light when the indoor gain is high.
+vec3 rtBounceAlbedo(vec3 base)
+{
+    const vec3 a = max(base, vec3(0.0)) * rtAlbedoBoost;
+    const float peak = max(a.r, max(a.g, a.b));
+    return a * (0.9 / max(0.9, peak));
+}
+
 // Material slot -> (fallback linear albedo rgb, texture slot in w; w < 0 = no texture).
 layout(std430, set = RT_SET, binding = RT_B_ALBEDO) readonly buffer RtAlbedo { vec4  rtAlbedoTab[]; };
 
@@ -224,8 +233,11 @@ bool rtAlphaAccept(uint tri, vec2 bary, float t)
 // essentially the forest). A consumer that cannot afford a million leaf cards can
 // therefore drop them without a second BVH — 0xFF, the default, keeps everything
 // and is what every caller before the final gather used.
-RTHit rtTraceClosestMasked(vec3 o, vec3 d, float tmin, float tmax, uint mask)
+// Defer only the committed hit's diffuse lookup. Candidate opacity must
+// still be resolved during traversal, including for fixed relocation rays.
+RTHit rtTraceGeometry(vec3 o, vec3 d, float tmin, float tmax, uint mask, out vec2 bary)
 {
+    bary = vec2(0.0);
     RTHit h;
     h.hit = false; h.dist = tmax; h.pos = o + d * tmax; h.nrm = -d; h.albedo = vec3(0.0);
     h.back = false; h.prim = 0u;
@@ -256,7 +268,7 @@ RTHit rtTraceClosestMasked(vec3 o, vec3 d, float tmin, float tmax, uint mask)
     const uint  prim = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true))
                      + uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
     const float t    = rayQueryGetIntersectionTEXT(rq, true);
-    const vec2  bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
 
     const vec3 v0 = rtVertex(prim * 3u + 0u);
     const vec3 v1 = rtVertex(prim * 3u + 1u);
@@ -276,10 +288,14 @@ RTHit rtTraceClosestMasked(vec3 o, vec3 d, float tmin, float tmax, uint mask)
     h.pos    = o + d * t;
     h.nrm    = n;
     h.prim   = prim;
+    return h;
+}
+
+vec3 rtHitAlbedo(uint prim, vec2 bary, float t)
+{
 
     const uint slot = rtAttr[prim * 4u + 0u];
     const vec4 tab  = rtAlbedoTab[min(slot, uint(rtAlbedoTab.length() - 1))];
-    h.albedo = min(tab.rgb * rtAlbedoBoost, vec3(0.9));
 #ifdef RT_TEX_SET
     if (tab.w >= 0.0) {
         const vec2 uv = rtUVAt(prim, bary);
@@ -299,9 +315,17 @@ RTHit rtTraceClosestMasked(vec3 o, vec3 d, float tmin, float tmax, uint mask)
         // colour arc lands, this is the line that changes.
         // Cap at 0.9: a surface that returns more than it received makes the
         // multi-bounce feedback ring.
-        h.albedo = min(c * rtAlbedoBoost, vec3(0.9));
+        return rtBounceAlbedo(c);
     }
 #endif
+    return rtBounceAlbedo(tab.rgb);
+}
+
+RTHit rtTraceClosestMasked(vec3 o, vec3 d, float tmin, float tmax, uint mask)
+{
+    vec2 bary;
+    RTHit h = rtTraceGeometry(o, d, tmin, tmax, mask, bary);
+    if (h.hit) h.albedo = rtHitAlbedo(h.prim, bary, h.dist);
     return h;
 }
 
@@ -380,20 +404,13 @@ float rtIndoorUp(vec3 P, float reach, vec2 jitter)
          ? 1.0 : 0.0;
 }
 
-// Outgoing radiance at a hit: sun through a shadow ray + a crude sky term.
+// Visible cosine for direct sunlight, shared by GI and the preview.
 //
 // ⭐NO 1/PI. The engine's direct lighting is `albedo * sun_color * NdL` with no
 // physical normalisation, and a probe that integrated a DIFFERENT convention
 // would come out consistently darker than the surfaces around it. Matching the
 // engine matters more here than matching radiometry.
-//
-// `skyAtN` is the sky radiance ALREADY EVALUATED for this hit's normal. It is a
-// parameter rather than a constant times a lobe because the two callers have very
-// different skies available: the debug preview carries one env colour in a push
-// block, while the probe trace can evaluate the real SH9 sky in its own set — and
-// the probe's answer has to agree with the analytic sky fill it replaces, or the
-// swap reads as an exposure change instead of as GI.
-vec3 rtShadeHitSky(RTHit h, vec3 toSun, vec3 sunColor, vec3 skyAtN, float shadowRange)
+float rtDirectSun(RTHit h, vec3 toSun, float shadowRange)
 {
     const float ndl = max(0.0, dot(h.nrm, toSun));
     float vis = 0.0;
@@ -403,7 +420,18 @@ vec3 rtShadeHitSky(RTHit h, vec3 toSun, vec3 sunColor, vec3 skyAtN, float shadow
         // r_rtao_bias), and a shadow ray starting inside a face self-shadows.
         vis = rtOccluded(h.pos + h.nrm * 0.02, toSun, 0.01, shadowRange) ? 0.0 : 1.0;
     }
-    return h.albedo * (sunColor * (ndl * vis) + skyAtN);
+    return ndl * vis;
+}
+
+// `skyAtN` is the sky radiance ALREADY EVALUATED for this hit's normal. It is a
+// parameter rather than a constant times a lobe because the two callers have very
+// different skies available: the debug preview carries one env colour in a push
+// block, while the probe trace can evaluate the real SH9 sky in its own set — and
+// the probe's answer has to agree with the analytic sky fill it replaces, or the
+// swap reads as an exposure change instead of as GI.
+vec3 rtShadeHitSky(RTHit h, vec3 toSun, vec3 sunColor, vec3 skyAtN, float shadowRange)
+{
+    return h.albedo * (sunColor * rtDirectSun(h, toSun, shadowRange) + skyAtN);
 }
 
 // Flat-sky convenience form: one colour split over a crude hemisphere lobe. What
@@ -443,7 +471,29 @@ layout(std430, set = RT_SET, binding = RT_B_LIGHTS) readonly buffer RtLights {
     vec4 rtLight[];   // 3 vec4 per light: pos+range, colour+isSpot, dir+cos(half)
 };
 
-vec3 rtShadeLights(vec3 P, vec3 N, int count, float maxRange)
+#include "window_light.glsl"
+
+// Off-screen GI hits have no baked hemi or rain map. Trace vertically
+// against structure only, with the same height band as windowRoof.
+// Cache the result for all visible sources at this hit. A negative value
+// means untested, zero skips the test for open WRC cells.
+float rtWindowRoof(vec3 P, vec3 N, inout float roof)
+{
+    if (roof < 0.0) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, rtTLAS, gl_RayFlagsOpaqueEXT, 0x01u,
+                              P + N * 0.003, 0.05, vec3(0,1,0), 8.0);
+        while (rayQueryProceedEXT(rq)) {}
+        roof = 0.0;
+        if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            float h = rayQueryGetIntersectionTEXT(rq, true);
+            roof = smoothstep(0.30, 0.95, h) * (1.0 - smoothstep(5.0, 8.0, h));
+        }
+    }
+    return roof;
+}
+
+vec3 rtShadeLights(vec3 P, vec3 N, int count, float maxRange, float roof)
 {
     vec3 acc = vec3(0.0);
     for (int i = 0; i < count; ++i) {
@@ -464,7 +514,17 @@ vec3 rtShadeLights(vec3 P, vec3 N, int count, float maxRange)
         // "nothing built", which would let a lamp shine through a wall that exists.
         if (rtOccluded(P + N * 0.02, ld, 0.01, min(dist * 0.99, maxRange))) continue;
 
-        acc += lcol.rgb * w;
+        // Only a visible outdoor emitter can contribute the entry term.
+        // Use the shadow ray above even for lights outside the raster pool.
+        float direct = w;
+        if (dist <= maxRange && rtWindowRoof(P, N, roof) > 0.0 &&
+            rtIndoorUp(lpos.xyz, 8.0, vec2(0.0)) < 0.5) {
+            if (lcol.w > 0.5)
+                direct *= 1.0 + WINDOW_SPOT_EXTRA * roof;
+            else
+                direct += WINDOW_POINT_EXTRA * roof * windowFalloff(dist, lpos.w) * ndl;
+        }
+        acc += lcol.rgb * direct;
     }
     return acc;
 }

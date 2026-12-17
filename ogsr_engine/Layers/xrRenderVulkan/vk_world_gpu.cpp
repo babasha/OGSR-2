@@ -3028,7 +3028,14 @@ void DrawDepth(VkCommandBuffer cmd, const Fmatrix& viewProj, bool displaceTerrai
     const bool hoist = (ps_r_world_push_hoist != 0);
     constexpr u32 kAtArefOffset = sizeof(Fmatrix) + 2 * sizeof(float);   // 72 -- aref в ATPush
 
-    for (u32 g = 0; g < nGroups; ++g) {
+    // The depth-offset terrain shader traces the height field before exporting
+    // depth. Lay down cheaper building occluders first. Keep group IDs intact:
+    // both indirect-count buffers and the late HZB pass index the original list.
+    u32 first = 0;
+    if (displaceTerrain)
+        while (first < nGroups && s_groups[first].mat->isTerrain) ++first;
+    for (u32 i = 0; i < nGroups; ++i) {
+        const u32 g = i < nGroups - first ? i + first : i - (nGroups - first);
         const Group& grp = s_groups[g];
         WorldMaterial* mat = grp.mat;
 
@@ -3122,6 +3129,9 @@ void DrawNormals(VkCommandBuffer cmd, const Fmatrix& viewProj, DrawSet set)
     VkPipelineLayout layoutSolid = PipelineCache::GetNormalLayout();
     VkPipelineLayout layoutAT    = PipelineCache::GetNormalATLayout();
     if (layoutSolid == VK_NULL_HANDLE) return;
+    BlUpdate();
+    const auto layoutBl = PipelineCache::GetNormalBindlessLayout();
+    const auto blSet = s_bindless ? s_blSet[CommandManager.GetCurrentFrame() % kBlFrames] : VK_NULL_HANDLE;
     const u32 nGroups = (u32)s_groups.size();
     u32 nDrawn = 0, nTerrain = 0, nNoPipe = 0;   // coverage diag (see the tail)
 
@@ -3144,21 +3154,26 @@ void DrawNormals(VkCommandBuffer cmd, const Fmatrix& viewProj, DrawSet set)
         const bool at = mat && mat->alphaRef >= 0.f;
         if (at && (layoutAT == VK_NULL_HANDLE || mat->set == VK_NULL_HANDLE)) continue;
 
-        VkPipeline pipe = at ? PipelineCache::GetNormalATPipeline(grp.stride, grp.tcOffset)
+        // grp.mat only describes the first mesh of a bindless group.
+        const bool bl = grp.bindless && grp.tcOffset == 24 && grp.stride >= 32 && layoutBl && blSet;
+        const bool lmap = bl || (!grp.bindless && PipelineCache::HasNormalLightmap(mat, grp.stride, grp.tcOffset));
+        const bool textured = at || lmap;
+        VkPipeline pipe = textured ? PipelineCache::GetNormalATPipeline(grp.stride, grp.tcOffset, bl)
                              : PipelineCache::GetNormalPipeline(grp.stride);
         if (pipe == VK_NULL_HANDLE) { ++nNoPipe; continue; }
-        VkPipelineLayout layout = at ? layoutAT : layoutSolid;
+        VkPipelineLayout layout = bl ? layoutBl : (textured ? layoutAT : layoutSolid);
 
         if (layout != lastLayout) { lastLayout = layout; lastMatSet = VK_NULL_HANDLE; lastPipe = VK_NULL_HANDLE; lastVB = VK_NULL_HANDLE; lastIB = VK_NULL_HANDLE; vpPushedFor = VK_NULL_HANDLE; }
         if (pipe != lastPipe) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); lastPipe = pipe; lastVB = VK_NULL_HANDLE; lastIB = VK_NULL_HANDLE; }
-        if (at && mat->set != lastMatSet) {
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &mat->set, 0, nullptr);
-            lastMatSet = mat->set;
+        const VkDescriptorSet materialSet = bl ? blSet : (textured ? mat->set : VK_NULL_HANDLE);
+        if (textured && materialSet != lastMatSet) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &materialSet, 0, nullptr);
+            lastMatSet = materialSet;
         }
 
         // The GPU set is baked in world space: identity model, so the rows stay
         // identity and misc.y = 0 tells the VS to skip the rotation entirely.
-        const VkShaderStageFlags stg = at ? (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
+        const VkShaderStageFlags stg = textured ? (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
                                           : VK_SHADER_STAGE_VERTEX_BIT;
         if (hoist) {
             // Всё, кроме misc.x (=aref), в этом цикле постоянно: mvp + единичные
@@ -3173,7 +3188,7 @@ void DrawNormals(VkCommandBuffer cmd, const Fmatrix& viewProj, DrawSet set)
                 vkCmdPushConstants(cmd, layout, stg, 0, kNormalMiscOffset, &head);
                 vpPushedFor = layout;
             }
-            const float misc[4] = { at ? mat->alphaRef : -1.f, 0.f, 0.f, 0.f };
+            const float misc[4] = { at ? mat->alphaRef : -1.f, 0.f, lmap ? 1.f : 0.f, 0.f };
             vkCmdPushConstants(cmd, layout, stg, kNormalMiscOffset, sizeof(misc), misc);
         } else {
             PipelineCache::NormalPush push{};
@@ -3183,6 +3198,7 @@ void DrawNormals(VkCommandBuffer cmd, const Fmatrix& viewProj, DrawSet set)
             push.mj[3] = 1.0f / 1024.0f;
             push.misc[0] = at ? mat->alphaRef : -1.f;
             push.misc[1] = 0.f;
+            push.misc[2] = lmap ? 1.f : 0.f;
             vkCmdPushConstants(cmd, layout, stg, 0, sizeof(push), &push);
         }
 

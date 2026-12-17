@@ -8,6 +8,17 @@
 // DLSS Ray Reconstruction guide G-buffer — see vk_rr_guides.h for the why.
 #include "stdafx.h"
 #include "vk_rr_guides.h"
+#include "vk_dlss.h"
+#include "vk_fsr.h"
+#include "vk_rt_scene.h"
+
+extern u32 ps_r_dlss;
+extern int ps_r_fsr;
+extern int ps_r_rt_reflections;
+extern int ps_r_rtao;
+extern int ps_r_ssao_debug;
+extern float ps_r_ddgi_light;
+extern float ps_r_gi_froxel;
 #include "HW_Vulkan.h"
 #include "vk_image.h"        // VK::CreateImage2D / CreateImageView
 #include "vk_barriers.h"     // ImageBarrier
@@ -70,7 +81,26 @@ namespace {
     }
 }
 
-bool Wanted() { return ps_r_dlss_rr != 0; }
+bool Requested()
+{
+    if (!ps_r_dlss_rr || !VK::Dlss::RayReconAvailable() || VK::Dlss::NeuralRenderEnabled())
+        return false;
+    // FSR and RR both own the final reconstruction slot. Honour an explicit
+    // FSR selection when DLSS is off. Never call Fsr::Enabled() here: it
+    // queries Dlss::Upscaling() in turn.
+    if (!ps_r_dlss && ps_r_fsr && VK::Fsr::Available()) return false;
+    if (ps_r_dlss_rr == 1) return true;
+    // r_gi 0 leaves the probe producers warm. Only the lighting consumers
+    // count. Do not follow transient TLAS readiness or per-frame visibility.
+    return VK::RTScene::Supported() && (ps_r_ddgi_light > 0.f || ps_r_gi_froxel > 0.f
+        || ps_r_rtao != 0 || ps_r_rt_reflections != 0);
+}
+bool Wanted()
+{
+    // AO diagnostics show visibility or debug vectors, not lit material colour.
+    return ps_r_ssao_debug == 0 && Requested();
+}
+
 bool Ready()  { return s_ready; }
 
 VkExtent2D Extent()     { return s_extent; }
@@ -107,8 +137,9 @@ void EnsureSize(VkExtent2D extent)
     if (!Wanted()) {
         if (s_ready) {
             VK_DeviceWaitIdleLocked();
+            VK::Dlss::ReleaseIdleRR();
             Destroy();
-            Msg("[VK RR] guide targets released (r_dlss_rr 0)");
+            Msg("[VK RR] guide targets released (RR inactive)");
         }
         return;
     }

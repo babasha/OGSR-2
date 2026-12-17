@@ -197,8 +197,9 @@ struct LightUBO {
     // 10-10 the fog dissolves into the SKY (r_fog_sky, Switch preset): rgb = the sky draw's tint (sky_color x 1.7,
     // linear), w = its horizon band (r_sky_fog_horizon, > 0 while on; 0 = the flat fog_color, as before). Appended last.
     float fog_sky[4];
+    float grass_actors[2][4][4]; // current / previous foot positions + radius
 };
-static_assert(sizeof(LightUBO) == 128 + 16 + 48 * kMaxGpuLights + 80 + 64 + 64 + 48 + 16 + 16 + 80 + 112 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 * 256 + 64 + 16 + 16 + 64 + 64 * Lights::kMaxShadowSpots + 64 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 144 + 16,
+static_assert(sizeof(LightUBO) == 128 + 16 + 48 * kMaxGpuLights + 80 + 64 + 64 + 48 + 16 + 16 + 80 + 112 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 * 256 + 64 + 16 + 16 + 64 + 64 * Lights::kMaxShadowSpots + 64 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 144 + 16 + 128,
               "LightUBO must match the GLSL Lighting block");
 // Per-field offset guards. The size-only assert above still passes if two equal-
 // sized fields are swapped; these pin the layout at structural anchors and across
@@ -228,6 +229,7 @@ void                  Update(u32 slot, VkCommandBuffer cmd = VK_NULL_HANDLE);
 // nfs18: the sky irradiance arriving from straight up (skyAmbientUp() of the shaders), evaluated on the CPU from
 // the SH9 coefficients this frame's Update() mirrored into the UBO. false = not available yet (no SH projection).
 bool SkyAmbientUpCPU(Fvector& out);
+bool HasWetGround();  // same wetness/simulation gate as the puddle fragment pass
 VkDescriptorSet       GetCurrentSet();         // set chosen by the last Update() this frame
 bool                  SkinnedLampShadows();    // a lamp has a map or cookie this frame (skinned keeps WS_LAMPSH)
 // Crown ubershader variant bits for this frame (TreeSpec in vk_TreeManager.h,

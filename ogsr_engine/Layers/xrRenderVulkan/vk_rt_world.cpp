@@ -90,7 +90,13 @@ CVulkanBuffer s_zeroBuf;     // 2 u32 of zeroes — the pageSlotBase stand-in wh
 // The diffuse array, one entry per RT material slot. `mat` is kept so a
 // published view can be compared against the live one — texture streaming swaps
 // the image behind a material without telling anybody.
-struct MatSlot { const WorldMaterial* mat; VkImageView view; VkSampler sampler; };
+struct MatSlot {
+    const WorldMaterial* mat;
+    VkImageView view;
+    VkSampler sampler;
+    const VkImageView* terrainView = nullptr;
+    VkImageView CurrentView() const { return terrainView ? *terrainView : (mat ? mat->view : view); }
+};
 xr_vector<MatSlot> s_slots;
 
 VkDescriptorSetLayout s_texLayout = VK_NULL_HANDLE;
@@ -238,7 +244,7 @@ void PublishTexSet(u32 slot)
     for (u32 i = 0; i < kMaxMaterials; ++i) {
         // Re-read the LIVE view here rather than the one recorded at build time:
         // this publication is exactly the point where a streamed swap is picked up.
-        if (i < s_slots.size() && s_slots[i].mat) s_slots[i].view = s_slots[i].mat->view;
+        if (i < s_slots.size()) s_slots[i].view = s_slots[i].CurrentView();
         const bool have = (i < s_slots.size()) && s_slots[i].view != VK_NULL_HANDLE;
         infos[i].sampler     = have && s_slots[i].sampler ? s_slots[i].sampler : defSamp;
         infos[i].imageView   = have ? s_slots[i].view : defView;
@@ -342,6 +348,9 @@ bool Build()
         r.uvScale  = 1.0f / 1024.0f;   // level statics' SHORT2 quantisation
         r.flags    = (iType == VK_INDEX_TYPE_UINT32 ? kGrpIB32 : 0u) | (at ? kGrpAT : 0u);
 
+        if (mat && mat->isTerrain && stride == 32 && tcOffset == 24)
+            r.flags |= 4u; // terrain base UV fractions in tangent and binormal alpha
+
         // Material slot: one per distinct WorldMaterial, shared by every group
         // that draws with it.
         u32 slot = 0;
@@ -364,7 +373,21 @@ bool Build()
                 // only cutouts use.
                 const bool haveTex = ms.view != VK_NULL_HANDLE && ms.view != defView;
                 const float aref = (mat && mat->alphaRef >= 0.f) ? mat->alphaRef : -1.f;
-                albedo.push_back(haveTex ? Fvector4().set(aref, 0.f, 0.f, float(slot))
+                // Textured slots reserve y for wet response and z for self-lit surfaces.
+                // 0 unknown, 1 soil, 2 asphalt, 3 concrete, 4 metal, 5 vegetation.
+                const char* name = mat && mat->name.size() ? mat->name.c_str() : "";
+                const auto has = [name](const char* tag) { return strstr(name, tag) != nullptr; };
+                float surface = 0.f;
+                if (has("metal") || has("mtl_") || has("iron") || has("metall")) surface = 4.f;
+                else if (has("asphalt") || has("asfalt") || has("asph") || has("road")) surface = 2.f;
+                else if (has("beton") || has("concrete") || has("brick") || has("plita")) surface = 3.f;
+                else if (has("grass") || has("leaves")) surface = 5.f;
+                else if (mat && mat->isTerrain)
+                    surface = mat->terrainChannel == 1 ? 2.f : mat->terrainChannel == 0 ? 5.f : 1.f;
+                else if (has("mud") || has("ground") || has("grnd") || has("earth")) surface = 1.f;
+                const float emissive = has("window_light") || has("windows_light") || has("lamp_light")
+                    || has("glow") || has("light_window") ? 1.f : 0.f;
+                albedo.push_back(haveTex ? Fvector4().set(aref, surface, emissive, float(slot))
                                          : Fvector4().set(0.30f, 0.29f, 0.28f, -1.f));
                 if (haveTex) ++textured;
                 matSlot.insert({ mat, slot });
@@ -430,6 +453,29 @@ bool Build()
         }
     }
 
+    // Allocate after real materials, so a full table still renders all diffuse
+    // slots. Negative y encodes -(first sampler + 1), z carries the UV scale.
+    const u32 materialCount = (u32)s_slots.size();
+    u32 terrainCount = 0;
+    for (u32 i = 0; i < materialCount; ++i) {
+        const WorldMaterial* mat = s_slots[i].mat;
+        if (!mat || !mat->isTerrain || albedo[i].w < 0.f || mat->detailScale <= 0.f) continue;
+        if (s_slots.size()+5 > kMaxMaterials) break;
+        bool valid = true;
+        for (auto view : mat->wetMaps) if (!view) valid = false;
+        if (!valid) continue;
+        albedo[i].y = -float(s_slots.size()+1);
+        albedo[i].z = mat->detailScale;
+        for (const auto& view : mat->wetMaps) {
+            MatSlot extra{};
+            extra.terrainView = &view;
+            extra.view = view;
+            extra.sampler = defSamp;
+            s_slots.push_back(extra);
+        }
+        ++terrainCount;
+    }
+    Msg("[VK RTWorld] wet terrain: %u material(s) with mask and four height maps", terrainCount);
     if (albedo.empty()) albedo.push_back(Fvector4().set(0.30f, 0.29f, 0.28f, -1.f));
 
     const size_t gBytes = groups.size() * sizeof(RtGroup);
@@ -447,7 +493,7 @@ bool Build()
     }
 
     s_groupCount = (u32)groups.size();
-    s_matCount   = (u32)s_slots.size();
+    s_matCount   = materialCount;
     s_built      = true;
     ++s_texGenCur;
     for (u32 i = 0; i < kSets; ++i) s_texGen[i] = 0;   // every set is now stale
@@ -521,7 +567,7 @@ void FrameTick()
     // holds now. A pointer compare per material per frame is nothing next to the
     // alternative of rewriting 2048 descriptors every frame.
     for (const MatSlot& ms : s_slots) {
-        if (ms.mat && ms.mat->view != ms.view) { ++s_texGenCur; break; }
+        if (ms.CurrentView() != ms.view) { ++s_texGenCur; break; }
     }
 
     const u32 next = (s_texCur + 1) % kSets;

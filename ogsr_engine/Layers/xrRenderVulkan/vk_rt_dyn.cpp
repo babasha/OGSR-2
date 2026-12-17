@@ -9,6 +9,7 @@
 #include "stdafx.h"
 #include "vk_render_view.h"
 #include "vk_rt_dyn.h"
+#include <atomic>
 #include "vk_rt_scene.h"           // RTScene::Fns / StaticInstances / Ready / Supported
 #include "vk_pass_skinned.h"       // Skinned_PreSkinRtLeaves / Skinned_PreSkinPoolAddress
 #include "vk_buffer.h"
@@ -18,6 +19,8 @@
 #include "HW_Vulkan.h"
 #include "../../xr_3da/device.h"   // RV().frameIndex
 
+extern int ps_r_ssao_enable;
+extern int ps_r_ssao_debug;
 extern int ps_r_rt_dyn;
 extern int ps_r_rtao;
 extern int ps_r_preskin;
@@ -31,7 +34,13 @@ constexpr u32 kFramesInFlight = CVulkanCommandManager::FRAMES_IN_FLIGHT;
 // keeps the first ones (the list is in upload order — world skeletons first).
 constexpr u32 kMaxLeaves = 2048;
 
+std::atomic<u64> s_indexEpoch{1};
+
 struct Slot {
+    xr_vector<PreSkinRtLeaf> topology;
+    u64 indexEpoch = 0;
+    u32 updates = 0;
+    VkAccelerationStructureBuildSizesInfoKHR sizes{};
     CVulkanBuffer blasBuf;    // BLAS backing store (grows with hysteresis, never shrinks)
     CVulkanBuffer tlasBuf;    // TLAS backing store
     CVulkanBuffer instBuf;    // host-visible: up to 3 instances, +16 B so the address can be aligned
@@ -95,13 +104,16 @@ void DestroySlot(Slot& s)
     s.blasBuf.Destroy(); s.tlasBuf.Destroy(); s.instBuf.Destroy(); s.scratch.Destroy();
     s.blasCap = s.tlasCap = 0;
     s.tris = 0;
+    s.topology.clear();
 }
 
 }   // anon namespace
 
+void InvalidateIndexCache() { s_indexEpoch.fetch_add(1, std::memory_order_relaxed); }
+
 bool Wanted()
 {
-    return ps_r_rt_dyn != 0 && ps_r_rtao != 0 && ps_r_preskin != 0 && RTScene::Supported();
+    return ps_r_ssao_enable && ps_r_ssao_debug <= 1 && ps_r_rt_dyn != 0 && ps_r_rtao != 0 && ps_r_preskin != 0 && RTScene::Supported();
 }
 
 bool                       Ready()      { return s_ready && s_frame == (u64)RV().frameIndex && s_cur != ~0u; }
@@ -126,10 +138,22 @@ void Update(VkCommandBuffer cmd)
     if (leaves.empty() || pool == 0) return;   // nothing dynamic: consumers keep the static TLAS
 
     const u32 n = _min((u32)leaves.size(), kMaxLeaves);
+    const u32 slot = CommandManager.GetCurrentFrame() % kFramesInFlight;
+    Slot& s = s_slot[slot];
+    // Only positions may change. Match immutable index streams in geometry
+    // order, including the submesh offset in ibAddr. Periodically rebuild to
+    // restore traversal quality when actors move apart.
+    const u64 epoch = s_indexEpoch.load(std::memory_order_relaxed);
+    bool refit = s.blas && s.indexEpoch == epoch && s.topology.size() == n && s.updates < 60;
     s_geo.resize(n); s_range.resize(n); s_prim.resize(n);
     u32 tris = 0;
     for (u32 i = 0; i < n; ++i) {
         const PreSkinRtLeaf& L = leaves[i];
+        if (refit) {
+            const auto& old = s.topology[i];
+            refit = old.ibAddr == L.ibAddr && old.iType == L.iType &&
+                    old.indexCount == L.indexCount && old.vertCount == L.vertCount;
+        }
         VkAccelerationStructureGeometryKHR& g = s_geo[i];
         g = {};
         g.sType        = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -148,20 +172,22 @@ void Update(VkCommandBuffer cmd)
     }
     if (!tris) return;
 
-    const u32 slot = CommandManager.GetCurrentFrame() % kFramesInFlight;
-    Slot& s = s_slot[slot];
-
     // ---- BLAS sizes ------------------------------------------------------
     VkAccelerationStructureBuildGeometryInfoKHR bi = {};
     bi.sType         = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     bi.type          = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-    bi.flags         = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    bi.flags         = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+                       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
     bi.mode          = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     bi.geometryCount = n;
     bi.pGeometries   = s_geo.data();
     VkAccelerationStructureBuildSizesInfoKHR sz = {};
     sz.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
-    F.sizes(VulkanHW.m_Device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, s_prim.data(), &sz);
+    if (refit) sz = s.sizes;
+    else {
+        s.topology.clear(); // a failed reallocation must never allow a stale refit
+        F.sizes(VulkanHW.m_Device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, s_prim.data(), &sz);
+    }
 
     // ---- TLAS sizes (static instances + this one) -------------------------
     VkAccelerationStructureInstanceKHR inst[3] = {};
@@ -185,7 +211,7 @@ void Update(VkCommandBuffer cmd)
     F.sizes(VulkanHW.m_Device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tbi, &nInstTotal, &tsz);
 
     const u32 align = _max(256u, RTScene::ScratchAlign());
-    const VkDeviceSize scratchNeed = AlignUp(_max(sz.buildScratchSize, tsz.buildScratchSize), align) + align;
+    const VkDeviceSize scratchNeed = AlignUp(_max(_max(sz.buildScratchSize, sz.updateScratchSize), tsz.buildScratchSize), align) + align;
     const bool ok =
         EnsureAS(s.blas, s.blasBuf, s.blasCap, sz.accelerationStructureSize,  VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) &&
         EnsureAS(s.tlas, s.tlasBuf, s.tlasCap, tsz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) &&
@@ -208,6 +234,16 @@ void Update(VkCommandBuffer cmd)
         VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT);
 
     const VkDeviceSize scratchAddr = AlignUp(s.scratch.GetDeviceAddress(), align);
+    if (refit) {
+        bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+        bi.srcAccelerationStructure = s.blas;
+        ++s.updates;
+    } else {
+        s.topology.assign(leaves.begin(), leaves.begin() + n);
+        s.indexEpoch = epoch;
+        s.sizes = sz;
+        s.updates = 0;
+    }
     bi.dstAccelerationStructure  = s.blas;
     bi.scratchData.deviceAddress = scratchAddr;
     const VkAccelerationStructureBuildRangeInfoKHR* pRange = s_range.data();
@@ -274,9 +310,13 @@ void Update(VkCommandBuffer cmd)
             n, tris, s_blasMB, float(s.blasCap) / (1024.f * 1024.f), u32(tsz.accelerationStructureSize / 1024),
             float(scratchNeed) / (1024.f * 1024.f), nInst - 1);
     }
-    static u32 s_pulse = 0;
-    if (++s_pulse % 601 == 1)
-        Msg("[VK RTDyn] leaves=%u tris=%u blas=%.2f MB", n, tris, s_blasMB);
+    static u32 frames = 0, refits = 0;
+    ++frames;
+    if (refit) ++refits;
+    if (frames == 300) {
+        Msg("[VK RTDyn] leaves=%u tris=%u blas=%.2f MB refits=%u/%u", n, tris, s_blasMB, refits, frames);
+        frames = refits = 0;
+    }
 }
 
 void Destroy()
@@ -288,9 +328,7 @@ void Destroy()
 
 void OnLevelUnload()
 {
-    // The structures reference the pool (which survives) and a leaf list that is
-    // about to die; nothing here outlives the frame, so dropping the ready flag
-    // is enough — the slots are rebuilt on the first frame of the next level.
+    InvalidateIndexCache();
     s_ready = false;
     s_cur   = ~0u;
 }

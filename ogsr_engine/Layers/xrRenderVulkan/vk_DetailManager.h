@@ -61,7 +61,7 @@ inline constexpr u32   MAX_GRASS_INTERACTORS = 4;
 // ============================================================================
 
 // Per-instance compacted by the gen compute, used as VB binding 1 in draw.
-// Channel layout: row0..2 = 3×4 transform, color = (sun, giPacked, objId, hemi).
+// Channel layout: row0..2 = 3×4 transform, color = (sun, giPacked, tuft coverage, hemi).
 // color.g carries the per-tuft DDGI field sample as rgb9e5 BITS (packed by
 // detail_generate.comp, fetched by detail.vert through an R32_UINT attribute
 // view of the same bytes — r_grass_gi_inst). It held the trail press-down
@@ -135,7 +135,7 @@ struct DetailGenUBO
 };
 static_assert(sizeof(DetailGenUBO) == 64, "Gen UBO must be 64 B");
 
-// Graphics push (208 B) — SSFX wind / lighting / interactors. Layout mirror of
+// Graphics push (144 B) — SSFX wind / lighting. Layout mirror of
 // shaders/detail_gfx_push.glsl — ONE header per side, keep them in step.
 // (vHemiColor used to close this struct: filled and linearised every frame,
 // read by no shader — the grass hemi side is lit through the sky SH + ambient
@@ -143,20 +143,19 @@ static_assert(sizeof(DetailGenUBO) == 64, "Gen UBO must be 64 B");
 struct DetailGfxPushConstants
 {
     Fmatrix  mViewProj;                            // 64
-    Fvector4 wind_params;                          // 16  (wind_direction, wind_velocity, treeAmplitude, per-type wind scale)
+    Fvector4 wind_params;                          // 16  (wind_direction, wind_velocity, per-type grass AO, per-type wind scale)
     Fvector4 wsetup_grass;                         // 16  SSFX (animspeed, turbulence, push, wave)
     Fvector4 wind_anim;                            // 16  Environment.wind_anim (xyz drift) + w = minWindSpeed
     Fvector4 vConsts;                              // 16  (r_grass_aref, r_grass_asharp, 0, 0) — zw spare
-    Fvector4 vInteractors[MAX_GRASS_INTERACTORS];  // 64  xyz=pos, w=radius (0=unused)
     Fvector4 vSunColor;                            // 16  env sun colour (rgb), pre-boosted; w unused
 };
-static_assert(sizeof(DetailGfxPushConstants) == 208, "Gfx push must be 208 B");
+static_assert(sizeof(DetailGfxPushConstants) == 144, "Gfx push must be 144 B");
 
 // Grass motion-vector push (VS-only) — pairs with detail_motion.vert. Projects the
 // cur AND prev wind-displaced pose so blades swaying in the wind carry their TRUE
 // screen motion; the fullscreen MV pass only reconstructs camera reprojection from
 // depth and misses the sway. wind_params.w = per-type wind scale (patched per draw,
-// shared by cur+prev since DO_NO_WAVING is frame-stable). 208 B.
+// shared by cur+prev since DO_NO_WAVING is frame-stable). 224 B.
 struct DetailMotionPushConstants
 {
     Fmatrix  curVP;             // 0    this frame's view-proj, UNJITTERED (jitter-free MV)
@@ -166,7 +165,7 @@ struct DetailMotionPushConstants
     Fvector4 wind_anim;         // 160  cur drift (Environment.wind_anim) + w = minWindSpeed
     Fvector4 wind_params_prev;  // 176  previous frame's wind params
     Fvector4 wind_anim_prev;    // 192  previous frame's drift
-    Fvector4 jitter;            // 208  xy = this frame's sub-pixel jitter (D3D-NDC), re-applied to gl_Position
+    Fvector4 jitter;            // 208  xy = raster jitter (D3D-NDC), zw = grass cutoff and mip compensation
 };
 static_assert(sizeof(DetailMotionPushConstants) == 224, "Grass MV push must be 224 B");
 
@@ -270,6 +269,7 @@ private:
     float           m_HMWorldSizeZ     = 0.0f;
 
     // Packed slot payload — size_x * size_z * 32 B.
+    VK::CVulkanBuffer* m_CoverageSSBO  = nullptr;
     VK::CVulkanBuffer* m_SlotDataSSBO  = nullptr;
     u32                m_TotalSlots    = 0;
 
@@ -372,6 +372,11 @@ private:
     VkPipeline             m_GfxPipelineInst   = VK_NULL_HANDLE;
     VkPipeline             m_GfxPipelineR1     = VK_NULL_HANDLE;   // nfs22 r_grass_r1 1: R1 grass FS (detail_r1.frag)
     VkPipeline             m_GfxPipelineR1V    = VK_NULL_HANDLE;   // nfs32 r_grass_r1 2: light/fade/fog per vertex (detail_r1v)
+    // r_grass_prepass: depth-only twin (detail_depth.frag, colour masked) and the two
+    // lit pipelines with depth test but NO write, so early-Z survives the cutout discard.
+    VkPipeline             m_GfxPipelineDepth  = VK_NULL_HANDLE;
+    VkPipeline             m_GfxPipelineNoZW   = VK_NULL_HANDLE;
+    VkPipeline             m_GfxPipelineInstNoZW = VK_NULL_HANDLE;
     VkPipelineLayout       m_GfxPipelineLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout  m_GfxDescLayout     = VK_NULL_HANDLE;
     VkDescriptorPool       m_GfxDescPool       = VK_NULL_HANDLE;
@@ -433,6 +438,11 @@ public:
     // World-slot lookup. Returns DS_empty for out-of-bounds queries
     // (id0..3 = ID_Empty marker).
     DetailSlot& QueryDB(int sx, int sz);
+
+    // Immutable level resources shared with the RTAO density approximation.
+    const VK::CVulkanBuffer* GrassCoverage() const { return m_CoverageSSBO; }
+    VkImageView GroundView() const { return m_HeightmapView; }
+    VkSampler GroundSampler() const { return m_HeightmapSampler; }
 
     // ----- Hi-Z occlusion pyramid sharing (Phase A: WorldGPU::CullColor) -----
     // Pass_World builds the pyramid from THIS frame's PREPASS depth (before its
@@ -512,14 +522,19 @@ private:
 
     void PrepareFrame(const VK::FrameContext& ctx);
 public:
-    // RENDER_THREAD_PLAN step 8: the player + 3 nearest NPCs are found by walking the live object list --
-    // extract-side work (PREPARE phase). PrepareFrame copies the result.
+    // PREPARE snapshots both poses. Render reads its own frame slot, even
+    // when the game thread has already advanced the simulation.
     void ExtractInteractors();
+    void CopyInteractors(float (&poses)[2][MAX_GRASS_INTERACTORS][4]);
 private:
-    // Two-slot pipeline: per frame slot (ExtractInteractors on the main thread fills its own, PrepareFrame on the render
-    // thread copies its frame's).
-    struct ExtractedInteractors { Fvector4 v[MAX_GRASS_INTERACTORS]; u32 frame = 0xFFFFFFFFu; };
+    struct ExtractedInteractors {
+        Fvector4 v[MAX_GRASS_INTERACTORS]{};
+        Fvector4 prev[MAX_GRASS_INTERACTORS]{};
+        u32 frame = 0xFFFFFFFFu;
+    };
     RT::PerSlot<ExtractedInteractors> m_Interactors;
+    Fvector4 m_LastActors[MAX_GRASS_INTERACTORS]{}; // PREPARE thread only
+    u32 m_LastActorFrame = 0xFFFFFFFFu;
     void ExtractFrustumPlanes(const Fmatrix& vp, Fvector4 planes[6]) const;
     void UpdateGenDescriptors();   // rebinds when textures might rotate
 };

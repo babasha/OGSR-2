@@ -22,9 +22,15 @@
 #include "water_common.glsl"
 #include "water_shore.glsl"
 
-// uPoolMask (the tile's still surface height) is declared by water_shore.glsl —
-// the break needs it for the same subtraction this stage needs it for, and two
-// declarations of one binding is a compile error.
+// A missing ground height disables shore breaking, not the water mesh.
+// Keep the swash strip when ground is known, otherwise use the wet mask.
+layout(set = 0, binding = 4) uniform sampler2D uPoolMask;
+float gridLevel(vec2 xz, vec3 shore)
+{
+    if (shore.z > 0.5) return shore.x;
+    return textureLod(uPoolMask, (xz - W.p6.yz) / W.p6.w, 0.0).r;
+}
+
 // Shelter, so a flooded cellar under this grid does not get the open marsh's
 // swell. Same query the surface and the tessellation stage make.
 layout(set = 1, binding = 9) uniform sampler2D uRainMap;
@@ -45,6 +51,11 @@ const ivec2 kCorner[6] = ivec2[6](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1),
 
 void main()
 {
+    // Without an opaque snapshot only the level sheet can blend correctly.
+    if (W.p9.w <= 0.0 || W.p6.w <= 0.0) {
+        gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
     const int N  = max(int(pc.basin.z + 0.5), 1);
     const int q  = gl_VertexIndex / 6;
     const int c  = gl_VertexIndex - q * 6;
@@ -72,11 +83,13 @@ void main()
         const vec2  q0   = W.p6.yz + vec2(qi) / float(N) * W.p6.w;
         const float step = W.p6.w / float(N);
         bool anyWet = false;
-        for (int i = 0; i < 4; ++i)
-            if (waterShoreProbe(q0 + vec2(float(i & 1), float(i >> 1)) * step).z > 0.5) {
+        for (int i = 0; i < 4; ++i) {
+            vec2 corner = q0 + vec2(float(i & 1), float(i >> 1)) * step;
+            if (gridLevel(corner, waterShoreProbe(corner)) > -9000.0) {
                 anyWet = true;
                 break;
             }
+        }
         if (!anyWet) {
             // All six vertices of the quad land on the SAME clip position, so both
             // triangles have zero area and rasterize nothing.
@@ -99,7 +112,8 @@ void main()
     // water actually covers is decided per pixel by the depth fade in the fragment
     // stage, which is finer than any mesh could be.
     const vec3 tile0 = waterShoreProbe(xz);
-    float y = (tile0.z > 0.5) ? tile0.x : W.p7.w;
+    float y = gridLevel(xz, tile0);
+    if (y < -9000.0) y = W.p7.w;
 
     vec3 wp = vec3(xz.x, y, xz.y);
 
@@ -125,7 +139,7 @@ void main()
     // sky and against the bank — a wave you can only read from its shading is the
     // thing this whole grid exists to stop being true.
     if (W.p11.w > 0.0 && edge > 0.0) {
-        const vec3 probe = waterShoreProbe(xz);
+        const vec3 probe = tile0;
         if (probe.z > 0.5) {
             const float still = probe.x, gy = probe.y;
             const float dep   = still - gy;

@@ -39,12 +39,16 @@ WindSetup ssfx_wind_setup(vec4 wind_params, vec4 wsetup_grass, float minSpeed)
 
 // World-space grass displacement at `pos` (base world position, before wind),
 // `H` = vertex height factor (stiffer near the root). `animXY` = wind drift.
-vec3 ssfx_wind_grass(vec3 pos, float H, WindSetup W, vec2 animXY)
+vec3 ssfx_wind_grass(vec3 pos, float H, float heightM, WindSetup W, vec2 animXY)
 {
     float HLimit = clamp(H * H - 0.01, 0.0, 1.0) * clamp(1.0 - H * 0.1, 0.0, 1.0);
     vec2  Offset = -animXY * W.animspeed;
     vec3  Flow   = textureLod(s_waves, (pos.xz + Offset) * 0.018, 0.0).xyz;
     vec2  GrassMotion = (Flow.xy * 2.0 - 1.0) * W.turbulence;
     vec2  WindDir     = Flow.z * W.dir * W.push;
-    return vec3(GrassMotion.x + WindDir.x, Flow.z * W.wave, GrassMotion.y + WindDir.y) * W.speed * HLimit;
+    vec3 shift = vec3(GrassMotion.x + WindDir.x, Flow.z * W.wave, GrassMotion.y + WindDir.y) * W.speed * HLimit;
+    // H is normalised: identical gusts used to stretch a 20 cm tuft as
+    // far as a reed. Limit travel smoothly in metres, preserving small sway.
+    float reach = max(0.035, 0.65 * heightM);
+    return shift * (reach * inversesqrt(reach * reach + dot(shift, shift)));
 }

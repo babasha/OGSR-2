@@ -9,6 +9,8 @@
 #include "stdafx.h"
 #include "vk_env_snapshot.h"
 #include "vk_render_view.h"
+#include "CRender_Vulkan.h"
+#include "vk_DetailManager.h"
 #include "vk_env_light.h"
 #include "vk_color_space.h"                 // ColorSpace::Linearize* — sRGB→linear on upload (r_linear_color)
 #include "vk_buffer.h"                     // CVulkanBuffer
@@ -19,6 +21,7 @@
 #include "vk_vsm.h"                        // VSM receivers (bindings 14-16: atlas, page table, clipmap UBO)
 #include "vk_clustered.h"                  // Clustered forward (bindings 17-19: lights, grid, indices)
 #include "vk_profiler.h"                    // VK::Prof::NameSet — TEMP VUID-hunt instrumentation
+#include "vk_compute_util.h"                // MakePipelineLayout / CreateComputePipeline (window_lamp.comp)
 #include "vk_water_sim.h"                  // WaterSim (binding 11 = water depth)
 #include "vk_water_ripple.h"               // WaterRipple (binding 32 = shore wetness)
 #include "vk_pass_water.h"                 // Water_LevelMap* (binding 33 = level water height)
@@ -104,6 +107,7 @@ extern float ps_r_water_murk;     // r_water_murk — volumetric absorption per 
 extern float ps_r_water_refract;  // r_water_refract — bottom refraction strength
 extern float ps_r_spec_occ;       // r_spec_occ — bent-normal specular occlusion of wet reflections
 extern int   ps_r_clustered;      // r_clustered — clustered forward light culling (vk_clustered)
+extern int   ps_r_profiler;       // r_profiler — 2+ adds the Env/WinLamp zone
 extern int   ps_r_clustered_debug; // r_clustered_debug — per-cluster light-count heatmap
 extern int   ps_r_puddle_sss;     // r_puddle_sss — SSS per-pixel puddles (default source)
 extern float ps_r_puddle_level;   // r_puddle_level — water rise level vs micro-height
@@ -121,6 +125,7 @@ extern int   ps_r_wtr_sim;        // ripple sim master (the wetness tile rides o
 extern float ps_r_wtr_wet;        // shore wetness strength (0 = off)
 extern float ps_r_wtr_wet_lift;   // capillary rise above the line the water touched
 extern float ps_r_wtr_wet_dry;    // seconds from soaked to dry — also the foam clock
+extern int ps_r_rt_reflection_quality;
 extern float ps_r_wtr_foam_land;  // foam the backwash leaves on bared ground
 extern float ps_r_wtr_foam_life;  // ...and how many seconds it lasts
 extern int   ps_r_sf;             // r_sf — Surface Field master enable (consumers later)
@@ -186,6 +191,15 @@ namespace {
     CVulkanBuffer         s_dummyBuf;   // valid SSBO/UBO placeholder for VSM bindings 15/16 before VSM inits
     u8*                   s_mapped     = nullptr;
     VkDescriptorSet       s_current    = VK_NULL_HANDLE;
+
+    // WINDOW LAMP FACTORS (binding 39, window_lamp.comp): the lamp-only half of the
+    // window-light terms, once per collected light per frame (window_spill.glsl,
+    // windowLampSide). 16 x vec4 per in-flight slot, device-local, written on the
+    // GPU right after this frame's UBO is filled, read by every surface pass.
+    constexpr VkDeviceSize kWinSlot = 16 * 16;   // 256: also any minStorageBufferOffsetAlignment
+    CVulkanBuffer         s_winBuf;
+    VkPipelineLayout      s_winLayout  = VK_NULL_HANDLE;
+    VkPipeline            s_winPipe    = VK_NULL_HANDLE;
 
     // Hemisphere sky ambient: bindings 6/7 hold the two weather sky cubes
     // (owned by SkyPass). EnvLight owns a trilinear cube sampler + a 1×1×6
@@ -351,6 +365,8 @@ namespace {
 
 float                 AmbientScale() { return kAmbientScale; }
 VkDescriptorSetLayout GetSetLayout() { return s_setLayout; }
+static bool s_wetGround = false;
+bool HasWetGround() { return s_wetGround; }
 VkDescriptorSet       GetCurrentSet() { return s_current; }
 // 10-09: a lamp has a map or cookie this frame -- the skinned pipelines keep the LAMPSH lookups even when the world
 // takes the torch from the sun mask (r_flash_mask): NPCs are not in the prepass the mask is built from.
@@ -374,7 +390,7 @@ bool Init()
     // water-sim (r_water_sim, off by default); the SSS puddle path doesn't use them
     // but they stay bound (harmless) so the sim can be switched on without relayout.
     // All FRAGMENT.
-    VkDescriptorSetLayoutBinding b[39]{};
+    VkDescriptorSetLayoutBinding b[40]{};
     // DYNAMIC (vk_dyn_sets.h): the only UBO type pre-Turing NVK puts in the constant bank in
     // EVERY stage -- the R1 crowns/grass read it per vertex, tree_gi/grass gen per thread. The
     // descriptor keeps the per-slot offset; binds pass a zero dynamic offset via the wrapper.
@@ -459,6 +475,8 @@ bool Init()
     // + deform field (20) to place + displace its dense grid -> need VERTEX visibility.
     b[9].stageFlags  |= VK_SHADER_STAGE_VERTEX_BIT;
     b[13].stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
+    // window_lamp.comp taps the RAIN map (9) once per lamp per frame (binding 39).
+    b[9].stageFlags  |= VK_SHADER_STAGE_COMPUTE_BIT;
     // The water TESE samples the RAIN map too (9): wind waves need sky, so the
     // stage that DISPLACES the surface has to know about a roof for the same
     // reason the stage that shades it does — otherwise the two disagree about
@@ -529,7 +547,11 @@ bool Init()
     // fragment-only: the vertex path (foliage) has no per-pixel normal to spend it on.
     b[38].binding = 38; b[38].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; b[38].descriptorCount = 1;
     b[38].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    slci.bindingCount = 39; slci.pBindings = b;
+    // WINDOW LAMP FACTORS (binding 39): written by window_lamp.comp (COMPUTE), read by
+    // light_shade.glsl / foliage_shadow.glsl (FRAGMENT). See s_winBuf.
+    b[39].binding = 39; b[39].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[39].descriptorCount = 1;
+    b[39].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    slci.bindingCount = 40; slci.pBindings = b;
     if (vkCreateDescriptorSetLayout(VulkanHW.m_Device, &slci, nullptr, &s_setLayout) != VK_SUCCESS) {
         Msg("![VK EnvLight] set layout create failed"); s_failed = true; return false;
     }
@@ -537,7 +559,7 @@ bool Init()
     VkDescriptorPoolSize ps[4]{
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         kFramesInFlight * 3 },    // LightUBO (when not dynamic) + VSM clipmap UBO + DDGI consts
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFramesInFlight * 30 },   // 13 shadow/sky/ao + VSM mask + deform + SSIL + spot beam + VSM static/dyn atlases (grass) + IBL spec cube + froxel volume + shore wetness + 2 DDGI atlases + the final gather + its 2-band SH
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         kFramesInFlight * 7 },    // VSM static+dyn page tables + 3 cluster SSBOs + tex-stream feedback + sky SH9
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         kFramesInFlight * 8 },    // VSM static+dyn page tables + 3 cluster SSBOs + tex-stream feedback + sky SH9 + window lamp factors
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kFramesInFlight * 1 },    // LightUBO (vk_dyn_sets.h)
     };
     VkDescriptorPoolCreateInfo pci{};
@@ -563,6 +585,16 @@ bool Init()
                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
     s_mapped = static_cast<u8*>(s_ubo.Map());
     if (!s_mapped) { Msg("![VK EnvLight] UBO map failed"); s_failed = true; return false; }
+
+    // Window lamp factors: zeroed at birth (0 = "no window term", what a frame
+    // without the dispatch would mean anyway).
+    s_winBuf.Create(kWinSlot * kFramesInFlight, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+    if (s_winBuf.GetHandle() == VK_NULL_HANDLE) { Msg("![VK EnvLight] window lamp buffer failed"); s_failed = true; return false; }
+    {
+        u8 zero[kWinSlot * kFramesInFlight] = {};
+        s_winBuf.Upload(zero, sizeof(zero));
+    }
 
     // Tiny valid SSBO/UBO bound to VSM bindings 15/16 until VSM initialises (lazy on
     // first r_vsm). Receivers gate VSM sampling on shadow_params.w, so it's never read.
@@ -738,6 +770,7 @@ bool Init()
         s_boundDDGI[i] = BoundDDGI{};
         s_boundGather[i] = VK_NULL_HANDLE;
         s_boundGatherSH[i] = VK_NULL_HANDLE;
+        dw.StorageBuffer(39, s_winBuf.GetHandle(), kWinSlot, kWinSlot * i);   // window lamp factors, this slot
         dw.Flush();
         if (VK::DynSets::Enabled()) VK::DynSets::Register(s_set[i], 1);   // binding 0 -- before anything binds it
     }
@@ -745,6 +778,13 @@ bool Init()
     // Sky specular IBL prefilter module (owns the RGBA16F reflection cube at
     // binding 26). Self-guards if the compute .spv is missing → binding stays grey.
     IBL::Init();
+
+    // window_lamp.comp: the EnvLight set alone, as set 0. Without it binding 39 stays
+    // zero, which switches the window terms OFF -- so say it loudly.
+    s_winLayout = VK::MakePipelineLayout({ s_setLayout }, 0);
+    if (s_winLayout != VK_NULL_HANDLE)
+        s_winPipe = VK::CreateComputePipeline("window_lamp.comp.spv", s_winLayout, "EnvLight.WinLamp");
+    if (s_winPipe == VK_NULL_HANDLE) Msg("![VK EnvLight] window_lamp.comp.spv missing -- window light terms are OFF");
 
     s_current = s_set[0];
     Msg("[VK EnvLight] init OK (UBO %u bytes x %u slots, %s)", (u32)sizeof(LightUBO), kFramesInFlight,
@@ -828,6 +868,8 @@ void Update(u32 slot, VkCommandBuffer cmd)
 
     // Neutral fallback when env isn't up yet (e.g. main menu before a level).
     LightUBO ub{};
+    if (RImplementation.Details)
+        RImplementation.Details->CopyInteractors(ub.grass_actors);
     ub.sun_dir[0]=0.f; ub.sun_dir[1]=-1.f; ub.sun_dir[2]=0.f;
     ub.sun_color[0]=ub.sun_color[1]=ub.sun_color[2]=0.6f;
     ub.hemi_color[0]=ub.hemi_color[1]=ub.hemi_color[2]=0.45f;
@@ -972,6 +1014,14 @@ void Update(u32 slot, VkCommandBuffer cmd)
     // counts.x drives the UBO lights[16] loop — clamp it so a >16-light frame
     // never reads past the UBO array (the clustered path reads the SSBO instead).
     ub.counts[0] = float(_min(FL.count, kMaxGpuLights));
+    // Spare lanes, no layout change. Reflections use the same weather as waves.
+    ub.counts[1] = 0.f; ub.counts[2] = 1.f; ub.counts[3] = 0.f;
+    if (g_pGamePersistent && ES().CurrentEnv) {
+        const float angle = ES().CurrentEnv->wind_direction;
+        ub.counts[1] = sinf(angle);
+        ub.counts[2] = cosf(angle);
+        ub.counts[3] = clampr(ES().CurrentEnv->wind_velocity * 0.001f, 0.f, 1.f);
+    }
     // Lamps the terrain leaves out (dynLightsTerrain): another sector than the ground above.
     ub.lamp_terrain[0] = float(FL.offTerrainMask & 0xFFFFu);
     ub.lamp_terrain[1] = ub.lamp_terrain[2] = ub.lamp_terrain[3] = 0.f;   // [2]: world_terrain.frag sub-experiment selector, 0 = shipping
@@ -1735,7 +1785,11 @@ void Update(u32 slot, VkCommandBuffer cmd)
         ub.shorefoam[0] = on ? _max(ps_r_wtr_foam_land, 0.f) : 0.f;
         ub.shorefoam[1] = _max(ps_r_wtr_wet_dry, 0.5f) / _max(ps_r_wtr_foam_life, 0.15f);
         ub.shorefoam[2] = RV().fTimeGlobal;
-        ub.shorefoam[3] = 0.f;
+        // Whole part: reflection tier. Rotate quad samples only when a temporal
+        // resolve follows the water pass. Tonemap always uses a static pattern.
+        const bool temporal = RV().jitterX != 0.f || RV().jitterY != 0.f;
+        ub.shorefoam[3] = float(ps_r_rt_reflection_quality)
+            + (temporal ? float(RV().frameIndex & 3u) * 0.25f : 0.f);
         static float s_swLog = 0.f;
         if (RV().fTimeGlobal - s_swLog > 3.f) {
             s_swLog = RV().fTimeGlobal;
@@ -2082,7 +2136,30 @@ void Update(u32 slot, VkCommandBuffer cmd)
         s_boundCluster[slot] = true;
     }
 
+    s_wetGround = ub.rain_params[2] >= 0.f && (ub.rain_params[1] > 0.01f || ub.pom_params6[0] > 0.5f);
     s_current = s_set[slot];
+
+    // WINDOW LAMP FACTORS for this slot (binding 39). Needs this frame's lights (the
+    // UBO above, visible at submit) and the rain map, whose last write was made
+    // visible to FRAGMENT only (vk_pass_shadow, SHADER_READ_ONLY transition): chain
+    // that to COMPUTE first. Then COMPUTE -> FRAGMENT for the surface passes.
+    if (cmd != VK_NULL_HANDLE && s_winPipe != VK_NULL_HANDLE) {
+        const int zWin = (ps_r_profiler >= 2) ? VK::Prof::ZoneBegin(cmd, "Env/WinLamp") : -1;
+        VkMemoryBarrier mb{};
+        mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = 0;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_winPipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_winLayout, 0, 1, &s_set[slot], 0, nullptr);
+        vkCmdDispatch(cmd, 16, 1, 1);   // one workgroup per collected light (L.lights[16])
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        if (zWin >= 0) VK::Prof::ZoneEnd(cmd, zWin);
+    }
 }
 
 void Destroy()
@@ -2100,10 +2177,14 @@ void Destroy()
     for (u32 i = 0; i < kFramesInFlight; ++i) VK::DynSets::Unregister(s_set[i]);   // before the pool frees them
     if (s_pool)      { vkDestroyDescriptorPool(VulkanHW.m_Device, s_pool, nullptr); s_pool = VK_NULL_HANDLE; }
     if (s_setLayout) { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_setLayout, nullptr); s_setLayout = VK_NULL_HANDLE; }
+    if (s_winPipe)   { vkDestroyPipeline(VulkanHW.m_Device, s_winPipe, nullptr); s_winPipe = VK_NULL_HANDLE; }
+    if (s_winLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, s_winLayout, nullptr); s_winLayout = VK_NULL_HANDLE; }
+    s_winBuf.Destroy();
     s_ubo.Destroy();
     s_dummyBuf.Destroy();
     s_mapped = nullptr;
     s_current = VK_NULL_HANDLE;
+    s_wetGround = false;
     for (u32 i = 0; i < kFramesInFlight; ++i) { s_set[i] = VK_NULL_HANDLE; s_boundCube0[i] = VK_NULL_HANDLE; s_boundCube1[i] = VK_NULL_HANDLE; s_boundAO[i] = VK_NULL_HANDLE; s_boundIL[i] = VK_NULL_HANDLE; s_boundCookie[i] = VK_NULL_HANDLE; s_boundWater[i] = VK_NULL_HANDLE; s_boundFlow[i] = VK_NULL_HANDLE; s_boundGround[i] = VK_NULL_HANDLE; s_boundShoreWet[i] = VK_NULL_HANDLE; s_boundWaterLvl[i] = VK_NULL_HANDLE; s_boundDeform[i] = VK_NULL_HANDLE; s_boundCluster[i] = false; s_boundIBL[i] = VK_NULL_HANDLE; s_boundSH[i] = VK_NULL_HANDLE; s_boundDDGI[i] = BoundDDGI{}; }
     s_inited = false; s_failed = false;
 }

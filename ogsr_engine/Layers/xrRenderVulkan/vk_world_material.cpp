@@ -668,6 +668,7 @@ void RebindTerrainMasks(VkImageView view)
         WorldMaterial* m = kv.second;
         if (!m || !m->isTerrain || m->terrainChannel == 255 || m->terrainSet == VK_NULL_HANDLE) continue;
         VK::DescriptorWriter(m->terrainSet).ImageSampler(1, view, s_Sampler).Flush();
+        m->wetMaps[0] = view;
         ++n;
     }
     Msg("[VK Terrain] baked splat mask bound to %u mask-less terrain material(s)", n);
@@ -1633,6 +1634,8 @@ WorldMaterial* GetOrCreate(const char* diffuse_name, const char* lmap_name, floa
                 s_TerrainHeight[2]->GetView(), s_TerrainHeight[3]->GetView(),
             };
             WriteTerrainSet(tset, v);
+            m->wetMaps[0] = v[1];
+            for (int i = 0; i < 4; ++i) m->wetMaps[i+1] = v[11+i];
             m->isTerrain  = true;
             m->terrainSet = tset;
             // Terrain bases NEVER dynamically stream: vk_terrain_cache captures

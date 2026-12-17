@@ -8,7 +8,7 @@
 // does no skinning at all: it takes the current world position from that pool and
 // the previous frame's world position from the PARALLEL pool preskin.comp now
 // writes alongside it (binding 1, same vertex order, so one vertexOffset indexes
-// both). Projecting the two with the unjittered cur/prev view-proj gives the true
+// both). Removing jitter from the current varying gives the true
 // screen motion — camera + skeletal pose + the body travelling through the world.
 //
 // ⚠⚠ WHY NOT RE-SKIN HERE. The colour pass draws these same leaves from the same
@@ -29,23 +29,23 @@ layout(location = 2) out vec2 vUV;
 // pipelines take the same push from the same call site. The skinning fields are
 // unused here — the pool already did that work.
 layout(push_constant) uniform PC {
-    mat4 curVP;     // 0   this frame's view-proj, UNJITTERED (jitter-free MV)
+    mat4 curVP;     // 0   this frame's view-proj, JITTERED (exact colour-pass matrix)
     mat4 prevVP;    // 64  previous frame's view-proj, UNJITTERED
     uint skinMode;  // 128 (unused: pre-skinned)
     uint baseBone;  // 132 (unused)
     uint prevBase;  // 136 (unused: the previous pose arrives as a vertex stream)
     uint boneCount; // 140 (unused)
-    vec2 jitter;    // 144 this frame's sub-pixel jitter (D3D-NDC), re-applied to gl_Position
+    vec2 jitter;    // 144 this frame's sub-pixel jitter (D3D-NDC), removed from vCurClip
 } pc;
 
 void main()
 {
-    vCurClip  = pc.curVP  * vec4(a_Position.xyz, 1.0);
+    gl_Position = pc.curVP * vec4(a_Position.xyz, 1.0);
     vPrevClip = pc.prevVP * vec4(a_PrevPos,      1.0);
     vUV       = a_TexCoord;
-    // Rasterize at the JITTERED position so this depth bit-matches the colour pass
-    // (which jitters the combined matrix). The translation touches clip.xy only, so
-    // z/w — the values LEQUAL compares — are untouched, and the MV stays jitter-free.
-    gl_Position = vCurClip;
-    gl_Position.xy += pc.jitter * gl_Position.w;
+    // Rasterize with exactly the same matrix multiplication as skinned.vert.
+    // Adding jitter after projection changes subpixel coverage and interpolated
+    // depth. Only the velocity varying needs an unjittered position.
+    vCurClip = gl_Position;
+    vCurClip.xy -= pc.jitter * gl_Position.w;
 }

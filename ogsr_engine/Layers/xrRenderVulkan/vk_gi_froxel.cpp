@@ -91,17 +91,13 @@ struct FroxelPush {
 };
 static_assert(sizeof(FroxelPush) == 80, "must match gi_froxel.comp's PC block");
 
-u32   s_auditUntil = 0;   // frame the self-audit window closes
 float s_flatFill   = 0.f; // the consumer's analytic fill, for the verdict line
 float s_effGain    = 1.f; // ...and the gain it actually applied to the field (see NoteFlatFill)
 
-// The audit runs itself for the first ~900 frames after the field comes up, then
-// the atomics go away. r_gi_froxel_stats 1 keeps it on. The window is opened by
-// Execute the first frame the field is actually built, NOT by Init — a number that
-// prints before the feature runs measures nothing.
+// Keep diagnostic atomics and readbacks out of normal gameplay.
 bool StatsWanted()
 {
-    return ps_r_gi_froxel_stats != 0 || (s_auditUntil != 0 && RV().frameIndex < s_auditUntil);
+    return ps_r_gi_froxel_stats != 0;
 }
 
 void ReportStats(u32 slot)
@@ -210,7 +206,6 @@ void OnLevelUnload()
     // The audit reopens on the next level: its two numbers are properties of the
     // MAP (how much of the frustum the lattice reaches, how bright its air is), so
     // one level's answer says nothing about the next one's.
-    s_auditUntil  = 0;
     s_everRan     = false;
 }
 
@@ -344,12 +339,6 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, float nearZ, float logFN,
         return;
     }
     if (!EnsureProbeBuffer(probes)) return;
-
-    if (s_auditUntil == 0 && !s_everRan) {
-        s_auditUntil = RV().frameIndex + 900;
-        Msg("[VK GiFroxel] self-audit for ~900 frames: how much of the frustum the field reaches "
-            "and how bright it says the air is (r_gi_froxel_stats 1 to keep it on)");
-    }
 
     const int zone = Prof::ZoneBegin(cmd, "GiFroxel");
 

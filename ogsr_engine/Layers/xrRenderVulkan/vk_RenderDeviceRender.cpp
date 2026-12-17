@@ -475,6 +475,10 @@ void vkRenderDeviceRender::Destroy()
     // Before Vol: the fog inject set points at the GI field's two volumes.
     VK::GiFroxel::Destroy();            Msg("[VK] DevRender::Destroy: GiFroxel done");
     VK::Vol::Destroy();                 Msg("[VK] DevRender::Destroy: Vol done");
+#ifdef _WIN32
+    extern void VK_FlushUserShot();
+    VK_FlushUserShot();
+#endif
     VK::ImGuiVK::Shutdown();            Msg("[VK] DevRender::Destroy: ImGui overlay done");
     VK::PassTimingDestroy();            Msg("[VK] DevRender::Destroy: PassTiming done");
     // Resource-state registry: drop every tracked handle. The subsystems above

@@ -136,6 +136,9 @@ namespace {
     VkShaderModule                         s_NormalFS        = VK_NULL_HANDLE;
     VkPipelineLayout                       s_NormalLayout    = VK_NULL_HANDLE;
     std::unordered_map<u32, VkPipeline>    s_NormalPipelines;
+    VkShaderModule                         s_NormalBlVS      = VK_NULL_HANDLE;
+    VkShaderModule                         s_NormalBlFS      = VK_NULL_HANDLE;
+    VkPipelineLayout                       s_NormalBlLayout  = VK_NULL_HANDLE;
     VkShaderModule                         s_NormalATVS      = VK_NULL_HANDLE;
     VkShaderModule                         s_NormalATFS      = VK_NULL_HANDLE;
     VkPipelineLayout                       s_NormalATLayout  = VK_NULL_HANDLE;
@@ -640,6 +643,18 @@ bool Init()
             Msg("![VK PipelineCache] statics normal AT layout failed");
             s_NormalATLayout = VK_NULL_HANDLE;
         }
+        // Opaque bindless groups span multiple lightmaps. Resolve the
+        // material per indirect draw, using the colour pass's entry table.
+        if (s_BindlessReady) {
+            s_NormalBlVS = g_ShaderManager->Load("world_normal_bl.vert.spv");
+            s_NormalBlFS = g_ShaderManager->Load("world_normal_bl.frag.spv");
+            naplci.pSetLayouts = &s_BindlessSetLayout;
+            if (!s_NormalBlVS || !s_NormalBlFS ||
+                vkCreatePipelineLayout(VulkanHW.m_Device, &naplci, nullptr, &s_NormalBlLayout) != VK_SUCCESS) {
+                s_NormalBlLayout = VK_NULL_HANDLE;
+                Msg("![VK PipelineCache] bindless normal lightmaps unavailable, using vertex hemi");
+            }
+        }
     }
 
     Msg("[VK PipelineCache] Init OK (layout, push=%u bytes, terrain=%s, shadow=%s)",
@@ -810,23 +825,40 @@ VkPipeline GetNormalPipeline(u32 stride)
     return h;
 }
 
-// Alpha-tested twin: + the base UV at tcOffset and the material set, so a grate
-// or bush punches out instead of stamping its quad's normal onto the background.
-// Keyed like GetDepthATPipeline because tcOffset picks the sub-layout.
-VkPipeline GetNormalATPipeline(u32 stride, u32 tcOffset)
+// The level lmap layout stores two SHORT2 pairs at 24 and 28. Keep
+// vertex hemi when the material only has the white placeholder texture.
+static bool HasLightmapUV(u32 stride, u32 tcOffset)
+{
+    return tcOffset == 24 && stride >= 32;
+}
+
+bool HasNormalLightmap(const WorldMaterial* mat, u32 stride, u32 tcOffset)
+{
+    if (!HasLightmapUV(stride, tcOffset) || !mat || !mat->set || !mat->view_lmap || !s_NormalATLayout)
+        return false;
+    const WorldMaterial* fallback = WorldMaterialCache::GetDefault();
+    return fallback && mat->view_lmap != fallback->view_lmap;
+}
+
+// Both cutouts and lightmaps use the material layout. Vert-lit cutouts
+// only have the first pair, so never fetch past the end of their vertex.
+VkPipelineLayout GetNormalBindlessLayout() { return s_NormalBlLayout; }
+
+VkPipeline GetNormalATPipeline(u32 stride, u32 tcOffset, bool bindless)
 {
     std::lock_guard<std::mutex> lk(s_cacheMx);   // см. заметку у s_cacheMx
-    if (s_NormalATLayout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-    const u32 key = (stride << 8) | tcOffset;
+    const VkPipelineLayout layout = bindless ? s_NormalBlLayout : s_NormalATLayout;
+    if (!layout) return VK_NULL_HANDLE;
+    const u32 key = (stride << 8) | tcOffset | (bindless ? 0x80000000u : 0u);
     auto it = s_NormalATPipelines.find(key);
     if (it != s_NormalATPipelines.end()) return it->second;
 
-    VkPipeline h = VK::GfxPipelineBuilder(s_NormalATLayout)
-        .Vert(s_NormalATVS).Frag(s_NormalATFS)
+    VkPipeline h = VK::GfxPipelineBuilder(layout)
+        .Vert(bindless ? s_NormalBlVS : s_NormalATVS).Frag(bindless ? s_NormalBlFS : s_NormalATFS)
         .Binding(0, stride)
         .Attr(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0)
         .Attr(1, 0, VK_FORMAT_R8G8B8A8_UNORM,   12)
-        .Attr(2, 0, VK_FORMAT_R16G16_SSCALED,   tcOffset)
+        .Attr(2, 0, HasLightmapUV(stride, tcOffset) ? VK_FORMAT_R16G16B16A16_SSCALED : VK_FORMAT_R16G16_SSCALED, tcOffset)
         .Cull(VK_CULL_MODE_NONE)
         .Depth(true, false)
         .Color(SSAOPass::GetNormalFormat())
@@ -1035,6 +1067,11 @@ void Destroy()
         s_NormalATLayout = VK_NULL_HANDLE;
     }
     s_NormalVS = VK_NULL_HANDLE; s_NormalFS = VK_NULL_HANDLE;       // owned by g_ShaderManager
+    if (s_NormalBlLayout) {
+        vkDestroyPipelineLayout(VulkanHW.m_Device, s_NormalBlLayout, nullptr);
+        s_NormalBlLayout = VK_NULL_HANDLE;
+    }
+    s_NormalBlVS = VK_NULL_HANDLE; s_NormalBlFS = VK_NULL_HANDLE;
     s_NormalATVS = VK_NULL_HANDLE; s_NormalATFS = VK_NULL_HANDLE;
     if (s_Layout) {
         vkDestroyPipelineLayout(VulkanHW.m_Device, s_Layout, nullptr);

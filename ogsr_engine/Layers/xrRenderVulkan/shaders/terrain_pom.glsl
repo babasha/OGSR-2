@@ -95,8 +95,8 @@ vec2 pomMarchCache(vec2 duv, vec2 Pmax, int steps, out float outH)
         // Fixed-layer walk (r_terra_cone 0 fallback).
         vec2  dUV  = Pmax * stepD;
         float curH = POM_PLANE - tcacheH(curUV);
-        for (int i = 0; i < 64; ++i) {
-            if (i >= steps || curD >= curH) break;
+        for (int i = 0; i < steps; ++i) {
+            if (curD >= curH) break;
             curUV -= dUV; curD += stepD;
             curH = POM_PLANE - tcacheH(curUV);
         }
@@ -163,8 +163,8 @@ vec2 pomMarchChannel(sampler2D hmap, float m, float choff, vec2 duv, vec2 Pmax, 
     float curD   = 0.0;
     vec2  curUV  = duv;
     float curH   = POM_PLANE - CH_H(curUV) * m;
-    for (int i = 0; i < 64; ++i) {
-        if (i >= steps || curD >= curH) break;
+    for (int i = 0; i < steps; ++i) {
+        if (curD >= curH) break;
         curUV -= dUV; curD += layerH;
         curH = POM_PLANE - CH_H(curUV) * m;
     }
@@ -269,6 +269,8 @@ void terrainPOM4(vec2 duv, vec4 mask, vec3 N, vec3 wp,
     // exactly the grazing angle the floor is viewed from -> flat ground.
     vec2 Pmax = (Vts.xy / (abs(Vts.z) + 0.41)) * amp;
 
+    // Keep this clamped count as the loop bound in both fixed marches. A
+    // literal 64 with an extra break made the depth prepass much slower on RTX.
     int steps = int(clamp(mix(L.pom_params.y, 12.0, abs(Vts.z)) * mix(0.5, 1.0, fade), 8.0, 64.0));
 
     if (g_cacheOn) {

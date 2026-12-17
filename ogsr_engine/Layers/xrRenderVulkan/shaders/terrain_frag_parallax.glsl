@@ -51,9 +51,9 @@
     // PUDDLE REFRACTION (SSFX N_refra): where a puddle covers this pixel, bend the
     // bottom (base+detail) UV by the water-surface ripple. Gate tight (near + raining).
     if (L.pom_params7.x > 0.5 && L.rain_params.y > 0.01 && L.rain_params.z >= 0.0) {
-        float rf = smoothstep(18.0, 8.0, distance(L.eye_pos.xyz, vWorldPos)) * smoothstep(0.2, 0.6, pud);
+        float rf = (1.0 - smoothstep(8.0, 18.0, distance(L.eye_pos.xyz, vWorldPos))) * smoothstep(0.2, 0.6, pud) * clamp(L.rain_params.x, 0.0, 1.0);
         if (rf > 0.01) {
-            vec2 ro = rainRipples(vWorldPos.xz, L.sky_params.w * 0.7) * (0.006 * rf);
+            vec2 ro = rainRipples(vWorldPos.xz, L.sky_params.w * 0.7) * (0.0012 * rf);
             pUV += ro;
             vec2 rod = ro * pc.detailScale;
             pUVs[0] += rod; pUVs[1] += rod; pUVs[2] += rod; pUVs[3] += rod;

@@ -187,54 +187,68 @@ vec3 gatherUpsampleSH(vec2 fragXY, float zView, vec3 N)
     return max(e, vec3(0.0));   // only reachable with the exaggeration knob past 1
 }
 
-// `skyFill`  — what the analytic path produced for this surface, sky-access scalar
-//              and L.sky_params.y already folded in, AO not yet applied.
-// `bakeSky`  — that same sky-access scalar on its own (baked lightmap x dynHemi).
-// `V`        — unit vector from the surface TOWARDS the eye.
-vec3 ddgiAmbient(vec3 skyFill, vec3 P, vec3 N, vec3 V, float bakeSky)
+// Called only inside the volume. N anchors the probe lookup, while the
+// bent normal steers both directional light sources into the open hemisphere.
+vec3 ddgiTraced(vec3 P, vec3 N, vec3 irradianceN, vec3 V, float bakeSky)
 {
-    float k = L.ddgi_params.x;
-    if (k <= 0.0) return skyFill;
-    // Outside the volume the lookup returns black by design, so the fade is what
-    // keeps the world beyond ~96 m from going dark and the volume boundary from
-    // sweeping across the frame as the player walks. It also buys the early-out
-    // that keeps distant pixels from paying for 16 atlas taps.
-    k *= ddgiVolumeFade(P);
-    if (k <= 0.0) return skyFill;
-
-    vec3 gi = ddgiSampleIrradiance(P, N, V);
+    // A fully weighted gather already includes its probe fallback at range.
+    // Skip the per-fragment cascade walk only at the exact blend endpoint.
+    // The volume fade above and the baked multiplier below still apply.
+    vec3 gi = vec3(0.0);
+    if (L.ddgi_params.z != 1.0)
+        gi = ddgiSampleIrradiance(P, N, V, irradianceN);
     // The gather answers the same question per pixel; blend, never add.
     // ⚠ gl_FragCoord makes this fragment-only — every receiver of this file is a
     // fragment shader, and ddgi_params.z is 0 whenever the image does not exist.
     if (L.ddgi_params.z > 0.0) {
         const float zv = dot(P - L.eye_pos.xyz, L.cam_dir.xyz);
-        // ⚠ N here is the shading normal the receiver hands in — normal-mapped and
-        // POM-perturbed. That is the entire point of the SH path: the flat answer
-        // is what the pixel already had.
-        const vec3 g = (L.gather_params.y > 0.5) ? gatherUpsampleSH(gl_FragCoord.xy, zv, N)
+        const vec3 g = (L.gather_params.y > 0.5) ? gatherUpsampleSH(gl_FragCoord.xy, zv, irradianceN)
                                                  : gatherUpsample(gl_FragCoord.xy, zv);
         gi = mix(gi, g, L.ddgi_params.z);
     }
-    gi *= mix(1.0, bakeSky, L.ddgi_params.y);
-    return mix(skyFill, gi, k);
+    return gi * mix(1.0, bakeSky, L.ddgi_params.y);
 }
 
-// How much of ddgiAmbient()'s answer is the TRACED term (field/gather) rather than
-// the analytic sky: the same k x fade the blend above uses. The receiver's AO is
-// weighted by it — the traced term carries its own visibility (24 m gather rays,
-// probe relocation), so multiplying it by the full screen/RT AO counts the same
-// occlusion twice, and a corner under a per-pixel gather went black. What the AO
-// still owes the traced term is the CONTACT range the rays cannot resolve, which
-// is what r_ao_gi (gather_params.w) leaves in: 1 = the old full product, 0 = none.
-float ddgiGiShare(vec3 P)
+// Grass uses a fixed up vector and its own parallax-dependent AO.
+vec3 ddgiAmbient(vec3 skyFill, vec3 P, vec3 N, vec3 V, float bakeSky)
 {
-    float k = L.ddgi_params.x;
-    if (k <= 0.0) return 0.0;
-    return clamp(k * ddgiVolumeFade(P), 0.0, 1.0);
+    if (L.ddgi_params.x <= 0.0) return skyFill;
+    float k = L.ddgi_params.x * ddgiVolumeFade(P);
+    if (k <= 0.0) return skyFill;
+    return mix(skyFill, ddgiTraced(P, N, N, V, bakeSky), k);
 }
-vec3 ddgiAmbientAO(vec3 occ, vec3 P)
+
+// Probes and final gather already account for broad occlusion. Use strong
+// local visibility loss as a contact proxy. Preserve the r_ao_gi endpoints:
+// at 0 the traced term is untouched, at 1 it receives the full AO product.
+// The curve is monotone in both visibility and weight. Keep POM and SSIL
+// out of the contact estimate so indirect colour cannot masquerade as AO.
+vec3 ddgiAmbientAO(float visibility, vec3 ao, vec3 detail)
 {
-    return mix(occ, mix(vec3(1.0), occ, L.gather_params.w), ddgiGiShare(P));
+    float w = L.gather_params.w;
+    float local = w + w * (1.0 - w) * (1.0 - 2.0 * visibility);
+    return mix(vec3(1.0), ao, local) * mix(vec3(1.0), detail, w);
+}
+
+// Apply each visibility to its own source before blending the radiance.
+// Mixing the lights and the two AO factors independently creates cross terms
+// at cascade boundaries and at fractional r_ddgi_light settings.
+vec3 ddgiSurfaceAmbient(vec3 sky, vec3 P, vec3 N, vec3 bent, float bakeSky,
+                        float visibility, vec3 ao, vec3 detail,
+                        out float flatK, out vec3 unoccluded)
+{
+    vec3 analytic = sky * (ao * detail);
+    unoccluded = sky;
+    flatK = 1.0;
+    if (L.ddgi_params.x <= 0.0) return analytic;
+    float fade = ddgiVolumeFade(P);
+    float k = L.ddgi_params.x * fade;
+    if (k <= 0.0) return analytic;
+
+    flatK -= L.ddgi_params.w * fade;
+    vec3 gi = ddgiTraced(P, N, bent, normalize(L.eye_pos.xyz - P), bakeSky);
+    unoccluded = mix(sky, gi, k);  // r_shade_debug 11
+    return mix(analytic, gi * ddgiAmbientAO(visibility, ao, detail), k);
 }
 
 // The same answer for a surface whose FIELD LOOKUP ALREADY HAPPENED — in a vertex

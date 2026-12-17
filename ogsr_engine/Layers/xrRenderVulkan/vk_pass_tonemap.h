@@ -23,7 +23,8 @@ namespace TonemapPass {
 }
 
 // Composite the HDR scene (SceneColor[imageIndex]) → swapchain image[imageIndex].
-void Pass_TonemapComposite(FrameContext& ctx);
+bool PrepareRRPuddles(FrameContext& ctx, VkImage& input, VkImageView& view);
+void Pass_TonemapComposite(FrameContext& ctx, bool puddlesResolved);
 // RENDER_THREAD_PLAN step 8: the exposure enclosure rays, PREPARE phase (extract side).
 void Tonemap_ExtractEnclosure();
 

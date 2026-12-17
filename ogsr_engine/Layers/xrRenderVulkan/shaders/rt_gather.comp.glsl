@@ -138,7 +138,9 @@ void main()
             // SHORT2 -> UV -> half2. Scaling here is what lets one hit shader read
             // geometry from sources that quantise their texcoords differently.
             const uint p = vb.w[v + uvw];
-            const vec2 uv = vec2(float(int(p << 16) >> 16), float(int(p) >> 16)) * g.uvScale;
+            vec2 uv = vec2(float(int(p << 16) >> 16), float(int(p) >> 16)) * g.uvScale;
+            if ((g.flags & 4u) != 0u)
+                uv += vec2(vb.w[v+4u] >> 24u, vb.w[v+5u] >> 24u) * (g.uvScale / 255.0);
             outAttr[tri * 4u + 1u + c] = packHalf2x16(uv);
         }
         outAttr[tri * 4u + 0u] = g.mat;

@@ -42,7 +42,7 @@ namespace VK
 {
 
 // Warn loudly if a push range exceeds this GPU's maxPushConstantsSize. The grass
-// push blocks are 208 B; Vulkan only *guarantees* 128 B, so vkCreatePipelineLayout
+// motion push block is 224 B; Vulkan only *guarantees* 128 B, so vkCreatePipelineLayout
 // would fail on a minimal-limit GPU. Desktop GPUs offer 256, so it works here.
 static void DM_CheckPushSize(const char* tag, u32 size)
 {
@@ -234,6 +234,7 @@ void CDetailManager::Unload()
     DestroyDummyTextures();
     DestroyGpuBuffers();
 
+    if (m_CoverageSSBO) { m_CoverageSSBO->Destroy(); xr_delete(m_CoverageSSBO); }
     if (m_SlotDataSSBO) { m_SlotDataSSBO->Destroy(); xr_delete(m_SlotDataSSBO); }
     if (m_ObjInfoSSBO)  { m_ObjInfoSSBO->Destroy();  xr_delete(m_ObjInfoSSBO);  }
     m_TotalSlots = 0;
@@ -657,6 +658,50 @@ void CDetailManager::UploadSlotData()
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
     m_SlotDataSSBO->Upload(packed.data(), dataSize);
+
+    // Detail slots contain litter and flat decals as well as standing grass.
+    // Weight each type by its mean scaled height, then weld the four estimates
+    // of each shared corner. Do this once at level load, never per ray.
+    float cover[64]{};
+    for (u32 i = 0; i < objects.size() && i < 63; ++i) {
+        const auto* obj = objects[i];
+        if (!obj) continue;
+        cover[i] = obj->GrassAOWeight();
+    }
+    struct Coverage { float baseY; u32 density; };
+    static_assert(sizeof(Coverage) == 8);
+    xr_vector<Coverage> ao(m_TotalSlots);
+    const int cols = int(dtH.size_x), rows = int(dtH.size_z);
+    xr_vector<u8> corners((cols + 1) * (rows + 1));
+    ParallelRows(rows + 1, [&](int lo, int hi) {
+        for (int z = lo; z < hi; ++z) for (int x = 0; x <= cols; ++x) {
+            float total = 0.f;
+            for (int c = 0; c < 4; ++c) {
+                const int sx = x - (c & 1), sz = z - (c >> 1);
+                if (sx < 0 || sx >= cols || sz < 0 || sz >= rows) continue;
+                const auto& cell = packed[sz * cols + sx];
+                const u32 pal[] = {cell.palette0, cell.palette1, cell.palette2, cell.palette3};
+                float density = 0.f;
+                for (int j = 0; j < 4; ++j) {
+                    const u32 id = (cell.ids >> (8*j)) & 63u;
+                    density = _max(density, cover[id] * float((pal[j] >> (8*c)) & 255u));
+                }
+                total += density;
+            }
+            corners[z * (cols + 1) + x] = u8(0.25f * total + 0.5f);
+        }
+    });
+    for (int z = 0; z < rows; ++z) for (int x = 0; x < cols; ++x) {
+        const u8* a = &corners[z * (cols + 1) + x];
+        const u8* b = a + cols + 1;
+        const int idx = z * cols + x;
+        ao[idx] = {packed[idx].y_base, u32(a[0]) | (u32(a[1]) << 8) | (u32(b[0]) << 16) | (u32(b[1]) << 24)};
+    }
+    m_CoverageSSBO = xr_new<VK::CVulkanBuffer>();
+    const VkDeviceSize bytes = sizeof(Coverage) * ao.size();
+    m_CoverageSSBO->Create(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+    if (m_CoverageSSBO->IsValid()) m_CoverageSSBO->Upload(ao.data(), bytes);
 
     Msg("[VK Grass] Slot SSBO uploaded: %u slots (%.1f KB)", m_TotalSlots, dataSize / 1024.0f);
 }
@@ -1353,7 +1398,7 @@ void CDetailManager::UpdateGenDescriptors()
 
 // ============================================================================
 // Graphics pipeline. Vertex layout: binding 0 = per-vertex (24 B = 3 attrs),
-// binding 1 = per-instance (64 B = 4 vec4 attrs, INSTANCE rate). Push 208 B.
+// binding 1 = per-instance (64 B = 4 vec4 attrs, INSTANCE rate). Push 144 B.
 // 1 descriptor set with 1 sampler (diffuse).
 // ============================================================================
 void CDetailManager::CreateGfxPipeline()
@@ -1506,7 +1551,39 @@ void CDetailManager::CreateGfxPipeline()
     if (m_GfxPipelineInst == VK_NULL_HANDLE)
         Msg("![VK Grass] detail_giinst.frag.spv unavailable — grass falls back to per-pixel GI");
 
-    Msg("[VK Grass] Gfx pipeline OK (1 set, 8 attrs, 208 B push)");
+    // r_grass_prepass. Same VS, vertex input and bias as the lit pipelines, so the
+    // depth twin lays bit-identical depth; the lit twins then test LEQUAL without
+    // writing. Missing detail_depth.frag.spv = the old single pass, said once.
+    if (VkShaderModule fsD = g_ShaderManager->Load("detail_depth.frag.spv")) {
+        m_GfxPipelineDepth = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
+            .Vert(vs).Frag(fsD)
+            .Bindings(vibd, 2).Attrs(via, 8)
+            .DepthBias(-2.0f, -1.0f)
+            .Depth(true, true)
+            .Color(VK::SceneColor::Format(), 0)
+            .DepthTarget(Swapchain.m_DepthFormat)
+            .Build("Grass depth");
+        m_GfxPipelineNoZW = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
+            .Vert(vs).Frag(fs)
+            .Bindings(vibd, 2).Attrs(via, 8)
+            .DepthBias(-2.0f, -1.0f)
+            .Depth(true, false)
+            .Color(VK::SceneColor::Format())
+            .DepthTarget(Swapchain.m_DepthFormat)
+            .Build("Grass gfx no-zwrite");
+        if (fsI != VK_NULL_HANDLE)
+            m_GfxPipelineInstNoZW = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
+                .Vert(vs).Frag(fsI)
+                .Bindings(vibd, 2).Attrs(via, 8)
+                .DepthBias(-2.0f, -1.0f)
+                .Depth(true, false)
+                .Color(VK::SceneColor::Format())
+                .DepthTarget(Swapchain.m_DepthFormat)
+                .Build("Grass gfx giinst no-zwrite");
+    }
+    Msg("[VK Grass] depth prepass pipelines: %s", (m_GfxPipelineDepth && m_GfxPipelineNoZW) ? "OK" : "missing (single pass stays)");
+
+    Msg("[VK Grass] Gfx pipeline OK (2 sets, 8 attrs, %u B push)", u32(sizeof(DetailGfxPushConstants)));
 }
 
 void CDetailManager::DestroyGfxPipeline()
@@ -1516,6 +1593,9 @@ void CDetailManager::DestroyGfxPipeline()
     if (m_GfxPipeline)       { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipeline, nullptr); m_GfxPipeline = VK_NULL_HANDLE; }
     if (m_GfxPipelineInst)   { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineInst, nullptr); m_GfxPipelineInst = VK_NULL_HANDLE; }
     if (m_GfxPipelineR1)     { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineR1, nullptr); m_GfxPipelineR1 = VK_NULL_HANDLE; }
+    if (m_GfxPipelineDepth)  { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineDepth, nullptr); m_GfxPipelineDepth = VK_NULL_HANDLE; }
+    if (m_GfxPipelineNoZW)   { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineNoZW, nullptr); m_GfxPipelineNoZW = VK_NULL_HANDLE; }
+    if (m_GfxPipelineInstNoZW) { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineInstNoZW, nullptr); m_GfxPipelineInstNoZW = VK_NULL_HANDLE; }
     if (m_GfxPipelineR1V)    { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineR1V, nullptr); m_GfxPipelineR1V = VK_NULL_HANDLE; }
     if (m_GfxPipelineLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, m_GfxPipelineLayout, nullptr); m_GfxPipelineLayout = VK_NULL_HANDLE; }
     if (m_GfxDescPool)       { vkDestroyDescriptorPool(VulkanHW.m_Device, m_GfxDescPool, nullptr); m_GfxDescPool = VK_NULL_HANDLE; m_GfxDescSets.clear(); }
@@ -1539,14 +1619,15 @@ void CDetailManager::CreateMotionPipeline()
         return;
     }
 
-    // Layout: set0 = gfx descriptor layout (diffuse + s_waves), push = MV (VS only).
+    // Same scene UBO as forward grass for both actor poses and camera distance.
+    VkDescriptorSetLayout motionSets[] = { m_GfxDescLayout, VK::EnvLight::GetSetLayout() };
     VkPushConstantRange pcr{};
     pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pcr.size       = sizeof(DetailMotionPushConstants);
     VkPipelineLayoutCreateInfo plci{};
     plci.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plci.setLayoutCount         = 1;
-    plci.pSetLayouts            = &m_GfxDescLayout;
+    plci.setLayoutCount         = 2;
+    plci.pSetLayouts            = motionSets;
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges    = &pcr;
     if (vkCreatePipelineLayout(VulkanHW.m_Device, &plci, nullptr, &m_MotionPipelineLayout) != VK_SUCCESS) {
@@ -1581,7 +1662,7 @@ void CDetailManager::CreateMotionPipeline()
         m_MotionPipelineLayout = VK_NULL_HANDLE;
         return;
     }
-    Msg("[VK Grass] MV overlay pipeline OK (wind-sway motion vectors)");
+    Msg("[VK Grass] MV overlay pipeline OK (wind and actor motion)");
 }
 
 void CDetailManager::DestroyMotionPipeline()

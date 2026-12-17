@@ -71,9 +71,11 @@
     }
 
     // Hemisphere sky fill (R4 hmodel). sun_color/ambient arrive final from vk_env_light.
-    vec3  occ      = coloredAO(gtaoVis(), albedo) * pomAO * ssilBoost();   // GTAO x POM AO x SSIL bounce (ambient only)
+    float visibility = gtaoVis();
+    vec3 surfaceAO = coloredAO(visibility, albedo);
+    vec3 localDetail = pomAO * ssilBoost();
     float hemiOccL = hemiOcc;
-    if (SPEC_DEBUG && L.pom_params3.y > 0.5) { occ = vec3(1.0); hemiOccL = 1.0; }   // r_ao_flat debug
+    if (SPEC_DEBUG && L.pom_params3.y > 0.5) { surfaceAO = localDetail = vec3(1.0); hemiOccL = 1.0; }   // r_ao_flat debug
     // Ambient takes the DETAIL normal (Nw), not the flat geometric one. It used to
     // take geomN for a concrete reason — skyAmbient was a point sample of a sharp
     // single-mip cube, so perturbing its direction per pixel turned the sky fill
@@ -86,26 +88,22 @@
     // ddgi_receiver.glsl). Terrain is where the swap is most visible: it is the
     // large, mostly flat, mostly up-facing surface that a coloured wall or a rusted
     // hull actually bounces onto, and the analytic fill has no way to know that.
-    vec3 skyFill = skyAmbient(gtaoBentN(Nw)) * (hemiOccL * L.sky_params.y);
-    vec3 ambFill = SPEC_DDGI ? ddgiAmbient(skyFill, vWorldPos, Nw,
-                                           normalize(L.eye_pos.xyz - vWorldPos), hemiOccL)
-                             : skyFill;
-    // ⚠ Same rule as world_frag_body: the flat weather fill is the SAME sky the
-    // probe field measures, so it fades out in proportion to how much of the
-    // ambient the field is answering (r_gi_flat -> ddgi_params.w). Terrain is the
-    // surface where this matters most — it is the biggest continuous area in the
-    // frame and the one the fill flattens hardest.
-    // ⚠ Scaled by ddgiVolumeFade for the reason spelled out in world_frag_body:
-    // the field answers PER PIXEL and stops at the volume edge, so a frame-uniform
-    // displacement strips the fill off everything beyond it. Terrain is where that
-    // showed worst - it is the surface that reaches furthest past the cascades.
-    const float flatK = SPEC_DDGI ? (1.0 - L.ddgi_params.w * ddgiVolumeFade(vWorldPos)) : 1.0;
-    // AO on the ambient: full on the analytic sky, r_ao_gi of it on the traced share
-    // (ddgiAmbientAO, same rule as world_frag_body).
-    const vec3 occAmb = SPEC_DDGI ? ddgiAmbientAO(occ, vWorldPos) : occ;
-    vec3 lighting = ambFill * occAmb
+    vec3 ambientNormal = gtaoBentN(Nw);
+    vec3 skyFill = skyAmbient(ambientNormal) * (hemiOccL * L.sky_params.y);
+    vec3 occ = surfaceAO * localDetail;
+    vec3 ambFill = skyFill;
+    float flatK = 1.0;
+    vec3 indirect = skyFill * occ;
+    if (SPEC_DDGI)
+        indirect = ddgiSurfaceAmbient(skyFill, vWorldPos, Nw, ambientNormal, hemiOccL,
+                                      visibility, surfaceAO, localDetail, flatK, ambFill);
+    // ⭐ flatK == 0 (r_ddgi_light/gather weight 1, deep inside the volume): the flat fill is fully displaced by the
+    // field and this term is an exact zero, so its 13-tap rain-map gate is not evaluated. Bit-identical (the gate is
+    // clamped 0..1, the product was +0.0); flatK < 0 or > 0 takes the unchanged expression.
+    vec3 flatFill = (flatK != 0.0) ? L.ambient.rgb * occ * skyAmbientGate(vWorldPos) * flatK : vec3(0.0);
+    vec3 lighting = indirect
                   + L.sun_color.rgb  * (sunMask + beamGround)   // + sun-beam ground deposit
-                  + L.ambient.rgb * occ * skyAmbientGate(vWorldPos) * flatK   // flat sky fill, faded by the field
+                  + flatFill   // flat sky fill, faded by the field
                   + dynLightsTerrain(vWorldPos, Nw);
 
     // r_shade_debug (zoff_params.z) — same view numbers as world_lmap.frag.

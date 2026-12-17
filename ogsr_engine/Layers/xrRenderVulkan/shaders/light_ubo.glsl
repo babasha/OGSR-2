@@ -150,7 +150,7 @@ layout(set = ENV_SET, binding = 0) uniform Lighting {
     vec4 waterlvl;
     // SWASH FOAM left on bared ground. x = strength (0 = off), y = the exponent
     // that turns the wetness map's own decay into a two-second foam clock (see
-    // shoreFoam), z = time (s) for the drift, w reserved. Appended last.
+    // shoreFoam), z = drift time (s), w = reflection tier + temporal phase. Appended last.
     vec4 shorefoam;
     // DDGI probe volume in the LIGHTING (vk_ddgi, bindings 34/35/36). x = how much
     // of the sky-hemisphere fill the probe field replaces (r_ddgi_light x "the
@@ -179,6 +179,9 @@ layout(set = ENV_SET, binding = 0) uniform Lighting {
     // A fragment shader's UBO is a hardware cbuf on GM20B, the SSBO is 9 global loads per pixel. Appended last.
     vec4 sky_sh[9];
     vec4 fog_sky;        // 10-10: rgb = sky tint (sky_color x 1.7, linear), w = horizon band; 0 = flat fog_color (nx_fog.glsl)
+#ifdef DETAIL_ACTORS
+    vec4 grass_actors[2][4]; // [current, previous][player, three nearby actors]
+#endif
 } L;
 
 // Splat-mask UV: baked world-space mask (mask-less maps) or the material's own

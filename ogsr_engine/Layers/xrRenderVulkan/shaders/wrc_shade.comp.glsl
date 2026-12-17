@@ -60,10 +60,31 @@
 
 layout(local_size_x = 64) in;
 
+// Stratify azimuth and rotate the radial sequence independently on each
+// re-shade. Narrow openings get better coverage at the same ray count.
+// Return a cosine-weighted sample in the local tangent frame.
+vec3 wrcHemisphere(int i, int count, uint seed)
+{
+    const vec2 jitter = vec2(seed & 65535u, seed >> 16u) * (1.0 / 65536.0);
+    const float phi = 6.28318530718 * (float(i) + jitter.x) / float(count);
+    const float u = fract(jitter.y + float(i) * 0.61803398875);
+    return vec3(sqrt(u) * vec2(cos(phi), sin(phi)), sqrt(1.0 - u));
+}
+
+// Only secondary material lookups use this boost. The cell itself already
+// carries its packed albedo. Keep exactly one cap direction per shading cell.
+void wrcSetBounceBoost(uint idx, RTHit h)
+{
+    if (abs(ddgi.indoor.x - 1.0) > 0.001) {
+        const vec2 j = vec2(fract(float(idx) * 0.7548776662), fract(float(idx) * 0.5698402909));
+        rtAlbedoBoost *= mix(1.0, ddgi.indoor.x, rtIndoorUp(h.pos + h.nrm * 0.05, ddgi.indoor.y, j));
+    }
+}
+
 void main()
 {
     // GI-only reflectance scale (r_rt_albedo), shipped as an int x256 in the slot
-    // that used to be reserved. Set before any trace: rtTraceClosest reads it.
+    // that used to be reserved. Used only when resolving a diffuse material.
     rtAlbedoBoost = float(ddgi.casc.w) * (1.0 / 256.0);
     const uint gid = gl_GlobalInvocationID.x;
 
@@ -87,14 +108,6 @@ void main()
     h.nrm    = wrcUnpackNrm(surf);
     h.albedo = wrcUnpackAlb(surf);
 
-    // INDOOR REFLECTANCE COMPENSATION (r_gi_indoor) - see rtIndoorUp. One ray per
-    // SHADED CELL, jittered by the cell index so neighbouring cells sample different
-    // directions of the cap and the boost varies smoothly across a doorway instead
-    // of stepping. Applies to every hit this cell rays make below.
-    if (ddgi.indoor.x > 1.001) {
-        const vec2 j = vec2(fract(float(idx) * 0.7548776662), fract(float(idx) * 0.5698402909));
-        rtAlbedoBoost *= mix(1.0, ddgi.indoor.x, rtIndoorUp(h.pos + h.nrm * 0.05, ddgi.indoor.y, j));
-    }
     h.dist   = 0.0;                              // unused by the shading; a hit is a hit
 
     // ---- SKY VISIBILITY: the term the per-ray path cannot afford ------------
@@ -121,14 +134,16 @@ void main()
     // a cell facing a wall. Accumulating ddgiSkyRadiance along the directions that
     // actually escape costs one texture tap per miss — the ray is traced either
     // way — and the result IS the integral, aperture and all. See gi_surface.glsl.
-    vec3 skyIrr = ddgiSkyIrradiance(h.nrm);
+    vec3 skyIrr;
     // How much of the hemisphere integral actually carries bounced light. Lives out
     // here because the field-bounce term below has to be faded by exactly this much.
     float bounceApplied = 0.0;
+    float roof = -1.0;
     const int svRays = int(wrc.ctl2.w);
     // r_wrc_field_clamp state (sky_field mode only). fieldK < 0 = the field term
     // stays inside giShadeSurface exactly as before; >= 0 = it was sampled out
     // here (fieldIrr) and the ceiling is already folded into fieldK.
+    vec3 coveredReturn = vec3(0.0);
     float fieldK   = -1.0;
     vec3  fieldIrr = vec3(0.0);
     // Diagnostic mode (r_wrc_field_clamp < 0): see the note inside the branch.
@@ -218,11 +233,14 @@ void main()
         // bounce at zero (ddgi.params.w), because the field is not what feeds it.
         if (svRays > 0 && (cacheBounce || (clampK > 0.0 && ddgi.params.w > 0.0))) {
             atomicAdd(wrcCtrl.clampSeen, 1u);
-            const vec3  ro = h.pos + h.nrm * 0.02;
+            // The cached point is an RT triangle hit. A centimetre-scale push
+            // can cross the return wall or window lining at an inside corner.
+            const vec3  ro = h.pos + h.nrm * 0.003;
             const float len = max(wrc.params2.x, 0.5);
             const vec2  jc = vec2(fract(float(idx) * 0.3183098862), fract(float(idx) * 0.8660254038));
             if (rtIndoorUp(ro, max(len, 4.0), jc) > 0.5) {
                 atomicAdd(wrcCtrl.clampCovered, 1u);
+                wrcSetBounceBoost(idx, h);
                 uint rnd = wrcMix(idx ^ wrcMix(wrc.ctl.y));
                 const vec3 up = abs(h.nrm.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
                 const vec3 T  = normalize(cross(up, h.nrm));
@@ -230,21 +248,21 @@ void main()
                 const float bounceW = clamp(wrc.params2.y, 0.0, 1.0);
                 vec3 injSky = vec3(0.0);
                 vec3 injNb  = vec3(0.0);
+                float skySamples = 0.0;
                 for (int i = 0; i < svRays; ++i) {
-                    const float u1 = float(rnd & 0xFFFFu) * (1.0 / 65536.0);
-                    const float u2 = float(rnd >> 16)     * (1.0 / 65536.0);
-                    rnd = wrcMix(rnd + 0x9E3779B9u);
-                    const float rr  = sqrt(u1);
-                    const float phi = 6.28318530718 * u2;
-                    const vec3  d   = normalize(T * (rr * cos(phi)) + B * (rr * sin(phi))
-                                              + h.nrm * sqrt(max(0.0, 1.0 - u1)));
-                    const RTHit hs = rtTraceClosestMasked(ro, d, 0.01, len, 0x01u);
-                    if (!hs.hit) { injSky += ddgiSkyRadiance(d); continue; }
+                    const vec3 local = wrcHemisphere(i, svRays, rnd);
+                    const vec3 d = normalize(T * local.x + B * local.y + h.nrm * local.z);
+                    vec2 bary;
+                    const RTHit hs = rtTraceGeometry(ro, d, 0.001, len, 0x01u, bary);
+                    if (!hs.hit) { injSky += ddgiSkyRadiance(d); skySamples += 1.0; continue; }
                     // The query also REGISTERS the neighbour cell, and that is
                     // what makes the budget converge room-by-room inward from
                     // the openings — one re-shade interval per hop.
                     vec3 cached; uint ckey;
-                    const float cw = wrcQuery(hs.pos, hs.nrm, hs.albedo, cached, ckey);
+                    uint updateIdx;
+                    const float cw = wrcQuery(hs.pos, hs.nrm, cached, ckey, updateIdx);
+                    if (updateIdx != WRC_NO_UPDATE)
+                        wrcSubmit(updateIdx, hs.pos, hs.nrm, rtHitAlbedo(hs.prim, bary, hs.dist));
                     injNb += cached * (cw * bounceW);
                 }
                 injSky *= 1.0 / float(svRays);
@@ -266,12 +284,34 @@ void main()
                     // openings instead of starting street-bright and never
                     // coming down. r_wrc_skyvis_bounce (already inside injNb)
                     // stays the damper on the cell<->cell loop.
-                    skyIrr = injSky + injNb;
+                    // Compensate the aperture once. Only escaping rays get
+                    // the gamma-domain correction sqrt(visibility)/visibility.
+                    // An unoccluded hemisphere has unit gain. Never repeat
+                    // this correction on light returned by another cell.
+                    float opening = skySamples / float(svRays);
+                    float gain = inversesqrt(max(opening, 0.125));
+                    float outside = dot(ddgi.skyColor.rgb + ddgi.sunColor.rgb *
+                                        max(ddgi.sunDir.y, 0.0), lw);
+                    // Fade compensation out under an overhang open to the yard.
+                    float daylight = smoothstep(0.195, 0.38, outside)
+                                   * (1.0 - smoothstep(0.125, 0.50, opening));
+                    // Only boost the first sky injection in subdued daylight.
+                    // Multiplying injNb here would compound the gain at each bounce.
+                    gain *= 1.0 + 0.90 * (1.0 - smoothstep(0.52, 0.92, outside));
+                    skyIrr = injSky * mix(1.0, gain, daylight) + injNb;
+                    // Keep the secondary diffuse response below 60 percent
+                    // while retaining the material colour. A closed cell only
+                    // receives what its traced neighbours actually returned.
+                    vec3 rho = min(h.albedo * 1.40, vec3(0.59));
+                    rho = mix(rho,vec3(dot(rho,lw)),0.18);
+                    vec3 diffuse = mix(h.albedo,rho,daylight);
+                    coveredReturn = diffuse * skyIrr;
                     fieldK = 0.0;   // fieldIrr stays 0: the field term below is a no-op
                     // Same audit counters, same reading across modes: budget =
                     // the measured ambient, spend = what the field WOULD have
                     // delivered, bitten = the field would have been brighter.
                     const float amb = dot(skyIrr, lw);
+                    skyIrr = vec3(0.0);
                     float spend = 0.0;
                     if (ddgi.params.w > 0.0)
                         spend = dot(ddgiSampleIrradiance(h.pos, h.nrm, h.nrm), lw) * ddgi.params.w;
@@ -301,6 +341,9 @@ void main()
                     atomicAdd(wrcCtrl.clampSpendM,  uint(min(spend,  16.0) * 1000.0));
                 }
                 diagOut = vec3(dot(injSky, lw), dot(injNb, lw), 1.0);
+            } else {
+                // Reuse the existing open-sky rejection on exterior cells.
+                roof = 0.0;
             }
         }
     } else if (svRays > 0) {
@@ -320,24 +363,19 @@ void main()
         // vk_console_min.cpp over ps_r_wrc_skyvis_bounce.
         const float bounceW = clamp(wrc.params2.y, 0.0, 1.0);
         bounceApplied = bounceW;
+        if (bounceW > 0.0) wrcSetBounceBoost(idx, h);
         vec3 sum = vec3(0.0);
         for (int i = 0; i < svRays; ++i) {
-            const float u1 = float(rnd & 0xFFFFu) * (1.0 / 65536.0);
-            const float u2 = float(rnd >> 16)     * (1.0 / 65536.0);
-            rnd = wrcMix(rnd + 0x9E3779B9u);
-            // Cosine-weighted, because the term it scales is a cosine-weighted
-            // integral: a uniform hemisphere would over-count the horizon.
-            const float rr  = sqrt(u1);
-            const float phi = 6.28318530718 * u2;
-            const vec3  d   = normalize(T * (rr * cos(phi)) + B * (rr * sin(phi))
-                                      + h.nrm * sqrt(max(0.0, 1.0 - u1)));
+            const vec3 local = wrcHemisphere(i, svRays, rnd);
+            const vec3 d = normalize(T * local.x + B * local.y + h.nrm * local.z);
             if (bounceW <= 0.0) {
                 // Any-hit: cheaper, and all the binary term ever needed.
                 if (!rtOccluded(o, d, 0.01, len)) sum += ddgiSkyRadiance(d);
                 continue;
             }
             // Closest-hit, because a hit now has to be IDENTIFIED, not just detected.
-            const RTHit hs = rtTraceClosest(o, d, 0.01, len);
+            vec2 bary;
+            const RTHit hs = rtTraceGeometry(o, d, 0.01, len, 0xFFu, bary);
             if (!hs.hit) { sum += ddgiSkyRadiance(d); continue; }
 
             // ⚠ THE SAME CHAIN THE GATHER USES, AND DELIBERATELY SO. `lattice` is the
@@ -346,9 +384,19 @@ void main()
             // with the first about how bright the world is, and the disagreement would
             // read as an exposure shift the moment this knob moved off zero.
             vec3 cached; uint ckey;
-            const float cw  = wrcQuery(hs.pos, hs.nrm, hs.albedo, cached, ckey);
-            const vec3  lat = hs.albedo * ddgiSampleIrradiance(hs.pos, hs.nrm, -d);
-            sum += mix(lat, cached, cw) * bounceW;
+            uint updateIdx;
+            const float cw = wrcQuery(hs.pos, hs.nrm, cached, ckey, updateIdx);
+            vec3 albedo = vec3(0.0);
+            if (cw < 1.0 || updateIdx != WRC_NO_UPDATE)
+                albedo = rtHitAlbedo(hs.prim, bary, hs.dist);
+            if (updateIdx != WRC_NO_UPDATE)
+                wrcSubmit(updateIdx, hs.pos, hs.nrm, albedo);
+            if (cw >= 1.0) {
+                sum += cached * bounceW;
+            } else {
+                const vec3 lat = albedo * ddgiSampleIrradiance(hs.pos, hs.nrm, -d);
+                sum += mix(lat, cached, cw) * bounceW;
+            }
         }
         // Cosine-weighted sampling => (1/N)*sum(L) estimates E/pi, which is exactly
         // what shIrradianceC (and therefore ddgiSkyIrradiance) returns. So a UNIFORM
@@ -356,6 +404,8 @@ void main()
         // product; everything this changes is the case where the sky is not uniform
         // across the visible directions — which is every aperture.
         skyIrr = sum * (1.0 / float(svRays));
+    } else {
+        skyIrr = ddgiSkyIrradiance(h.nrm);
     }
 
     // The hemisphere above already carries the bounced light for the fraction of it
@@ -376,10 +426,10 @@ void main()
         // same V = h.nrm), sampled out here so the ceiling can be applied to it.
         // With r_wrc_field_clamp at 0 fieldK stays -1 and the else below is the
         // old arithmetic bit for bit.
-        r = giShadeSurface(h, h.nrm, skyIrr, 0.0);
-        r += h.albedo * fieldIrr * fieldK;
+        r = giShadeSurface(h, h.nrm, skyIrr, 0.0, roof);
+        r += coveredReturn + h.albedo * fieldIrr * fieldK;
     } else {
-        r = giShadeSurface(h, h.nrm, skyIrr, ddgi.params.w * (1.0 - bounceApplied));
+        r = giShadeSurface(h, h.nrm, skyIrr, ddgi.params.w * (1.0 - bounceApplied), roof);
     }
 
     // Mode 2 reads cells FROM cells, so one poisoned answer would be re-inhaled

@@ -28,14 +28,13 @@ enum {
     NVSDK_NGX_DLSS_Hint_Render_Preset_J       = 10,
     NVSDK_NGX_DLSS_Hint_Render_Preset_K       = 11,
 };
-// Ray Reconstruction runs a DIFFERENT model family with its own preset enum —
-// mirrored here for the same reason as above. Presets A/B/C were removed by
-// NVIDIA and everything past E is documented as "reverts to default behavior",
-// so D and E are the only two values worth offering.
+// RR uses a separate preset family from SR. Preset F requires the
+// DLSS 310.9.1 or newer runtime. Older runtimes can fall back to default.
 enum {
     NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default = 0,
     NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D       = 4,   // default transformer
-    NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E       = 5,   // latest transformer
+    NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E       = 5,
+    NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F       = 6,
 };
 
 u32 ps_r_pp_aa_mode = DLSS;
@@ -80,50 +79,15 @@ int   ps_r_ssao_enable   = 1;
 // hemisphere — the deepened curve compensates to a comparable look.
 float ps_r_ssao_strength = 2.0f;
 
-// Vulkan SSIL — screen-space indirect lighting (one-bounce SSGI). The "IL +
-// COLOR" complement to GTAO's "AO": adds the coloured light bouncing off nearby
-// lit surfaces. FOLDED INTO the GTAO horizon march (the occluder that raises the
-// horizon also bounces its colour), gathered from the PREVIOUS frame's lit scene
-// (history buffer — also the temporal foundation). Requires r_ssao on (shared
-// pass). Reach = the GTAO radius.
-// DEFAULT ON (2026-07-04): temporal accumulation (r_ssil_temporal, below) resolves
-// the half-res banding, user-verified clean in-game → shipped on. r_ssil 0 to A/B
-// against the no-bounce look. AO is unaffected either way.
-int   ps_r_ssil_enable   = 1;     // r_ssil — global on/off (gates the prev-colour taps in the GTAO march)
+// SSIL has its own spiral gather and history weight, independent of AO.
+int   ps_r_ssil_enable   = 1;
 int   ps_r_ssil_debug    = 0;     // r_ssil_debug — 1 = show ONLY the indirect bounce field
-// Strength multiplies the gathered radiance at composite. IL is an occluder-colour
-// AVERAGE gated by (1-AO)² (≈0 on open surfaces, only fills real recesses), added
-// on top of the forward ambient — keep it subtle so it tints corners without a
-// global brightness boost. Raise to taste.
+// The gather scales bounce radiance before the forward pass samples it.
 float ps_r_ssil_strength = 0.5f;
 
-// r_ssil_temporal — temporal accumulation for the GTAO pass (the missing piece
-// that lets r_ssil ship ON). The horizon-folded IL bands without it because the
-// 4-slice gather is directionally quantized AND static per frame (so a plain EMA
-// of identical frames is a no-op). With temporal > 0 the gather noise is rotated
-// PER FRAME (so each frame's bands differ) and the result is reprojected via the
-// motion vectors ([[vk_motionvec]]) and EMA-blended — the per-frame patterns
-// average into a smooth fill. AO shares the same march, so it is accumulated too
-// (≥ the current spatial-only quality, just temporally stable). The value IS the
-// history weight α (0 = OFF → byte-identical to the spatial-only path; ~0.9 =
-// strong smoothing). Needs r_motion_vectors on for reprojection (falls back to
-// same-pixel EMA when MV is unavailable).
-// DEFAULT ON 0.9 (2026-07-04): this is what lets r_ssil ship on (kills the IL bands);
-// verified clean, no ghosting. Set 0 to inspect the raw spatial-only IL.
+// Both use the same reprojection data. Zero disables jitter and temporal
+// accumulation only for the corresponding channel.
 float ps_r_ssil_temporal = 0.9f;
-
-// r_ssao_temporal — the SAME temporal accumulation, but as a first-class control
-// for the AO channel (so it works WITHOUT r_ssil). Value = history weight α. The
-// gather noise (slice direction + radial phase) is rotated per frame → each frame
-// is a DIFFERENT realisation of the AO → MV-reprojected EMA averages them into a
-// stable, low-noise result, which also lets the sample count drop (r2_ssao) without
-// banding showing. 0 = OFF (byte-identical spatial path); ~0.85 = clean+stable.
-// Needs r_motion_vectors on for moving-camera reprojection (else same-pixel EMA —
-// fine when still). AO and IL share one jitter+history; the effective α used by the
-// blur is max(r_ssao_temporal, r_ssil_temporal).
-// DEFAULT ON 0.85 (2026-06-21): measured ~free (no SSAO cost change vs 0) and it
-// keeps AO stable + clean at the now-default LOW sample count (see SampleCount()).
-// Reprojection rides r_motion_vectors (also default ON); MV off → same-pixel EMA.
 float ps_r_ssao_temporal = 0.85f;
 
 // r_ssao_reproj — HOW the AO/IL history is brought into this frame's pixels.
@@ -151,29 +115,26 @@ float ps_r_ssao_bias = 0.30f;
 // ---------------------------------------------------------------------------
 // RTAO — hardware ray-traced ambient occlusion (vk_rt_scene + vk_pass_rtao).
 //
-// Traced against a camera-local BLAS cut out of level.cform: the whole level is
-// 61 M collision triangles on pripyat_full, so only a bubble around the player
-// is ever built, and it is rebuilt on a worker when the camera leaves its inner
-// margin. The result is MIN-blended over the GTAO map, so screen-space AO still
-// covers everything the static BVH cannot see (NPCs, doors, weapons).
-//
-// r_rtao / r_rtao_debug are deliberately NoSave: a gate that quietly sticks in
-// user.ltx is how four r_ssao knobs ended up silently on during a measurement
-// (see [[gate-cvars-must-not-be-savable]]).
-int   ps_r_rtao         = 0;      // master gate (0 = GTAO only, as before)
+// Select the AO source independently of SSIL. Fall back to GTAO until a
+// usable TLAS covers the camera, including on devices without ray queries.
+int   ps_r_rtao         = 0;      // 0 GTAO, 1 standalone RTAO, 2 hybrid
+int   ps_r_rtao_contact = 1;      // full-resolution short rays on nearby contact edges
+int   ps_r_rtao_alpha   = 1;      // texture-tested cutouts from the render scene
+int   ps_r_rtao_adaptive = 1;
+int   ps_r_rtao_360 = 1;
+int   ps_r_rtao_multiscale = 1;
+float ps_r_rtao_grass = 0.32f;
+float ps_r_rtao_bent = 0.65f;
+float ps_r_rtao_temporal = 0.92f;
+float ps_r_rtao_dyn_dist = 18.f;  // dynamic receivers; also pad for ray length and mesh bounds
 int   ps_r_rtao_debug   = 0;      // 1 = overwrite instead of min-blend (shows the traced term alone)
 int   ps_r_rtao_rays    = 2;      // rays per half-res pixel (temporal EMA does the rest)
-float ps_r_rtao_radius  = 1.0f;   // ray length in metres — the AO "reach". Was 2.0 with a BINARY hit: a flat 2 m dark band along every wall (06-09)
-float ps_r_rtao_dist    = 40.0f;  // no RTAO past this view distance (clamped to what the bubble covers)
+float ps_r_rtao_radius  = 2.5f;   // maximum ray length, metres
+float ps_r_rtao_dist    = 60.f;   // clamped to scene coverage
 float ps_r_rtao_bias    = 0.05f;  // ray-origin offset along N (m): the BVH is COLLISION geometry, it does not sit exactly on the rendered surface
 float ps_r_rtao_power   = 1.0f;   // pow() shaping of the visibility term
-// 06-09, "RTAO adds too much black" — the three departures from production RTAO
-// (see the rules block in shaders/rtao.frag.glsl): the traced term now weights a
-// hit by (1 - t/R)^falloff instead of counting it whole, ignores the alpha-tested
-// cutout instance (mask 0x01 — a crown was a solid ball), treats a back-face hit
-// as "the ray started inside a wall", and pre-compensates the consumer's
-// r_ssao_strength exponent so the visibility integral is not squared on the way
-// to the shading.
+float ps_r_rtao_falloff = 1.0f;   // hit weight exponent k in (1 - t/R)^k; 0 = binary
+int   ps_r_rtao_backface = 1;     // 1 = skip opaque render back faces and keep traversing
 float ps_r_rtao_range   = 64.0f;  // half-extent of the camera bubble the BLAS covers, metres
 int   ps_r_rtao_maxtris = 1500;   // hard cap on the soup, in THOUSANDS of triangles
 int   ps_r_rtao_filter  = 1;      // drop collision-only tris (suppress_shadows = invisible walls)
@@ -231,6 +192,8 @@ float ps_r_rt_tree_range = 32.f;
 //
 // r_rtgi_debug also KEEPS THE BUBBLE BUILT on its own, so the preview works with
 // r_rtao 0 (otherwise an empty scene would look like a broken shader).
+int ps_r_rt_reflection_quality = 3; // 1 quarter, 2 half, 3 full, 4 extended
+int ps_r_rt_reflections = 0; // bit 0: water, bit 1: rain puddles
 int   ps_r_rtgi_debug      = 0;     // 0 off, 1 shaded, 2 albedo, 3 normal, 4 hit distance, 5 DDGI irradiance, 6 albedo * irradiance
 float ps_r_rtgi_debug_dist = 200.f; // primary-ray range (m); the bubble clamps it anyway
 
@@ -322,24 +285,11 @@ float ps_r_ddgi_clamp       = 8.0f;   // per-ray radiance clamp (kills fireflies
 // проверялась: снаружи тот же множитель усиливает отскок от земли и листвы, и
 // если день покажется пересвеченным — снижать до 1.4-1.5, а не крутить экспозицию.
 float ps_r_rt_albedo        = 1.8f;   // reflectance scale for GI bounces ONLY (never the raster)
-// ⭐WHERE r_rt_albedo APPLIES - the half it was missing. Its own comment says the
-// right value is a property of the ART, and the art here is two different jobs:
-// exteriors were authored against a sky that lit them anyway, interiors against a
-// constant ambient the engine added for free. So one global number cannot serve
-// both - raise it enough to make a room work and the street blows out, which is
-// why it has shipped at the neutral 1.0 since the arc began.
-// The trace measures whether a point has a CEILING within r_gi_indoor_dist and
-// scales the boost by that, so open ground and forest (a canopy sits far above the
-// reach) come out BIT-IDENTICAL and only enclosed space is corrected.
-// ⚠ NOT physics: it is content compensation, and it is a knob for exactly that
-// reason. The 0.9/channel cap in rt_shade.glsl still stops the feedback ringing.
-// ⚠DEFAULT IS NOW ON. Picked by eye by the user on their own saves: 1.6 reads right
-// in daylight, 4 is wanted in the dark - and the reason those differ is measured, not
-// guessed (see vk_ddgi.cpp: the flat sky barely moves overnight, the SUN goes to zero,
-// and with it the window patch and everything the lit yard bounced back in).
-// ⭐Off is one word: r_gi_indoor 1.
-float ps_r_gi_indoor      = 1.6f;   // boost at full daylight
-float ps_r_gi_indoor_night= 4.0f;   // boost with the sun below the horizon
+// The global correction is 1.8x. Compounding it by up to another 4x
+// under a roof pushed ordinary walls against the reflectance ceiling on
+// every bounce. Keep the default near unity indoors, independent of weather.
+float ps_r_gi_indoor      = 0.65f;
+float ps_r_gi_indoor_night= 0.65f;
 float ps_r_gi_indoor_dist = 4.0f;   // metres straight up that count as "a ceiling"
 // MULTIPLE BOUNCES FOR THE PRICE OF A TEXTURE FETCH. A probe ray that hits something
 // reads the light ALREADY arriving there out of last frame's field, instead of
@@ -649,7 +599,10 @@ int   ps_r_gather_scale    = 2;       // 1 = half res, 2 = quarter, ... (the res
 // noise, not the resolution. One ray per pixel was never the sharp term; the
 // bilateral upsample (r_gather_upsample) and the 0.92 history are what carry the
 // detail, and both work as well off a quarter-res source.
-// ================================ PARKED 2026-08-23 ================================
+// Extreme opts into the centered L1 filter in gather_resolve.comp.glsl.
+// Other presets keep SH disabled. The measurements below describe the old
+// uncentered estimator and remain useful for in-game comparisons.
+// ============================== HISTORY 2026-08-23 ================================
 // THE 2-BAND SH (r_gather_sh / r_gather_sh_k / r_gather_sh_temporal) — PARKED by the
 // user the day it landed: "визуально мне больше нравится r_gather_sh_k 0", i.e. the
 // directional term looked WORSE than not having it. DEFAULT 0. ⛔DO NOT DELETE — the
@@ -831,7 +784,7 @@ float ps_r_gi_froxel_dir = 1.0f;
 // radiance and the flat fill it displaced — so this is set from a measurement and
 // not from taste.
 float ps_r_gi_froxel_gain = 1.0f;
-int   ps_r_gi_froxel_stats = 0;    // keep the self-audit line past its ~900-frame window
+int   ps_r_gi_froxel_stats = 0;    // opt in to GPU counters and periodic audit logging
 
 // ⭐⭐CACHE #2: THE WORLD RADIANCE CACHE — the middle link of idTech 8's chain and
 // the one this renderer did not have. A hash of small world cells, each holding
@@ -1034,14 +987,13 @@ int   ps_r_fsr_debug   = 0;      // FFX_FSR3UPSCALER_ENABLE_DEBUG_CHECKING (need
 // ⚠RR OVERRIDES Super Resolution — it is not an extra stage after it. With
 // r_dlss_rr 1 the SR feature is released and RR runs in its slot, reading the
 // guide G-buffer (vk_rr_guides: albedo + normal + roughness at RENDER res) on
-// top of colour/depth/MV. Needs r_dlss 1: the whole jitter + motion-vector +
-// output-target machinery is shared, and RR without it has no inputs.
-int   ps_r_dlss_rr         = 0;
-// ⚠RR has its OWN preset enum, unrelated to r_dlss_preset (K=11 is an SR model
-// and means nothing here). Only D (4) and E (5) are real; the SDK documents
-// every other letter as "reverts to default behavior". E is the newest and the
-// only one that accepts the depth-of-field guide.
-u32   ps_r_dlss_rr_preset  = (u32)NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E;
+// top of colour/depth/MV. The jitter + motion-vector +
+// output-target machinery is shared, also at native resolution with SR off.
+// 2 follows visible RT effects. 0 and 1 remain explicit overrides.
+int   ps_r_dlss_rr         = 2;
+// Keep the saved preset when present. New profiles request the
+// second-generation transformer when the player enables RR.
+u32   ps_r_dlss_rr_preset  = (u32)NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F;
 // Same three-state contract as r_dlss_avail (-1 = probe has not run yet), same
 // reason it must not be saved: it describes THIS GPU/driver.
 int   ps_r_dlss_rr_avail   = -1;
@@ -1381,6 +1333,12 @@ float ps_r_tree_lod_band     = 1.33f;  // nfs23 r_tree_lod_band: mesh/billboard 
 int   ps_r_tree_lod_size     = 0;      // nfs21 r_tree_lod_size: R1-style size-scaled mesh/billboard handover
 // Switch-preset quality levers (the PC default keeps the full path). All read when the pipelines are built at level load.
 int   ps_r_grass_gen         = 0;      // r_grass_gen: 0 full generator, 1 lean, 2 lean2, 3 tuft cache (>= 1 also needs r_grass_r1 >= 1)
+// r_grass_prepass: grass depth prepass (detail_depth.frag) + colour pass that tests
+// depth without writing it. The grass FS has an alpha-cutout `discard`; with depth
+// WRITE on, discard turns early-Z off and every blade layer runs the full lit FS.
+// With the depth laid first, the lit FS runs only where the blade is the front one.
+// Image identical: same VS/bias/cutout -> same depth, same surviving fragments.
+int   ps_r_grass_prepass     = 1;
 int   ps_r_grass_r1          = 0;      // r_grass_r1: 0 full grass FS, 1 R1 FS, 2 R1 lit per vertex
 int   ps_r_tree_r1           = 0;      // r_tree_r1: 1 = R1 crown (light per vertex)
 int   ps_r_tree_r1_dyn       = 1;      // r_tree_r1_dyn: the R1 crown also takes the dynamic lights (per vertex, no shadow) instead of falling back to tree.frag
@@ -2802,7 +2760,7 @@ int   ps_r_expo_debug    = 0;       // 1 = log the estimators + applied exposure
 // The user picked exactly this pair by hand in a house on 27-08 (median + max 3
 // = "намного лучше"); this makes it automatic and leaves the street alone.
 // NoSave both: tuning knobs, and a stuck one would poison the next A/B.
-float ps_r_expo_indoor_max  = 2.0f;   // r_expo_max x this when enclosed (2.2 -> 4.4 by default; the user's 3 -> 6)
+float ps_r_expo_indoor_max  = 1.2f;   // modest headroom for dark interiors
 float ps_r_expo_indoor_dist = 6.0f;   // metres up that count as a roof (camera ~1.7 m + a 3 m storey + slack)
 float ps_r_vol_lights    = 2.5f;    // P2: local light (flashlight/lamp/campfire) in-scatter in fog — glow/cone strength; 0 = off
 // Forward-scatter anisotropy for LOCAL lights only (torches/lamps/campfires),
@@ -4456,6 +4414,17 @@ public:
     }
 };
 
+void VK_RequestMenuShot();
+class CCC_VkMenuShot final : public IConsole_Command {
+public:
+    CCC_VkMenuShot(LPCSTR n): IConsole_Command(n) { bEmptyArgsHandled = TRUE; }
+    void Execute(LPCSTR) override {
+        if (!::Render) return;
+        Console->Execute("main_menu off");
+        VK_RequestMenuShot();
+    }
+};
+
 class CCC_VkShot : public IConsole_Command
 {
 public:
@@ -4732,6 +4701,7 @@ void xrRender_initconsole()
     // a UI port is checked. Registered in DEBUG only, it was missing from every
     // run that needed it and reported itself as "Unknown command".
     CMD1(CCC_VkShot, "vk_shot");
+    CMD1(CCC_VkMenuShot, "vk_menu_shot");
     CMD1(CCC_VkUiPassTrace, "ui_pass_trace");
 
     CMD4(CCC_Float, "r__wallmark_ttl", &ps_r__WallmarkTTL, 1.0f, 10.f * 60.f);
@@ -4781,13 +4751,24 @@ void xrRender_initconsole()
     CMD4(CCC_Float, "r_ssao_bias", &ps_r_ssao_bias, 0.f, 0.9f);           // grazing-fade N·V threshold (fades AO→open at grazing → kills flat-floor bands at any strength; 0=off)
 
     // RTAO (hardware ray query over a camera-local BLAS of level.cform).
-    CMD4(CCC_IntegerNoSave, "r_rtao", &ps_r_rtao, 0, 1);                   // master gate — NoSave so it can never stick in user.ltx during an A/B
+    CMD4(CCC_Integer, "r_rtao", &ps_r_rtao, 0, 2);
+    CMD4(CCC_Integer, "r_rtao_contact", &ps_r_rtao_contact, 0, 1);
+    CMD4(CCC_Integer, "r_rtao_alpha", &ps_r_rtao_alpha, 0, 1);
+    CMD4(CCC_Integer, "r_rtao_360", &ps_r_rtao_360, 0, 1);
+    CMD4(CCC_Integer, "r_rtao_multiscale", &ps_r_rtao_multiscale, 0, 1);
+    CMD4(CCC_Float, "r_rtao_grass", &ps_r_rtao_grass, 0.f, 1.f);
+    CMD4(CCC_Float, "r_rtao_bent", &ps_r_rtao_bent, 0.f, 1.f);
+    CMD4(CCC_Integer, "r_rtao_adaptive", &ps_r_rtao_adaptive, 0, 1);
+    CMD4(CCC_Float, "r_rtao_temporal", &ps_r_rtao_temporal, 0.f, 0.98f);
+    CMD4(CCC_Float, "r_rtao_dyn_dist", &ps_r_rtao_dyn_dist, 2.f, 200.f);
     CMD4(CCC_IntegerNoSave, "r_rtao_debug", &ps_r_rtao_debug, 0, 1);       // 1 = show the traced term alone (overwrite instead of min over GTAO)
     CMD4(CCC_Integer, "r_rtao_rays", &ps_r_rtao_rays, 1, 16);              // rays per half-res pixel
     CMD4(CCC_Float, "r_rtao_radius", &ps_r_rtao_radius, 0.1f, 16.f);       // ray length (m)
     CMD4(CCC_Float, "r_rtao_dist", &ps_r_rtao_dist, 2.f, 200.f);           // view-distance cutoff (m)
     CMD4(CCC_Float, "r_rtao_bias", &ps_r_rtao_bias, 0.f, 0.5f);            // ray-origin offset along N (m)
     CMD4(CCC_Float, "r_rtao_power", &ps_r_rtao_power, 0.1f, 4.f);          // pow() shaping
+    CMD4(CCC_FloatNoSave, "r_rtao_falloff", &ps_r_rtao_falloff, 0.f, 4.f); // hit weight (1 - t/R)^k; 0 = the old binary hit (NoSave: an A/B knob)
+    CMD4(CCC_IntegerNoSave, "r_rtao_backface", &ps_r_rtao_backface, 0, 1); // 1 = cull opaque render back faces during traversal
     CMD4(CCC_Float, "r_rtao_range", &ps_r_rtao_range, 16.f, 256.f);        // BLAS bubble half-extent (m) — a change forces a rebuild
     CMD4(CCC_Integer, "r_rtao_maxtris", &ps_r_rtao_maxtris, 64, 8000);     // soup cap, thousands of tris
     CMD4(CCC_Integer, "r_rtao_filter", &ps_r_rtao_filter, 0, 1);           // drop suppress_shadows (collision-only) tris
@@ -4796,6 +4777,8 @@ void xrRender_initconsole()
     CMD4(CCC_Float, "r_rt_lod", &ps_r_rt_lod, 10.f, 2000.f);               // RT LOD error scale (bigger = finer, more triangles)
     CMD4(CCC_Float, "r_rt_tree_range", &ps_r_rt_tree_range, 0.f, 256.f);   // foliage-only bubble half-extent (m); 0 = the full r_rtao_range — a change forces a rebuild
 
+    CMD4(CCC_Integer, "r_rt_reflection_quality", &ps_r_rt_reflection_quality, 1, 4);
+    CMD4(CCC_Integer, "r_rt_reflections", &ps_r_rt_reflections, 0, 3);
     CMD4(CCC_IntegerNoSave, "r_rtgi_debug", &ps_r_rtgi_debug, 0, 6);       // RT preview: 1 shaded, 2 albedo, 3 normal, 4 distance, 5 DDGI irradiance, 6 albedo*irradiance (NoSave — it overwrites the frame)
     CMD4(CCC_Float, "r_rtgi_debug_dist", &ps_r_rtgi_debug_dist, 2.f, 400.f); // primary-ray range (m)
 
@@ -4834,8 +4817,8 @@ void xrRender_initconsole()
     CMD4(CCC_FloatNoSave, "r_ddgi_energy", &ps_r_ddgi_energy, 0.f, 8.f);
     CMD4(CCC_FloatNoSave, "r_ddgi_clamp", &ps_r_ddgi_clamp, 0.1f, 64.f);
     CMD4(CCC_FloatNoSave, "r_rt_albedo", &ps_r_rt_albedo, 0.25f, 3.f);      // GI-only reflectance scale (1 = the texture as authored)
-    CMD4(CCC_FloatNoSave, "r_gi_indoor", &ps_r_gi_indoor, 1.f, 6.f);            // reflectance boost under a ceiling, at full daylight (1 = off)
-    CMD4(CCC_FloatNoSave, "r_gi_indoor_night", &ps_r_gi_indoor_night, 1.f, 6.f); // the same, with the sun gone; the engine mixes by outdoor illumination
+    CMD4(CCC_FloatNoSave, "r_gi_indoor", &ps_r_gi_indoor, 0.25f, 6.f);            // reflectance boost under a ceiling, at full daylight (1 = off)
+    CMD4(CCC_FloatNoSave, "r_gi_indoor_night", &ps_r_gi_indoor_night, 0.25f, 6.f); // the same, with the sun gone; the engine mixes by outdoor illumination
     CMD4(CCC_FloatNoSave, "r_gi_indoor_dist", &ps_r_gi_indoor_dist, 0.f, 16.f); // how far straight up the ceiling test looks (m)
     CMD4(CCC_FloatNoSave, "r_ddgi_bounce", &ps_r_ddgi_bounce, 0.f, 1.f);         // multi-bounce feedback from last frame's field
     // ⚠⚠⚠THESE TWO WERE SAVABLE AND IT COST A SESSION. r_ddgi_lights and
@@ -4904,7 +4887,7 @@ void xrRender_initconsole()
     CMD4(CCC_IntegerNoSave, "r_gather_scale", &ps_r_gather_scale, 1, 4);              // ⚠reallocates the targets: 1 = half res, 2 = quarter
     // ⚠NoSave, and for the usual reason: it is an A/B gate, and one that quietly
     // sticks in user.ltx poisons every later measurement. ⚠REALLOCATES the targets.
-    CMD4(CCC_IntegerNoSave, "r_gather_sh", &ps_r_gather_sh, 0, 1);              // ⛔PARKED at 0 (see the PARKED banner above): 1 = 2-band SH per pixel
+    CMD4(CCC_IntegerNoSave, "r_gather_sh", &ps_r_gather_sh, 0, 1);  // 1 = directional final gather
     // ⭐r_gather_sh_k IS THE A/B KNOB, not r_gather_sh: flipping the gate reallocates
     // the targets, which tears the whole gather down for a frame or two, and a shot
     // taken then measures the teardown. k = 0 reconstructs L0 exactly, so it is the
@@ -4969,10 +4952,10 @@ void xrRender_initconsole()
     // which persists on its own. See CCC_Shadows above.
     CMD1(CCC_Shadows, "r_shadows");
     CMD4(CCC_Float, "r_dither", &ps_r_dither, 0.f, 2.f);                  // final 8-bit output dither, LSBs (kills gradient contouring/"полосы" on flat surfaces; 0=off A/B)
-    CMD4(CCC_Integer, "r_ssil", &ps_r_ssil_enable, 0, 1);        // SSIL (folded into GTAO) on/off (A/B; needs r_ssao on)
+    CMD4(CCC_Integer, "r_ssil", &ps_r_ssil_enable, 0, 1);        // independent SSIL
     CMD4(CCC_Integer, "r_ssil_debug", &ps_r_ssil_debug, 0, 1);   // 1 = show ONLY the indirect bounce field
     CMD4(CCC_Float, "r_ssil_strength", &ps_r_ssil_strength, 0.f, 8.f);  // IL intensity multiplier
-    CMD4(CCC_Float, "r_ssil_temporal", &ps_r_ssil_temporal, 0.f, 0.97f);  // GTAO temporal accumulation α (0=off; lets r_ssil ship clean)
+    CMD4(CCC_Float, "r_ssil_temporal", &ps_r_ssil_temporal, 0.f, 0.97f);  // SSIL history weight
     CMD4(CCC_Integer, "r_motion_vectors", &ps_r_motion_vectors, 0, 1);  // screen-space MV pass on/off (DLSS/FSR/PT foundation)
     // Read-only in spirit: the NGX probe writes it, the options screen reads it.
     // NoSave — it describes THIS GPU and must never travel in a config.
@@ -5015,8 +4998,8 @@ void xrRender_initconsole()
     // ⚠⚠r_dlss_rr_debug is NoSave too — a debug view stuck in user.ltx is exactly
     // how r_ssao_debug 6 silently cost every run a 130 ms hitch for weeks.
     CMD4(CCC_IntegerNoSave, "r_dlss_rr_avail", &ps_r_dlss_rr_avail, -1, 1);
-    CMD4(CCC_Integer, "r_dlss_rr", &ps_r_dlss_rr, 0, 1);                       // Ray Reconstruction; OVERRIDES Super Resolution, needs r_dlss 1
-    CMD4(CCC_Integer, "r_dlss_rr_preset", (int*)&ps_r_dlss_rr_preset, 0, 5);   // RR model hint: 0=driver default, 4=D, 5=E (default)
+    CMD4(CCC_Integer, "r_dlss_rr", &ps_r_dlss_rr, 0, 2);                       // 0 off, 1 force, 2 automatic with ray tracing
+    CMD4(CCC_Integer, "r_dlss_rr_preset", (int*)&ps_r_dlss_rr_preset, 0, 6);   // RR hint: 0=driver default, 4=D, 5=E, 6=F
     CMD4(CCC_Integer, "r_dlss_rr_raw", &ps_r_dlss_rr_raw, 0, 1);              // feed RR the UNdenoised gather (RR is the denoiser); no-op unless RR runs
     CMD4(CCC_Integer, "r_dlss_vram", &ps_r_dlss_vram, 0, 8192);               // MB one NGX feature needs kept free; 0 = estimate from display size (room gate + streamer reserve)
     CMD4(CCC_IntegerNoSave, "r_dlss_rr_debug", &ps_r_dlss_rr_debug, 0, 4);     // guide view: 1=diff albedo 2=spec albedo 3=normal 4=roughness
@@ -5074,6 +5057,7 @@ void xrRender_initconsole()
     CMD4(CCC_Integer, "r_tree_lod_size", &ps_r_tree_lod_size, 0, 1);   // nfs21
     CMD4(CCC_Integer, "r_grass_gen", &ps_r_grass_gen, 0, 3);
     CMD4(CCC_Integer, "r_grass_r1", &ps_r_grass_r1, 0, 2);
+    CMD4(CCC_Integer, "r_grass_prepass", &ps_r_grass_prepass, 0, 1);
     CMD4(CCC_Integer, "r_tree_r1", &ps_r_tree_r1, 0, 1);
     CMD4(CCC_Integer, "r_tree_r1_dyn", &ps_r_tree_r1_dyn, 0, 1);   // 1 = a torch/lamp in reach keeps the R1 crown (per-vertex light)
     CMD4(CCC_Integer, "r_tree_r1_wet", &ps_r_tree_r1_wet, 0, 1);   // 1 = the rain keeps the R1 crown (wet = darker, per vertex)

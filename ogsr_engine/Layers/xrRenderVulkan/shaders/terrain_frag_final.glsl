@@ -5,6 +5,10 @@
 
     // Dry sun gloss (R4 gloss in bump .r): material-aware Blinn specular -
     // asphalt/gravel glint, grass matte. Fades out as the ground wets.
+    // Match the dry specular lobe, prefiltered environment and RR guide.
+    float baseRough = dot(bw, vec4(0.91,0.78,0.94,0.83));
+    float roughI = clamp(baseRough - 0.42*clamp(glossT,0.0,1.0) + 0.07*cav,0.35,0.98);
+    roughI = mix(roughI,0.92,snow);
     vec3  drySpec  = vec3(0.0);
     float glossStr = L.pom_params5.x;
     if (glossStr > 0.0 && glossT > 0.0 && sunMask > 0.005) {
@@ -12,16 +16,26 @@
         vec3  V    = normalize(L.eye_pos.xyz - vWorldPos);
         vec3  H    = normalize(Ld + V);
         float g    = clamp(glossT, 0.0, 1.0);
-        float shin = mix(16.0, 160.0, g);             // glossier -> tighter highlight
+        float shin = mix(12.0, 160.0, (1.0-roughI)*(1.0-roughI));             // glossier -> tighter highlight
         float s    = pow(max(dot(Nw, H), 0.0), shin) * g;
         float dry  = (1.0 - clamp(L.rain_params.y, 0.0, 1.0)) * (1.0 - snow);   // snow also kills the dry gloss
         drySpec    = L.sun_color.rgb * (s * glossStr * sunMask * dry);
     }
 
-    // Rain wetness (terrain: pud passed in; asphalt reflectivity term was unused).
+    // Mirror the terrain mixture used for the ground albedo and roughness.
     vec3 wetRefl = vec3(0.0);
     if (SPEC_WET)
-        wetRefl = applyWetnessTerrain(albedo, vWorldPos, Nw, pud, sunMask, gtaoBentN(geomN), gtaoVisRaw());
+    {
+        vec4 wetMat = terrainWetMaterial(bw,groundH,groundDist);
+        float standing = max(pud*wetMat.w,mudWater)*(1.0-snow);
+        // Grass blades retain more diffuse fill than exposed earth. Reuse
+        // the splat and filtered grain height so ridges stay lighter as
+        // the soil in between them soaks up the first rain.
+        float absorption = dot(bw,vec4(0.37,0.71,0.96,0.76));
+        absorption *= (1.0-snow)*(1.0-reliefFade*(0.34*(grit-0.5)+0.28*patches));
+        wetRefl = applyWetnessTerrain(albedo,vWorldPos,Nw,standing,sunMask,
+                                      gtaoBentN(geomN),gtaoVisRaw(),absorption,roughI);
+    }
 
     // Sky specular IBL (r_ibl): grazing sky reflection on the ground. SKY ONLY —
     // terrain's own drySpec already owns the sun highlight (no double glint).
@@ -43,7 +57,7 @@
         // already produces — the same pixels brightened twice every time it rained.
         // One owner per effect: wet ground is applyWetness's (r_wet_refl), this is
         // the faint dry sky tint that keeps matte dirt from looking cut out.
-        const float roughI = 0.9;
+
         vec3  Rv      = reflect(-Vv, Nw);
         float vis     = specOcclusion(gtaoBentN(geomN), Rv, gtaoVisRaw()) * 0.08;
         specIBL       = iblSpecular(Nw, Vv, roughI, vec3(0.04)) * vis;
@@ -67,14 +81,8 @@
     // guide writer in the renderer. Nw here is the full shading normal (detail
     // bump + mud dents + snow smoothing) and albedo has micro-AO / grime / snow
     // already folded in — exactly what the lighting was multiplied by.
-    // ⚠ROUGHNESS: terrain carries no gloss map. 0.9 is the constant the IBL term
-    // above uses for it, and glossT is the only per-pixel sheen this shader knows
-    // (detail-bump gloss + wet compaction), so the guide tracks that and nothing
-    // else — inventing a second roughness here would put the guide at odds with
-    // the specular the frame actually drew.
     if (SPEC_RRGUIDE) {
-        float rrRough = clamp(0.9 - 0.55 * clamp(glossT, 0.0, 1.0), 0.2, 0.95);
-        rrWriteGuides(Nw, rrRough, albedo, vec3(0.04),
+        rrWriteGuides(Nw, roughI, albedo, vec3(0.04),
                       normalize(L.eye_pos.xyz - vWorldPos));
     }
     outColor = vec4(col, base.a);

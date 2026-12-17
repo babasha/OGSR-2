@@ -26,7 +26,7 @@ layout(set = 0, binding = 3) buffer CasterPages { uint casterPages[]; };        
 layout(set = 0, binding = 4) buffer Indirect    { uint indirect[]; };            // 5 u32 per tree (per-mode buffer); firstInstance = arena base
 layout(set = 0, binding = 5) buffer Stats       { uint stats[]; };               // [0]=draws [1]=instances [2]=maxPages [3]=dynInst [4]=hzbCulled [5]=rmaskCulled [6]=ARENA CURSOR [7]=arena drops
 layout(set = 0, binding = 6) readonly buffer SlotDirty { uint slotDirty[]; };     // STATIC dirty set (mode 0 only)
-layout(set = 0, binding = 7) buffer DynUsed     { uint dynUsed[]; };             // dyn slot -> has-caster flag (mode 1 only; resolve gate)
+layout(set = 0, binding = 7) buffer DynUsed     { uint dynUsed[]; };             // mode 1: dyn slot -> has-caster flag (resolve gate). mode 0: bound to the residency's clear-draw command, so dynUsed[1] = the frame's static DIRTY PAGE COUNT
 layout(set = 0, binding = 8) readonly buffer NearFlags { uint nearFlags[]; };     // tree -> 1 if in the NEAR (dynamic wind) set
 layout(set = 0, binding = 9) readonly buffer PageMax   { float pageMax[]; };       // shadow-HZB: per STATIC slot, max prior depth (1.0 = no occlusion)
 layout(set = 0, binding = 10) readonly buffer StaticPT { uint staticPT[]; };       // virtual page -> STATIC slot (Option A: dyn near-trees query static occluders)
@@ -70,8 +70,117 @@ uint acceptPage(int L, ivec2 p, vec2 lo, vec2 hi, float nearestD, bool countStat
     return slot;
 }
 
+// ---- mode 1 (DYNAMIC, near trees): ONE WORKGROUP PER TREE -------------------------
+// The near set is ~tens of trees among thousands, and each near tree walks a page
+// rectangle on every clipmap level, twice (count, write), with dependent table reads
+// at every step. One thread per tree made that walk a serial tail in a few lanes
+// (street: VSM/Bins 0.71 -> 0.22 ms with r_vsm_tree_wind 0, for 27 trees). Here the
+// 64 lanes split the walk. The accepted (tree, page) set is the same; only the order
+// of a tree's pairs inside its arena run differs, and the dyn atlas is depth-only, so
+// the rendered atlas does not depend on that order. Dispatched as a 2D grid
+// (x <= 65535) because the caster count can exceed the guaranteed x limit.
+shared uint  s_cnt, s_w, s_abase, s_inst;
+shared uint  s_base[VSM_LEVELS + 1];
+shared ivec4 s_rng[VSM_LEVELS];     // p0.xy, width, height
+shared vec4  s_lohi[VSM_LEVELS];
+
+void groupMain()
+{
+    const uint c = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+    const uint t = gl_LocalInvocationIndex;
+    if (c >= pc.casterCount) return;                     // uniform per group
+    const bool pass = (nearFlags[c] & 1u) != 0u;
+    TreeMeta m = meta[c];
+    if (!pass) {                                         // far tree: inst = 0, abase = 0 (as before)
+        if (t == 0u) {
+            uint base = c * 5u;
+            indirect[base + 0] = m.index_count;
+            indirect[base + 1] = 0u;
+            indirect[base + 2] = m.ib_first;
+            indirect[base + 3] = m.first_vertex;
+            indirect[base + 4] = 0u;
+        }
+        return;                                          // uniform per group
+    }
+    vec3  lc = (vsm.view * vec4(m.sphere_P, 1.0)).xyz;
+    vec2  lp = lc.xy;
+    float R  = m.sphere_R;
+    float nearestD = (lc.z - R - vsm.zparams.x) * vsm.zparams.y;
+
+    if (t == 0u) {
+        uint acc = 0u;
+        for (int L = 0; L < VSM_LEVELS; ++L) {
+            s_base[L] = acc;
+            s_rng[L]  = ivec4(0);
+            s_lohi[L] = vec4(0.0);
+            VSM_PAGE_RANGE(L, lp, R, lo, hi, p0, p1);
+            s_rng[L]  = ivec4(p0, p1 - p0 + ivec2(1));
+            s_lohi[L] = vec4(lo, hi);
+            acc += uint(s_rng[L].z * s_rng[L].w);
+        }
+        s_base[VSM_LEVELS] = acc;
+        s_cnt = 0u; s_w = 0u;
+    }
+    barrier();
+    const uint total = s_base[VSM_LEVELS];
+
+    // Pass 1: COUNT.
+    for (uint i = t; i < total; i += 64u) {
+        int L = 0;
+        while (L + 1 < VSM_LEVELS && i >= s_base[L + 1]) ++L;
+        uint  k  = i - s_base[L];
+        uint  w  = uint(s_rng[L].z);
+        ivec2 pp = s_rng[L].xy + ivec2(int(k % w), int(k / w));
+        if (acceptPage(L, pp, s_lohi[L].xy, s_lohi[L].zw, nearestD, true) != VSM_UNMAPPED)
+            atomicAdd(s_cnt, 1u);
+    }
+    barrier();
+    if (t == 0u) {
+        uint cnt = s_cnt, abase = 0u, inst = 0u;
+        if (cnt > 0u) {
+            atomicMax(stats[2], cnt);
+            abase = atomicAdd(stats[6], cnt);
+            if (abase < pc.arenaSlots) inst = min(cnt, pc.arenaSlots - abase);
+            else atomicAdd(stats[7], 1u);
+        }
+        s_abase = abase; s_inst = inst;
+    }
+    barrier();
+    const uint abase = s_abase, inst = s_inst;
+
+    // Pass 2: WRITE (treeIdx<<13)|slot into this tree's run.
+    if (inst > 0u)
+    for (uint i = t; i < total; i += 64u) {
+        int L = 0;
+        while (L + 1 < VSM_LEVELS && i >= s_base[L + 1]) ++L;
+        uint  k  = i - s_base[L];
+        uint  w  = uint(s_rng[L].z);
+        ivec2 pp = s_rng[L].xy + ivec2(int(k % w), int(k / w));
+        uint slot = acceptPage(L, pp, s_lohi[L].xy, s_lohi[L].zw, nearestD, false);
+        if (slot == VSM_UNMAPPED) continue;
+        uint o = atomicAdd(s_w, 1u);
+        if (o < inst) {
+            casterPages[abase + o] = (c << 13u) | (slot & 0x1FFFu);
+            atomicOr(dynUsed[slot], 1u);
+        }
+    }
+    if (t == 0u) {
+        uint base = c * 5u;
+        indirect[base + 0] = m.index_count;
+        indirect[base + 1] = inst;
+        indirect[base + 2] = m.ib_first;
+        indirect[base + 3] = m.first_vertex;
+        indirect[base + 4] = abase;
+        if (inst > 0u) {
+            atomicAdd(stats[0], 1u); atomicAdd(stats[1], inst); atomicAdd(stats[3], inst);
+            atomicOr(treeBits[c >> 5u], 1u << (c & 31u));
+        }
+    }
+}
+
 void main()
 {
+    if (pc.mode == 1u) { groupMain(); return; }
     uint c = gl_GlobalInvocationID.x;
     if (c >= pc.casterCount) return;
 
@@ -86,6 +195,11 @@ void main()
     // the upper bits carry the crown-hull tiers (bit1 = near-hull, bit2 = far-hull, see
     // vsm_hull_cmd.comp) and must not flip a far tree into the dynamic pass.
     bool pass = (pc.mode == 1u) ? ((nearFlags[c] & 1u) != 0u) : ((nearFlags[c] & 1u) == 0u);
+    // mode 0, no dirty static page this frame: acceptPage() rejects every (tree, page) pair
+    // (slotDirty is all zero), so cnt would be 0 for every tree after a six-level page walk
+    // each. dirty == 0 is the steady state of a parked or slowly moving camera. Skip the
+    // walk; the inst = 0 command is still written below, exactly as before.
+    if (pc.mode == 0u && dynUsed[1] == 0u) pass = false;
 
     // Pass 1: COUNT the accepted pages. The old per-tree 512-slot slicing made
     // casterPages the single biggest VRAM line item (trees × cap × 4 B = 396 MB on a

@@ -3191,7 +3191,10 @@ void CTreeManager::VsmBinDyn(VkCommandBuffer cmd, VkBuffer dynPageTable, VkBuffe
         castN, kVsmTreeArena, 1u, (u32)(hzb ? 1 : 0), ps_r_vsm_hzb_margin, (u32)(rmaskOn ? 1 : 0),
         (m_TotalCount + 31u) / 32u };
     vkCmdPushConstants(cmd, m_VsmBinLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(cmd, (castN + 63) / 64, 1, 1);
+    // mode 1 = one WORKGROUP per tree (vsm_tree_bin.comp groupMain): the few near trees'
+    // page walks are split over 64 lanes instead of running serially in one. 2D grid:
+    // x stays within the guaranteed 65535 limit.
+    vkCmdDispatch(cmd, _min(castN, 65535u), (castN + 65534u) / 65535u, 1);
 
     // Crown-hull path (r_vsm_tree_hull): swap hull-tier trees' crown cmds for hull cmds and
     // zero the crown ones (the meshlet stage-2, which reads instanceCount, then skips them too —

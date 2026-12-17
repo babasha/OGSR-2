@@ -25,26 +25,15 @@ float gtaoVisRaw()
     return clamp(textureLod(uAO, gl_FragCoord.xy * L.ao_params.xy, 0.0).r, 0.0, 1.0);
 }
 
-// GTAO bent normal (gba of the AO RT, world-space): the average UNOCCLUDED
-// direction. Sky fill sampled along it pulls ambient from where the hemisphere
-// is open. Falls back to the geometric normal when AO is off or degenerate.
-//
-// ⚠️ RETIRED to the geometric normal (2026-07-01, the полосы saga verdict).
-// The dumped bent normal carries screen-fixed quantization stripes inherited
-// from the depth-RECONSTRUCTED normal, and EVERY consumer-side gate failed in
-// the field: an alignment deadband re-printed the stripes (the recon normal is
-// systematically ~15-25° off geomN at grazing → the blend factor itself rode
-// the stripes), and an AO.r-driven gate merely relocated them into occluded
-// areas (under benches/NPCs/sheds — exactly where the gate lets bentN through).
-// Any nonzero bentN use = stripes somewhere; its visual value was documented
-// as subtle ("не особо вижу разницу", 2026-06-16). So: geometric normal,
-// always. The gba data still ships in the AO RT; the clean re-enable path, if
-// ever wanted, is encoding the bent TILT (bentN − reconN) in the GTAO pass so
-// the recon normal's common-mode striping cancels, then applying that tilt to
-// the receiver's geomN here.
+// AO.gba is a filtered world-space tilt, not an absolute reconstructed
+// normal. Reproject onto the receiver tangent plane to retain normal maps.
 vec3 gtaoBentN(vec3 fallbackN)
 {
-    return fallbackN;
+    if (L.ao_params.z <= 0.0) return fallbackN;
+    vec3 tilt = textureLod(uAO, gl_FragCoord.xy * L.ao_params.xy, 0.0).gba;
+    tilt = (tilt * 255.0 - 128.0) / 127.0;
+    tilt -= fallbackN * dot(fallbackN, tilt);
+    return normalize(fallbackN + tilt * inversesqrt(max(1.0, dot(tilt,tilt) * 4.0)));
 }
 
 // SSIL — one-bounce indirect-light boost for the AMBIENT term (SSFX combine_1.ps:

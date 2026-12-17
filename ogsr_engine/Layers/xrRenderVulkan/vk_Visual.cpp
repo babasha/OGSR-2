@@ -7,6 +7,7 @@
 
 #include "stdafx.h"
 #include "vk_Visual.h"
+#include "vk_rt_dyn.h"
 #include "CRender_Vulkan.h"  // RImplementation (Shaders, model_*)
 #include "../../xr_3da/device.h"   // load_screen_renderer -- the r_skin_lod_bg worker waits out a level load
 #include "vk_buffer_pool.h"
@@ -903,6 +904,7 @@ void vkFVisual::LoadGeometry(IReader* data, u32 flags)
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
             VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true
         );
+        VK::RTDyn::InvalidateIndexCache();
         m_mesh.iAddr = m_mesh.p_rm_Indices->IsValid() ? m_mesh.p_rm_Indices->GetDeviceAddress() : 0;
 
         m_mesh.p_rm_Indices->Upload(idata.data(), data_size);

@@ -1,4 +1,13 @@
-#version 450
+#version 460
+#ifdef RT_REFLECTIONS
+#extension GL_EXT_ray_query : require
+#ifndef RT_SCALAR
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+#define WATER_RT_SURFACE
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 // xrRenderVulkan — WATER surface, fragment stage.
 //
@@ -38,7 +47,12 @@
 #define WATER_GUST_ONE        // one noise for the gust patches, not two
 #define WATER_NO_MICRO        // the capillary ripple: 0.012 of slope, nothing on screen
 #endif
-#include "light_ubo.glsl"       // set 1: Lighting UBO + sky cubes + shadow maps
+#include "light_ubo.glsl"
+#ifdef RT_REFLECTIONS
+#include "rt_reflections.glsl"
+#elif !defined(WATER_LEAN)
+#include "reflection_screen.glsl"
+#endif
 #include "wet_common.glsl"      // rainRipples (drop-impact rings — reused verbatim)
 #include "vsm_sample.glsl"      // vsmSunShadow (screen-space VSM mask)
 #include "shadow_common.glsl"   // sunShadow / cascTap (cascade fallback)
@@ -64,7 +78,7 @@ layout(set = 0, binding = 0) uniform sampler2D uSceneDepth;
 layout(set = 0, binding = 3) uniform sampler2D uRefract;
 
 // Pool mask of the ripple sim (surface height per texel, very negative = dry).
-// Read ONLY by r_wtr_debug 7: "does the sim think this puddle is its own body of
+// Grid coverage for reflection scheduling and r_wtr_debug 7: "does the sim think this puddle is its own body of
 // water?" is not answerable by staring at ripples, and guessing it cost two
 // wrong fixes.
 layout(set = 0, binding = 4) uniform sampler2D uPoolMask;
@@ -115,6 +129,33 @@ void main()
     const vec3 skyUp = skyAmbient(vec3(0.0, 1.0, 0.0));   // once a pixel: the zenith of the reflection and the body light share it
 #endif
 
+#ifndef WATER_LEAN
+    // The near grid resolves against the opaque snapshot and replaces this
+    // sheet in its interior. Keep a cheap *visible* fallback for uncovered
+    // samples. Never discard by tile bounds alone (missing ground on Cordon).
+    if (pc.basin.w > 0.5 && W.p9.w > 0.0 && W.p6.w > 0.0 && W.p3.w < 0.5) {
+        vec2 tile = (vWorldPos.xz-W.p6.yz)/W.p6.w;
+        if (all(lessThan(abs(tile-0.5),vec2(0.37)))) {
+            float level = textureLod(uPoolMask,tile,0.0).r;
+            if (abs(level-vWorldPos.y) <= 0.4) {
+                float sceneZ = L.cam_rightT.w / (zScn-L.cam_dir.w);
+                float waterZ = L.cam_rightT.w / (gl_FragCoord.z-L.cam_dir.w);
+                float path = max(sceneZ-waterZ,0.0)*dist/max(waterZ,0.001);
+                float f = 0.02037 + 0.97963*pow(1.0-abs(V.y),5.0);
+                vec3 env = skyAmbient(vec3(0,1,0));
+                vec3 sky = L.ibl_params.x > 0.004
+                    ? textureLod(uSkySpec,vec3(-V.x,abs(V.y),-V.z),W.p3.y*L.ibl_params.z).rgb : env;
+                float opacity = 1.0-exp(-W.p1.z*path);
+                float shore = smoothstep(0.0,max(W.p4.x,0.001),path*abs(V.y));
+                float fog = clamp(dist*L.fog_params.w+L.fog_params.x,0.0,1.0);
+                vec3 rgb = mix(W.p2.rgb*env*opacity,sky*W.p2.w,f);
+                outColor = vec4(rgb,mix(opacity,1.0,f))*shore*(1.0-fog);
+                return;
+            }
+        }
+    }
+#endif
+
     // ---- waves ------------------------------------------------------------
     // ONE field for geometry and shading: waterField is what the TESE displaced
     // this vertex by, evaluated here per pixel. Swell (wind-driven, domain-
@@ -146,11 +187,45 @@ void main()
     // downpour stipples ponds and puddles with ONE look. rainVis gates by the
     // rain occlusion map: water under a roof stays smooth.
     float rain = W.p1.w;
+#ifndef WATER_LEAN
+    float vis = 0.0;
+#endif
     if (rain > 0.01) {
+#ifdef WATER_LEAN
         float vis = rainVis(vWorldPos);
+#else
+        vis = rainVis(vWorldPos);
+#endif
         dh += rainRipples(vWorldPos.xz, W.p0.x) * (rain * vis * 0.9 * lod);
     }
 
+#ifndef WATER_LEAN
+    // Contact ripples follow nearby opaque stems/rocks. Limit to the water
+    // plane so foreground silhouettes and distant banks cannot generate waves.
+    float wind = clamp(L.counts.w, 0.0, 1.0);
+    dh += windSlope(vWorldPos.xz,W.p0.x,dist)*shelter;
+    bool contact = dist < 17.0 && shelter > 0.15;
+#ifdef RT_REFLECTIONS
+    contact = contact && reflectionTier() >= 3;
+#endif
+    if (contact) {
+        vec2 stepUV = L.ao_params.xy * clamp(35.0/max(dist,1.0),2.0,9.0);
+        float plane = L.cam_rightT.w / (gl_FragCoord.z - L.cam_dir.w);
+        vec2 grad = vec2(0.0);
+        for (int j=0; j<4; ++j) {
+            vec2 axis = j<2 ? vec2(1,0) : vec2(0,1);
+            if ((j&1)==1) axis = -axis;
+            float z = textureLod(uSceneDepth, suv0 + axis*stepUV, 0.0).r;
+            float dz = abs(L.cam_rightT.w / (z - L.cam_dir.w) - plane);
+            grad += axis * (1.0-smoothstep(0.035,0.22,dz));
+        }
+        vec2 worldDir = L.cam_rightT.xz*grad.x - L.cam_topT.xz*grad.y;
+        float phase = dot(vWorldPos.xz,vec2(27.0,19.0)) - W.p0.x*(3.0+wind*4.0);
+        dh += worldDir*sin(phase)*(0.008+0.018*wind)*shelter*(1.0-smoothstep(8.0,17.0,dist));
+    }
+    if (rain>0.01 && dist<16.0)
+        dh += rippleLayer(vWorldPos.xz*2.7+3.4,W.p0.x*1.9)*rain*vis*shelter*0.055*(1.0-smoothstep(6.0,16.0,dist));
+#endif
     // Slope -> normal. Water bodies are horizontal, so the slope field is built
     // in world XZ; `abs(Ng.y)` blends back to the geometric normal on anything
     // tilted (a sloped stream surface keeps its own orientation).
@@ -203,15 +278,26 @@ void main()
     // Schlick with water's F0 = 0.02: nearly transparent looking down, a mirror
     // at grazing angles. This one term is most of what reads as "water".
     float NoV = clamp(dot(N, V), 0.0, 1.0);
-    float F   = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
+#ifdef WATER_LEAN
+    float F = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
+#endif
 
     // Roughness grows with distance: the sub-pixel chop that the LOD fade just
     // removed from the NORMAL has to come back as spread in the SPECULAR, or the
     // sun path turns into a field of flickering white dots.
     float rough = clamp(W.p3.y + dist * 0.0016, 0.02, 0.6);
 
+#ifndef WATER_LEAN
+    // Small basins collect silt. Rain lifts sediment most in the shallows.
+    float pool = fetch > 0.0 ? 1.0-smoothstep(8.0,55.0,fetch) : 0.0;
+    float shallows = 1.0-smoothstep(0.08,0.9,depthV);
+    float sediment = clamp(0.52*pool + 0.35*rain*vis + 0.23*shallows*wind,0.0,1.0);
+    rough = min(0.6,rough + 0.026*sediment + 0.055*rain*vis);
+    // Average the grazing Fresnel peak over the unresolved wave slopes.
+    float F = 0.02037 + (0.97963 - rough*0.45)*pow(1.0-NoV,5.0);
+#endif
     vec3 R = reflect(-V, N);
-    R.y = abs(R.y);                       // never sample below the horizon (no SSR yet)
+    R.y = abs(R.y);                       // keep sky samples above the horizon
     vec3 refl;
     if (L.ibl_params.x > 0.004) {
         refl = textureLod(uSkySpec, R, rough * L.ibl_params.z).rgb;   // prefiltered sky probe
@@ -236,7 +322,7 @@ void main()
 #endif
         refl = mix(horizon, zenith, smoothstep(0.0, 0.45, R.y));
     }
-    refl *= W.p2.w;
+
     // Water under a roof cannot mirror a sky it cannot see. Both branches above
     // hand back SKY — the probe samples it, the fallback synthesizes it — and at
     // a grazing angle Fresnel goes to 1, so that sky covers the ENTIRE surface.
@@ -246,6 +332,25 @@ void main()
     // zero — an interior still has walls and lamps to reflect, and water that
     // reflects nothing is the black water this whole pass was written to fix.
     refl *= mix(0.22, 1.0, shelter);
+#ifdef RT_REFLECTIONS
+    if (W.p2.w > 0.0 && rough < 0.42) {
+        vec3 lamps;
+        vec4 scene = reflectedScene(vWorldPos, reflect(-V, N),rough,uSceneDepth,uRefract,W.p9.w>0.0,F*W.p2.w,lamps);
+        refl = mix(refl, scene.rgb, scene.a * mix(0.82, 0.0, smoothstep(0.04, 0.42, rough))) + lamps;
+    }
+#elif !defined(WATER_LEAN)
+    // Trace visible geometry only when the opaque colour snapshot is current.
+    // Keep the environment for screen edges, distant water and missed rays.
+    vec3 dir = reflect(-V, N);
+    if (W.p9.w > 0.0 && W.p2.w > 0.0 && rough < 0.42 && dir.y > 0.005 && dist < 30.0) {
+        float hitDist;
+        vec4 ss = reflectedScreen(uSceneDepth, uRefract, vWorldPos + vec3(0, 0.035, 0),
+                                  dir, 16.0, rough, hitDist);
+        float fade = (1.0 - smoothstep(18.0, 30.0, dist)) * (1.0 - smoothstep(0.04, 0.42, rough));
+        refl = mix(refl, ss.rgb, 0.75 * ss.a * fade);
+    }
+#endif
+    refl *= W.p2.w;
 
     // Sun glitter — GGX with the wave normal. Deliberately NOT env_common's
     // sunSpec(): that one early-outs when the IBL probe is off, and the glitter
@@ -269,6 +374,9 @@ void main()
     // Beer-Lambert through the column. Shallow water at the shoreline keeps the
     // bottom visible and fades into the murk as it deepens — the gradient that
     // makes a pond read as having a shape instead of being a painted plane.
+#ifndef WATER_LEAN
+    kMurk *= 1.0 + 0.55*sediment;
+#endif
     float T = exp(-kMurk * thick);
     // Light that gets INTO the body: sky from above plus the sun it still sees.
     // Sky light entering the body is gated the same way and for the same reason:
@@ -313,8 +421,9 @@ void main()
         bottom += bottom * caus * L.sun_color.rgb;
     }
 #endif
-    // Per-channel transmittance: the murk colour IS the absorption spectrum.
+#ifdef WATER_LEAN
     vec3 Tc = exp(-kMurk * thick * (vec3(1.0) - clamp(W.p2.rgb * 3.0, 0.0, 0.95)));
+#endif
 
     vec3  rgb   = F * refl + (1.0 - F) * (1.0 - T) * scatter + glint;
     float alpha = clamp(1.0 - T * (1.0 - F), 0.0, 1.0);
@@ -327,7 +436,14 @@ void main()
         // alpha go to 1, instead of leaving the destination to shine through
         // untinted and unbent. The shore fade below still returns the pixel to
         // the destination where the layer vanishes.
-        rgb  += (1.0 - F) * Tc * bottom;
+        // Use the same spectral extinction for lost bottom light and in-scatter.
+        // Red attenuates fastest in clear water, suspended silt absorbs blue.
+        vec3 extinction = mix(vec3(1.22,0.84,0.92),vec3(1.04,0.89,1.36),sediment);
+        vec3 Tc = exp(-kMurk*thick*extinction);
+        vec3 tint = mix(vec3(1.0),vec3(1.24,1.01,0.65),sediment);
+        vec3 inScatter = scatter*tint*(0.62+0.38*exp(-0.65*kMurk*depthV));
+        bottom *= 1.0-0.16*shallows*smoothstep(0.0,0.12,thick);
+        rgb = F*refl + glint + (1.0-F)*mix(inScatter,bottom,Tc);
         alpha = 1.0;
     }
 #endif
@@ -428,8 +544,15 @@ void main()
         // up bright and what drains back off it does not.
         float f = clamp(band * (0.45 + 0.85 * n) * (1.0 + 1.6 * sw.y), 0.0, 1.0) * W.p4.y;
         // Foam is lit by the same sky/sun as the body, never pure white.
+#ifdef WATER_LEAN
         rgb   += f * bodyLight * 0.85;
         alpha  = clamp(alpha + f, 0.0, 1.0);
+#else
+        // Only breaking crests make a continuous line of white water.
+        f *= smoothstep(0.32,0.80,n) * mix(0.14,1.0,clamp(sw.y+0.55*wind+0.3*rain*vis,0.0,1.0));
+        rgb = mix(rgb,bodyLight*0.82,f);
+        alpha += (1.0-alpha)*f;
+#endif
     }
 
     // ---- WHITEWATER --------------------------------------------------------
@@ -521,26 +644,21 @@ void main()
     rgb   *= (1.0 - fog);
     alpha *= (1.0 - fog);
 
-    // ---- near-field grid cross-fade ---------------------------------------
-    // Two meshes now cover the same water: the level's own polygons (hundreds of
-    // metres per triangle, flat) and the dense camera-locked grid that actually
-    // has waves in it. Both are PREMULTIPLIED layers, so drawing both would make
-    // the near water twice as opaque — they have to hand over, not overlap.
-    // Complementary weights out of one function, so they sum to exactly 1 at every
-    // pixel and the seam cannot show as either a hole or a double.
 #ifndef WATER_LEAN
-    if (W.p6.w > 0.0 && (pc.basin.y > 0.5 || pc.basin.w > 0.5)) {
-        vec2  g = (vWorldPos.xz - W.p6.yz) / max(W.p6.w, 0.001);
-        float w = 0.0;
-        if (g.x > 0.0 && g.x < 1.0 && g.y > 0.0 && g.y < 1.0) {
-            vec2 e = min(g, vec2(1.0) - g);
-            w = smoothstep(0.0, 0.12, min(e.x, e.y));
-        }
-        // pc.basin.y = "I am the grid"; pc.basin.w = "the grid is being drawn
-        // this frame" (set on the LEVEL polygons, which must get out of its way).
-        float k = (pc.basin.y > 0.5) ? w : (1.0 - w);
-        rgb   *= k;
-        alpha *= k;
+    // A tile is not a coverage mask. The grid can lack ground samples or fail
+    // the scene depth test. Keep the level sheet underneath. With a snapshot
+    // the grid already composites the bottom and replaces the sheet. Without
+    // one use only the sheet to avoid applying transmission twice.
+    if (pc.basin.y > 0.5) {
+        vec2 g = (vWorldPos.xz - W.p6.yz) / max(W.p6.w, 0.001);
+        vec2 e = min(g, vec2(1.0) - g);
+        float w = smoothstep(0.0, 0.12, min(e.x, e.y));
+        // Resolve partial shore/fog coverage against the original scene,
+        // otherwise the underlying sheet would tint the shallows twice.
+        if (alpha < 1.0)
+            rgb += (1.0 - alpha) * textureLod(uRefract, suv0, 0.0).rgb;
+        rgb *= w;
+        alpha = w;
     }
 #endif
 

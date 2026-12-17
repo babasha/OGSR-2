@@ -114,6 +114,10 @@ struct WorldMaterial
     // marker so it stays out of the depth prepass and the shadow-caster bins —
     // a water plane must not occlude its own bottom, nor cast a shadow onto it.
     bool            isWater    = false;
+
+    // Non-owning terrain set mirrors, in mask / grass / asphalt / soil / gravel order.
+    VkImageView wetMaps[5]{};
+
 };
 
 namespace WorldMaterialCache {

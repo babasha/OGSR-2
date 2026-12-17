@@ -41,11 +41,14 @@ layout(location = 2) out vec2 vUV;
 // windDisp -> ssfxTreeWindWorld in ssfx_tree_wind.glsl (shared with every tree pass;
 // the motion pass calls it TWICE, once per frame's wind params, for the velocity).
 
+#include "foliage_raster.glsl"
+
 void main()
 {
     TreeInstance t = inst[gl_InstanceIndex];
 
-    vec3  base  = (t.xform * vec4(aPos, 1.0)).xyz;   // world pos BEFORE wind
+    vec4 world = t.xform * vec4(aPos, 1.0);
+    vec3 base = world.xyz;   // world pos BEFORE wind
     float baseY = t.xform[3].y;                       // per-tree phase
     float H     = base.y - baseY;
     float tc_y  = aUV.y * pc.uvScale;
@@ -60,8 +63,6 @@ void main()
 
     vCurClip    = pc.curVP  * vec4(curWorld,  1.0);   // unjittered → clean MV
     vPrevClip   = pc.prevVP * vec4(prevWorld, 1.0);
-    // Rasterize jittered (depth bit-match with the forward tree pass); MV stays jitter-free.
-    gl_Position = vCurClip;
-    gl_Position.xy += vec2(pc.jitterX, pc.jitterY) * gl_Position.w;
+    gl_Position = foliageRasterVP(pc.curVP, vec2(pc.jitterX, pc.jitterY)) * vec4(curWorld, world.w);
     vUV         = aUV * pc.uvScale;
 }

@@ -411,6 +411,34 @@ float sampleVSMSoft(vec3 wp, vec3 nrm, float tanT, float rot,
 }
 
 // Reconstruct world from the prepass depth (D3D NDC, y-up — matches vsm_mark.comp / ssao.frag).
+// At a concave join the receiver lift and slope slack can move a wall
+// sample through a thin roof. Confirm a potential caster at the unlifted
+// position, then check cover a few centimetres into the room. An exposed
+// wall or an open window must not lose light from the normal bias alone.
+float seamCover(vec3 wp, vec3 nrm)
+{
+    vec3 lp = (vsmC.view * vec4(wp, 1.0)).xyz;
+    vec2 uv; ivec2 page;
+    int level = vsmSelect(lp.xy, vsmC.level, uv, page);
+    if (level < 0) return 0.0;
+    vec2 pl; uint s, d;
+    if (!vsmPageAt(lp.xy, level, pl, s, d)) return 0.0;
+    float scale = vsmC.zparams.y;
+    float z = (lp.z - vsmC.zparams.x) * scale;
+    float gap = (z - vsmDepthS(s, pl)) / scale;
+    // Half a D16 depth step can round a contact behind the receiver.
+    if (gap < -0.5 / (65535.0 * scale) || gap > 0.45) return 0.0;
+    vec3 inside = lp + mat3(vsmC.view) * nrm * 0.09;
+    float zi = (inside.z - vsmC.zparams.x) * scale;
+    float cover = 1.0;
+    for (int i = -1; i <= 1; ++i) {
+        vec2 tap = inside.xy + vec2(float(i) * 0.035, 0.0);
+        if (!vsmPageAt(tap, level, pl, s, d)) return 0.0;
+        cover = min(cover, smoothstep(0.008, 0.028, (zi - vsmDepthS(s, pl)) / scale));
+    }
+    return cover * (1.0 - smoothstep(0.30, 0.45, gap));
+}
+
 vec3 reconWorld(vec2 uv)
 {
     float zndc = texture(uDepth, uv).r;
@@ -465,8 +493,31 @@ void main()
     // one hash, so a pixel's search and filter stay coherent within a frame and
     // decorrelate across frames — which is what lets the EMA below average them.
     float rot  = vsmIGN(vec2(px), R.params4.x);
-    float cur  = softOn ? sampleVSMSoft(wp, nrm, tanT, rot, dynOcc, dynHit, statLit, noPage)
-                        : sampleVSM(wp, nrm, tanT, dynOcc, dynHit, statLit, noPage);
+    // opus-world: a receiver whose depth-reconstructed plane faces clearly AWAY from the sun
+    // is occluded by its own surface -- the atlas test returns shadow there anyway, so the
+    // PCSS blocker search + filter taps are skipped. Margin (-0.25) keeps grazing and
+    // silhouette-fabricated planes on the full path.
+    bool backSun = false;
+    if (softOn && dot(nrm, nrm) > 0.5) {
+        vec3 toSun = -normalize(vec3(vsmC.view[0].z, vsmC.view[1].z, vsmC.view[2].z));
+        backSun = dot(nrm, toSun) < -0.25;
+    }
+    float cur;
+    if (backSun) {
+        cur = 0.0; dynOcc = 0.0; dynHit = 0.0; statLit = 0.0; noPage = false;
+    } else {
+        cur = softOn ? sampleVSMSoft(wp, nrm, tanT, rot, dynOcc, dynHit, statLit, noPage)
+                     : sampleVSM(wp, nrm, tanT, dynOcc, dynHit, statLit, noPage);
+    }
+
+    if (cur > 0.0 && !noPage && nrm.y < 0.40 && dot(nrm,nrm) > 0.5 &&
+        R.params2.w > 0.0 && distance(wp, R.curCamPos.xyz) < 25.0) {
+        float weight = (1.0 - smoothstep(0.20, 0.40, nrm.y))
+                     * (1.0 - smoothstep(18.0, 25.0, distance(wp, R.curCamPos.xyz)));
+        float visibility = 1.0 - weight * seamCover(wp, nrm);
+        cur *= visibility;
+        statLit *= visibility;
+    }
 
     // Debug refinement: a surface FACING AWAY from the sun gets no direct light — a dyn
     // shadow there changes nothing on screen (e.g. a ceiling under a roof hole crossed by

@@ -11,6 +11,7 @@
 #include "vk_profiler.h"           // TEMP VUID-hunt: VK::Prof::NameImage
 #include "vk_rendering.h"          // VK::RenderingBuilder
 #include "vk_motionvec.h"
+#include "vk_rr_guides.h"
 #include "vk_pass_ssao.h"          // VK::DeriveProjTerms / VK::ProjTerms (shared depth→world basis)
 #include "vk_descriptors.h"        // VK::DescriptorWriter
 #include "vk_pass_context.h"       // VK::FrameContext (dynamic MV pass)
@@ -216,7 +217,7 @@ namespace {
     }
 }
 
-bool        Enabled()       { return s_inited && !s_failed && ps_r_motion_vectors != 0 && s_img != VK_NULL_HANDLE; }
+bool        Enabled()       { return s_inited && !s_failed && (ps_r_motion_vectors != 0 || VK::RRGuide::Wanted()) && s_img != VK_NULL_HANDLE; }
 void SetFrameVP(const Fmatrix& worldVP, const Fmatrix& hudVP, float jitterNdcX, float jitterNdcY)
 {
     s_frameWorldVP = worldVP;
@@ -328,7 +329,7 @@ bool Init()
 
 void Execute(VkCommandBuffer cmd, VkExtent2D extent)
 {
-    if (!s_inited || s_failed || ps_r_motion_vectors == 0) return;
+    if (!s_inited || s_failed || (!ps_r_motion_vectors && !VK::RRGuide::Wanted())) return;
     EnsureSize(extent);
     if (s_img == VK_NULL_HANDLE) return;
 
@@ -366,7 +367,7 @@ VkClearColorValue PrepassClearValue()
 
 VkImageView BeginPrepassTarget(VkCommandBuffer cmd, VkExtent2D extent)
 {
-    if (!s_inited || s_failed || ps_r_motion_vectors == 0 || ps_r_mv_prepass == 0) return VK_NULL_HANDLE;
+    if (!s_inited || s_failed || (!ps_r_motion_vectors && !VK::RRGuide::Wanted()) || ps_r_mv_prepass == 0) return VK_NULL_HANDLE;
     // Build the resolve BEFORE handing the attachment out: writing a field nothing
     // can read back would only cost bandwidth and leave the overlay path skipped.
     if (!EnsureResolvePipeline()) return VK_NULL_HANDLE;
@@ -464,16 +465,14 @@ void ExecuteDynamic(VkCommandBuffer cmd, const FrameContext& ctx)
         .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE)
         .BeginFlipped(cmd);
 
-    // Jitter-free MV (Option A): overlays reproject with the UNJITTERED cur/prev VP
-    // (s_curVP / s_prevVP, rolled from CRender::Begin's pre-jitter capture) and
-    // re-apply this frame's jitter only to gl_Position, so their depth still
-    // bit-matches the jittered forward geometry while the MV carries no jitter wobble.
+    // Skinned depth must match the colour pass even at subpixel offsets.
+    // Other overlays still consume the unjittered pair.
     // r_mv_prepass: the near NPCs already wrote their motion in the prepass, in the
     // raster that laid their depth. What is left is the ones the prepass never draws —
     // beyond its AO-occluder range they are not in that depth at all, so without this
     // half their pixels would carry the motion of whatever the resolve found behind them.
     const Fmatrix& curVP = s_curVP;
-    Skinned_RenderMotion(cmd, curVP, s_prevVP, s_frameJitX, s_frameJitY,
+    Skinned_RenderMotion(cmd, *ctx.viewProj, s_prevVP, s_frameJitX, s_frameJitY,
                          early ? Skinned_PrepassRange() : 0.0f);
 
 
@@ -481,7 +480,7 @@ void ExecuteDynamic(VkCommandBuffer cmd, const FrameContext& ctx)
     // near-depth range [0,0.02] (matches the forward HUD pass, drawn earlier in
     // Pass_World → its depth is already in ctx.depthView). Replaces the fullscreen
     // pass's bogus camera-reproject MV on the viewmodel so it doesn't ghost.
-    Skinned_RenderMotionHud(cmd, s_extent, s_curHudVP, s_prevHudVP, s_frameJitX, s_frameJitY);
+    Skinned_RenderMotionHud(cmd, s_extent, RV().mFullTransform_hud, s_prevHudVP, s_frameJitX, s_frameJitY);
 
     // Grass wind-sway MV: re-project the cur/prev wind pose so blades swaying in the
     // wind carry their true screen motion (the fullscreen reconstruction above only

@@ -29,6 +29,11 @@ set ERR=0
 for %%f in (*.vert.glsl) do call :one "%%f" vertex
 for %%f in (*.frag.glsl) do call :one "%%f" fragment
 for %%f in (*.comp.glsl) do call :one "%%f" compute
+call :onedef "tree.frag.glsl"            fragment TREE_FLAT "tree_flat.frag.spv"
+call :onedef "tree.frag.glsl"            fragment TREE_NO_GATHER "tree_nogather.frag.spv"
+call :onedef2 "world_terrain.frag.glsl"   fragment TERRAIN_FLAT EARLY_ZTEST "world_terrain_flat_earlyz.frag.spv"
+call :onedef2 "world_terrain.frag.glsl"   fragment TERRAIN_FLAT NO_DISCARD "world_terrain_flat_nokill.frag.spv"
+call :onedef2 "world_terrain.frag.glsl"   fragment TERRAIN_FLAT TERRAIN_FAR "world_terrain_far.frag.spv"
 for %%f in (*.tesc.glsl) do call :one "%%f" tesscontrol
 for %%f in (*.tese.glsl) do call :one "%%f" tesseval
 
@@ -48,6 +53,13 @@ call :onedef "water_mask.frag.glsl"      fragment WATER_MASK_SURF "water_mask_su
 
 REM LEAN water surface (r_wtr_lean, the Switch preset): no spectral field, no ripple
 REM sim, no shelter/refraction/shore break, six swell octaves, R1 sun lookup.
+call :onedef "water.frag.glsl" fragment RT_REFLECTIONS "water_rt.frag.spv"
+call :onedef2 "water.frag.glsl" fragment RT_REFLECTIONS RT_SCALAR "water_rt_scalar.frag.spv"
+call :onedef "tonemap.frag.glsl" fragment RT_REFLECTIONS "tonemap_rt.frag.spv"
+call :onedef2 "tonemap.frag.glsl" fragment RT_REFLECTIONS RT_SCALAR "tonemap_rt_scalar.frag.spv"
+call :onedef "tonemap.frag.glsl" fragment RR_PUDDLES "puddle_rr.frag.spv"
+call :onedef2 "tonemap.frag.glsl" fragment RR_PUDDLES RT_SCALAR "puddle_rr_scalar.frag.spv"
+call :onedef "tonemap.frag.glsl" fragment PUDDLES_RESOLVED "tonemap_post_rr.frag.spv"
 call :onedef "water.frag.glsl"           fragment WATER_LEAN "water_lean.frag.spv"
 
 REM r_tree_gi_inst 1 twin of the crown VERTEX shader: reads the per-tree probe
@@ -57,6 +69,7 @@ REM r_grass_gi_inst 1 twin of the grass FS: reads the per-tuft probe field
 REM detail_generate.comp packed into the instance record (rgb9e5 in color.g)
 REM instead of walking ~16 atlas taps per fragment. Same cure as the crown.
 call :onedef "detail.frag.glsl"          fragment GRASS_GI_INST "detail_giinst.frag.spv"
+call :onedef "detail.frag.glsl"          fragment GRASS_DEPTH_ONLY "detail_depth.frag.spv"
 
 REM Reduced-cost twins the minimal (Switch) preset selects by cvar; the PC defaults never bind them.
 REM r_grass_r1 1/2: R1 grass (sun x baked occlusion + hemi + ambient + fog) per pixel / per vertex.
@@ -90,6 +103,8 @@ REM the base UV, the FS the diffuse punch-out. The solid twin above is built by
 REM the wildcard loop.
 call :onedef "world_normal.vert.glsl"    vertex   NORMAL_AT "world_normal_at.vert.spv"
 call :onedef "world_normal.frag.glsl"    fragment NORMAL_AT "world_normal_at.frag.spv"
+call :onedef2 "world_normal.vert.glsl"   vertex   NORMAL_AT WORLD_BINDLESS "world_normal_bl.vert.spv"
+call :onedef2 "world_normal.frag.glsl"   fragment NORMAL_AT WORLD_BINDLESS "world_normal_bl.frag.spv"
 
 REM r_world_flat 1 twins (R1-class statics/terrain + the live sun shadow, nfs43-47;
 REM the Switch preset turns it on). The console shipped them as world_*_r8[_earlyz]

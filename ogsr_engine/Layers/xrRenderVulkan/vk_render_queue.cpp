@@ -591,6 +591,7 @@ void RenderQueue::FlushNormals(VkCommandBuffer cmd, const Fmatrix& vp)
     VkIndexType lastIType = VK_INDEX_TYPE_MAX_ENUM;
     Fmatrix     lastXform; bool haveXform = false;
     float       lastAref = -999.f;
+    bool        lastLmap = false;
     u32 nDraw = 0;
 
     for (const DrawItem& it : m_Items)
@@ -611,10 +612,12 @@ void RenderQueue::FlushNormals(VkCommandBuffer cmd, const Fmatrix& vp)
         const bool  at   = aref >= 0.f;
         if (at && (layoutAT == VK_NULL_HANDLE || mat->set == VK_NULL_HANDLE)) continue;
 
-        VkPipeline pipe = at ? PipelineCache::GetNormalATPipeline(fv->m_mesh.vStride, fv->m_mesh.tcOffset)
+        const bool lmap = PipelineCache::HasNormalLightmap(mat, fv->m_mesh.vStride, fv->m_mesh.tcOffset);
+        const bool textured = at || lmap;
+        VkPipeline pipe = textured ? PipelineCache::GetNormalATPipeline(fv->m_mesh.vStride, fv->m_mesh.tcOffset)
                              : PipelineCache::GetNormalPipeline(fv->m_mesh.vStride);
         if (pipe == VK_NULL_HANDLE) continue;
-        VkPipelineLayout layout = at ? layoutAT : layoutSolid;
+        VkPipelineLayout layout = textured ? layoutAT : layoutSolid;
 
         if (layout != lastLayout) {   // layout flip disturbs pushes + sets
             lastLayout = layout;
@@ -626,12 +629,12 @@ void RenderQueue::FlushNormals(VkCommandBuffer cmd, const Fmatrix& vp)
             VK::Prof::CountPipelineBind(); vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
             lastPipe = pipe; lastVB = VK_NULL_HANDLE; lastIB = VK_NULL_HANDLE;
         }
-        if (at && mat->set != lastMatSet) {
+        if (textured && mat->set != lastMatSet) {
             VK::Prof::CountDescriptorBind(); vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &mat->set, 0, nullptr);
             lastMatSet = mat->set;
         }
 
-        if (!haveXform || aref != lastAref || 0 != memcmp(&it.xform, &lastXform, sizeof(Fmatrix))) {
+        if (!haveXform || lmap != lastLmap || aref != lastAref || 0 != memcmp(&it.xform, &lastXform, sizeof(Fmatrix))) {
             // Same identity test the colour flush uses for dynXform: a non-identity
             // xform means a dynamic prop, and the colour pass rotates its normal by
             // these very rows — matching it is what keeps geomN and the GTAO normal
@@ -645,11 +648,12 @@ void RenderQueue::FlushNormals(VkCommandBuffer cmd, const Fmatrix& vp)
             push.mj[3] = 1.0f / 1024.0f;
             push.misc[0] = aref;
             push.misc[1] = dynXform ? 1.0f : 0.0f;
+            push.misc[2] = lmap ? 1.f : 0.f;
             vkCmdPushConstants(cmd, layout,
-                               at ? (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
+                               textured ? (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
                                   : VK_SHADER_STAGE_VERTEX_BIT,
                                0, sizeof(push), &push);
-            lastXform = it.xform; haveXform = true; lastAref = aref;
+            lastXform = it.xform; haveXform = true; lastAref = aref; lastLmap = lmap;
         }
 
         VkBuffer vb = fv->m_mesh.p_rm_Vertices->GetHandle();

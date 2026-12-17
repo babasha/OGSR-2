@@ -663,14 +663,28 @@ void PushEditorLog(const char* text, bool isError)
     s_editorLogDirty = true;
 }
 
-void DrawOverlay(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2D extent, float dt)
+// Called only on the render thread, after the screenshot has been written.
+static char shotLabel[160]{};
+static bool shotOK = false;
+static u32 shotStart = 0;
+void ShotResult(const char* path)
+{
+    shotStart = GetTickCount();
+    shotOK = path != nullptr;
+    const char* leaf = path ? strrchr(path, '\\') : nullptr;
+    if (path) xr_sprintf(shotLabel, "screenshots / %s", leaf ? leaf+1 : path);
+    else xr_sprintf(shotLabel, "Screenshot failed");
+}
+
+void DrawOverlay(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2D extent, float dt, bool capturing)
 {
     // SPIKE 3: also run when -vk_spike is set (interactive editor-UI probe), not
     // only for the r_profiler>=2 overlay. -vk_editor adds the hosted-editor overlay
     // (Log window + axis compass over the viewport).
     static const bool s_spike  = Core.Params && strstr(Core.Params, "-vk_spike");
     static const bool s_editor = Core.Params && strstr(Core.Params, "-vk_editor");
-    if (ps_r_profiler < 2 && !s_spike && !s_editor) return;
+    const bool notice = !capturing && shotLabel[0] && u32(GetTickCount()-shotStart)<2400;
+    if (ps_r_profiler < 2 && !s_spike && !s_editor && !notice) return;
     if (!Init()) return;
     if (extent.width == 0 || extent.height == 0) return;
 
@@ -708,6 +722,20 @@ void DrawOverlay(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2D exte
     }
 
     ImGui::NewFrame();
+    if (notice) {
+        const float scale = io.DisplaySize.y >= 1200 ? 1.5f : 1.f;
+        const float w = ImGui::CalcTextSize(shotLabel).x * scale + 56*scale;
+        const float x = io.DisplaySize.x-w-24, y = 48;
+        auto* dl = ImGui::GetForegroundDrawList();
+        const ImU32 accent = shotOK ? IM_COL32(174,203,131,255) : IM_COL32(234,114,90,255);
+        dl->AddRectFilled({x,y},{x+w,y+38*scale},IM_COL32(18,21,19,226),4);
+        dl->AddRectFilled({x,y},{x+3*scale,y+38*scale},accent);
+        if (shotOK) {
+            dl->AddLine({x+12*scale,y+19*scale},{x+17*scale,y+24*scale},accent,2*scale);
+            dl->AddLine({x+17*scale,y+24*scale},{x+26*scale,y+14*scale},accent,2*scale);
+        }
+        dl->AddText(ImGui::GetFont(), ImGui::GetFontSize()*scale,{x+35*scale,y+12*scale},IM_COL32(238,231,206,255),shotLabel);
+    }
     if (s_editor) ImGuizmo::BeginFrame();
     if (ps_r_profiler >= 2) BuildProfilerWindow();
     if (s_spike)            BuildSpikeWindow();

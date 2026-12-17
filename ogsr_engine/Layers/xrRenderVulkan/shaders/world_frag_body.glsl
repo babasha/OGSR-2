@@ -109,8 +109,9 @@ float pomDepth(vec2 uv, float lod, float baseline)
 // Parallax occlusion (relief) mapping: steep linear march + binary refine, in a
 // per-pixel screen-derivative tangent frame (Schueler) - no per-vertex tangent.
 // Gated to materials with a real `#` (flat fallback alpha=1 -> skipped).
-vec2 parallaxUV(vec2 uv, vec3 N, vec3 wp, out vec3 outN, out float outShadow, out float outAO)
+vec2 parallaxUV(vec2 uv, vec3 N, vec3 wp, out vec3 outN, out float outShadow, out float outAO, out float wallRelief)
 {
+    wallRelief = 0.0;
     outN = N;          // default: unperturbed geometric normal (early-outs below)
     outShadow = 1.0;   // default: no self-shadow
     outAO = 1.0;       // default: no contact AO
@@ -139,7 +140,7 @@ vec2 parallaxUV(vec2 uv, vec3 N, vec3 wp, out vec3 outN, out float outShadow, ou
     vec3 dp2p = cross(dp2, N), dp1p = cross(N, dp1);
     vec3 T = dp2p * du1.x + dp1p * du2.x;
     vec3 B = dp2p * du1.y + dp1p * du2.y;
-    float inv = inversesqrt(max(dot(T, T), dot(B, B)));
+    float inv = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-18));
     T *= inv; B *= inv;
 
     // r_pom_height is WORLD metres, converted to THIS material's UV units via
@@ -189,6 +190,11 @@ vec2 parallaxUV(vec2 uv, vec3 N, vec3 wp, out vec3 outN, out float outShadow, ou
     float ns = L.pom_params2.y * 12.0 * fade * orient;
     vec3 nTS = normalize(vec3(-hu * ns, -hv * ns, 1.0));
     outN = normalize(T * nTS.x + B * nTS.y + N * nTS.z);
+
+    // Signed height relative to the local low-pass. Avoid imprinting
+    // painted colour into the geometry of brick and plaster.
+    float wall = (1.0 - smoothstep(0.25, 0.72, abs(N.y))) * fade;
+    wallRelief = wall * clamp((0.5 - curD) * 2.0, -1.0, 1.0);
 
     // Self-shadow: horizon scan toward the sun through the height field.
     if (L.pom_params2.z > 0.0) {
@@ -267,10 +273,11 @@ void main()
     // winding-agnostic: it only answers "does this normal face the visible side".
     vec3 vN = normalize(vNormal);
     if (dot(vN, L.eye_pos.xyz - vWorldPos) < 0.0) vN = -vN;
+    float wallRelief = 0.0;
     vec3 pomN = vN; float pomShadow = 1.0, pomAO = 1.0;
     vec2 pUV = vUV;
     if (SPEC_POM)
-        pUV = parallaxUV(vUV, vN, vWorldPos, pomN, pomShadow, pomAO);
+        pUV = parallaxUV(vUV, vN, vWorldPos, pomN, pomShadow, pomAO, wallRelief);
     vec2 pDetailUV = vDetailUV + (pUV - vUV) * WORLD_DETAIL_SCALE;
 
 #ifdef WORLD_FLAT
@@ -418,7 +425,10 @@ void main()
         return;
     }
 #endif
-    vec3 detail = texture(uTexDetail, pDetailUV, L.spot_flash.z).rgb;
+    // Keep the detail footprint continuous across parallax depth jumps.
+    float detailBias = exp2(L.spot_flash.z);
+    vec3 detail = textureGrad(uTexDetail, pDetailUV, dFdx(vDetailUV)*detailBias,
+                              dFdy(vDetailUV)*detailBias).rgb;
     vec3 albedo = 2.0 * base.rgb * detail;
 
     // THE baked occlusion scalar — the one place the two variants genuinely differ.
@@ -452,6 +462,14 @@ void main()
     // Materials without one bind a flat/zero-gloss 1x1, so this is a no-op for them.
     float matGloss = 0.0;
     Nw = bumpNormal(Nw, vWorldPos, pUV, L.bump_params.x, matGloss);
+    // Matte recessed mortar and pitted concrete scatter more broadly than
+    // exposed edges. Preserve existing high-gloss materials and flat walls.
+    float porous = 1.0 - smoothstep(0.23,0.55,matGloss);
+    float joint = max(-wallRelief,0.0) * porous;
+    float face = max(wallRelief,0.0) * porous;
+    matGloss *= 1.0 - 0.52*joint + 0.12*face;
+    pomAO *= 1.0 - joint * clamp(L.pom_params2.w,0.0,1.0) * 0.56;
+    albedo *= 1.0 + 0.045*face;
     // SNOW (Surface Field consumer, r_snow): whiten by surface type x slope x sky
     // exposure - flat up-facing roofs/floors accumulate, walls/ceilings/steep none.
     // SF_SkyExposure() is ~9 rainVis gathers — skip the whole snow query when there
@@ -464,19 +482,24 @@ void main()
     Nw = normalize(mix(Nw, geomN, snow));   // snow smooths the microrelief -> less "texturey"
 
     float sunMask = max(dot(Nw, normalize(-L.sun_dir.xyz)), 0.0);
+    float sunGain = 1.0;
     if (sunMask > 0.005) {
         // VSM (r_vsm) vs the cascade path - gated per frame by shadow_params.w.
         float sunSh = (L.shadow_params.w > 0.5) ? vsmSunShadow(gl_FragCoord.xy * L.ao_params.xy)
                                                 : sunShadow(vWorldPos);
+        if (L.puddle_geo.w < 0.5)
+            sunGain = windowSunGain(vWorldPos, L.rain_vp, bakeOcc, sunSh, L.sun_color.rgb);
         sunMask *= sunSh * pomShadow;   // sun shadow x POM groove self-shadow
     }
 
     // Hemisphere sky fill (R4 hmodel) replaces the flat hemi term.
-    vec3  occ      = coloredAO(gtaoVis(), albedo) * pomAO * ssilBoost();   // GTAO x POM AO x SSIL bounce (ambient only)
+    float visibility = gtaoVis();
+    vec3 surfaceAO = coloredAO(visibility, albedo);
+    vec3 localDetail = pomAO * ssilBoost();
     // dynHemi < -0.5 = dynamic visual (sign carries the "model xform follows" flag
     // for the VS); the real ray-traced sky visibility is -dynHemi-1.
     float dynHemiL = (pc.dynHemi < -0.5) ? (-pc.dynHemi - 1.0) : pc.dynHemi;
-    if (SPEC_DEBUG && L.pom_params3.y > 0.5) { occ = vec3(1.0); bakeOcc = 1.0; dynHemiL = 1.0; }   // r_ao_flat debug
+    if (SPEC_DEBUG && L.pom_params3.y > 0.5) { surfaceAO = localDetail = vec3(1.0); bakeOcc = 1.0; dynHemiL = 1.0; }   // r_ao_flat debug
     // Ambient takes the POM-perturbed normal now (see the note in world_terrain.frag):
     // the "sharp cube -> perturbed = mirror" reason for pinning it to geomN died with
     // the switch to SH9 irradiance, which is smooth by construction.
@@ -489,51 +512,33 @@ void main()
     // ⚠ The scalar keeps its ORIGINAL factor order (float addition/multiplication
     // is not associative — the same rule that keeps the two sums below spelled out
     // per variant). bakeSky is the sky-ACCESS scalar on its own, for DDGI.
-    vec3  skyFill  = skyAmbient(gtaoBentN(Nw)) * (bakeOcc * L.sky_params.y * dynHemiL);
+    vec3 ambientNormal = gtaoBentN(Nw);
+    vec3 skyFill = skyAmbient(ambientNormal) * (bakeOcc * L.sky_params.y * dynHemiL);
     float bakeSky  = bakeOcc * dynHemiL;
-    vec3  ambFill  = SPEC_DDGI ? ddgiAmbient(skyFill, vWorldPos, Nw,
-                                             normalize(L.eye_pos.xyz - vWorldPos), bakeSky)
-                               : skyFill;
-
-    // ⚠ THE FLAT FILL IS THE SAME SKY, COUNTED A SECOND TIME (r_gi_flat).
-    // `L.ambient.rgb` is the weather's constant fill — an estimate of light
-    // arriving from the sky, which is exactly what the probe field measures for
-    // real. While both are in the sum, GI only steers PART of the fill and its
-    // effect is diluted by a term that knows nothing about geometry: measured at
-    // 24/255 of change in the ambient term arriving as 3/255 in the frame.
-    // ddgi_params.w fades the flat term out in proportion to how much of the
-    // ambient the field is actually answering — the same "replace, do not add"
-    // rule ddgi_receiver.glsl applies to the analytic sky, finally applied to the
-    // OTHER sky term too. 0 keeps the old sum bit-for-bit; the shipping default is 1,
-    // so with the field bound the flat term is fully displaced.
-    // ⚠ THE DISPLACEMENT HAS TO BE PER-PIXEL, BECAUSE THE FIELD'S ANSWER IS.
-    // ddgi_params.w rides giWeight, which says "the field is bound THIS FRAME", not
-    // "the field reaches THIS pixel". Left frame-uniform it took the flat fill away
-    // everywhere, while past the volume ambFill had already faded back to skyFill -
-    // so distant geometry lost the fill and gained no GI in its place. Scaling it by
-    // ddgiVolumeFade, the SAME factor ddgiAmbient crossfades the lookup with, hands
-    // the fill back exactly where the field stops answering. Inside the volume that
-    // factor is 1 and the sum is unchanged, so this can only act out at the edge.
-    // r_shade_debug 8 is the view that shows this term as shipped.
-    const float flatK = SPEC_DDGI ? (1.0 - L.ddgi_params.w * ddgiVolumeFade(vWorldPos)) : 1.0;
-
-    // The two sums are spelled out per variant rather than folded into one with a
-    // conditional first term: float addition is not associative, so sharing the
-    // expression would have to pick ONE order and silently shift the other variant's
-    // last bits. vlit's extra term is the baked vertex lighting lmap has no analogue for.
-    // AO on the ambient: full on the analytic sky, r_ao_gi of it on the traced share
-    // (ddgiAmbientAO — the field/gather already carries its own visibility).
-    const vec3 occAmb = SPEC_DDGI ? ddgiAmbientAO(occ, vWorldPos) : occ;
+    // Only the direct diffuse term gets the window contrast. Keep the
+    // original visibility for wet surfaces and the specular BRDF.
+    float sunDiffuse = sunMask * sunGain;
+    vec3 occ = surfaceAO * localDetail;
+    vec3 ambFill = skyFill;
+    float flatK = 1.0;
+    vec3 indirect = skyFill * occ;
+    if (SPEC_DDGI)
+        indirect = ddgiSurfaceAmbient(skyFill, vWorldPos, Nw, ambientNormal, bakeSky,
+                                      visibility, surfaceAO, localDetail, flatK, ambFill);
+    // ⭐ flatK == 0 (r_ddgi_light/gather weight 1, deep inside the volume): the flat fill is fully displaced by the
+    // field and this term is an exact zero, so its 13-tap rain-map gate is not evaluated. Bit-identical (the gate is
+    // clamped 0..1, the product was +0.0); flatK < 0 or > 0 takes the unchanged expression.
+    vec3 flatFill = (flatK != 0.0) ? L.ambient.rgb * occ * skyAmbientGate(vWorldPos) * flatK : vec3(0.0);
 #ifdef WORLD_VLIT
     vec3 lighting = vBakedColor * 1.5
-                  + L.sun_color.rgb  * sunMask
-                  + ambFill * occAmb
-                  + L.ambient.rgb * occ * skyAmbientGate(vWorldPos) * flatK   // flat sky fill gated by sky visibility (no indoor leak), faded by the field
+                  + L.sun_color.rgb  * sunDiffuse
+                  + indirect
+                  + flatFill   // flat sky fill gated by sky visibility (no indoor leak), faded by the field
                   + dynLights(vWorldPos, Nw);
 #else
-    vec3 lighting = ambFill * occAmb
-                  + L.sun_color.rgb  * sunMask
-                  + L.ambient.rgb * occ * skyAmbientGate(vWorldPos) * flatK   // flat sky fill gated by sky visibility (no indoor leak), faded by the field
+    vec3 lighting = indirect
+                  + L.sun_color.rgb  * sunDiffuse
+                  + flatFill   // flat sky fill gated by sky visibility (no indoor leak), faded by the field
                   + dynLights(vWorldPos, Nw);
 #endif
 
@@ -560,7 +565,7 @@ void main()
             (ldbg == 6) ? skyAmbient(gtaoBentN(Nw)) :
             (ldbg == 7) ? lighting :
             (ldbg == 8) ? L.ambient.rgb * occ * skyAmbientGate(vWorldPos) * flatK :
-            (ldbg == 9) ? L.sun_color.rgb * sunMask :
+            (ldbg == 9) ? L.sun_color.rgb * sunDiffuse :
             (ldbg == 11) ? ambFill :
                           vec3(clamp(L.rain_params.y, 0.0, 1.0) * rainVis(vWorldPos));
         outColor = vec4(dbg, 1.0);

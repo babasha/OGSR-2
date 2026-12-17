@@ -82,7 +82,7 @@ layout(local_size_x = 64) in;
 void main()
 {
     // GI-only reflectance scale (r_rt_albedo), shipped as an int x256 in the slot
-    // that used to be reserved. Set before any trace: rtTraceClosest reads it.
+    // that used to be reserved. Used only when resolving a diffuse material.
     rtAlbedoBoost = float(ddgi.casc.w) * (1.0 / 256.0);
     const int rays  = ddgi.dims.w;
     const int total = ddgi.casc.y * rays;      // ONE cascade's worth of work per frame
@@ -120,27 +120,14 @@ void main()
     // fly every update: they are how the probe would find out it is not idle.
     if (!fixedRay && !isNew && ddgiSkipInactive(probe, int(round(st.w)))) return;
 
-    // INDOOR REFLECTANCE COMPENSATION (r_gi_indoor). One opaque ray up, per PROBE
-    // RAY, each with its own fixed sample of the cap - 64 binary answers integrate
-    // into this probe true blocked fraction inside the sum the probe was computing
-    // anyway. Deterministic in the ray index rather than jittered per frame: the
-    // quantity is pure geometry, and a temporally noisy boost would be visible as
-    // the probe hysteresis chasing it.
-    // Fixed rays shade nothing, so they skip this ray too; the jitter index counts
-    // rotated rays only, which with F = 0 is the old sequence exactly.
-    if (!fixedRay && ddgi.indoor.x > 1.001) {
-        const int  rr = ray - ddgiFixedRays();
-        const vec2 j = vec2(float(rr) / float(max(ddgiBlendRays(), 1)), fract(float(rr) * 0.6180339887));
-        rtAlbedoBoost *= mix(1.0, ddgi.indoor.x, rtIndoorUp(P, ddgi.indoor.y, j));
-    }
-
     // ⚠ NOT scaled per cascade: the ray range is bounded by the BLAS bubble, not by
     // the cascade. Past the bubble a miss means "nothing built", not "nothing there",
     // so reaching further would only let the outer cascade report open sky where a
     // building stands. Probes out there degrade to "unoccluded sky", which the baked
     // lightmap multiplier then brings back to roughly the analytic answer.
     const float tmax = ddgi.sunDir.w;
-    RTHit h = rtTraceClosest(P, dir, 0.0, tmax);
+    vec2 bary;
+    RTHit h = rtTraceGeometry(P, dir, 0.0, tmax, 0xFFu, bary);
 
     vec3 radiance;
     float dist;
@@ -165,7 +152,20 @@ void main()
         // in two frames' time — which is why this is worth doing even on the frame
         // it does nothing.
         vec3 cached; uint ckey;
-        const float cw = wrcQuery(h.pos, h.nrm, h.albedo, cached, ckey);
+        uint updateIdx;
+        const float cw = wrcQuery(h.pos, h.nrm, cached, ckey, updateIdx);
+        if (cw < 0.999 || updateIdx != WRC_NO_UPDATE) {
+            // Indoor compensation only affects diffuse reflectance. Preserve the
+            // original per-ray cap direction independently of cache occupancy.
+            if (abs(ddgi.indoor.x - 1.0) > 0.001) {
+                const int rr = ray - ddgiFixedRays();
+                const vec2 j = vec2(float(rr) / float(max(ddgiBlendRays(), 1)), fract(float(rr) * 0.6180339887));
+                rtAlbedoBoost *= mix(1.0, ddgi.indoor.x, rtIndoorUp(P, ddgi.indoor.y, j));
+            }
+            h.albedo = rtHitAlbedo(h.prim, bary, h.dist);
+            if (updateIdx != WRC_NO_UPDATE)
+                wrcSubmit(updateIdx, h.pos, h.nrm, h.albedo);
+        }
         if (cw >= 0.999) {
             radiance = cached;                       // nothing is shaded on this ray
         } else {
@@ -196,7 +196,7 @@ void main()
                 fieldW = ddgi.params.w * ddgiVolumeFade(h.pos);
                 skyIrr *= 1.0 - fieldW;
             }
-            radiance = giShadeSurface(h, -dir, skyIrr, fieldW);
+            radiance = giShadeSurface(h, -dir, skyIrr, fieldW, -1.0);
             if (cw > 0.0) radiance = mix(radiance, cached, cw);
         }
 

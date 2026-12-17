@@ -19,7 +19,7 @@ vec3 detailNormal(vec3 geomN, vec2 uvs[4], vec4 mask, float strength, out float 
            + (sA.wzy * 2.0 - 1.0) * mask.a;
     outGloss = sR.x * mask.r + sG.x * mask.g + sB.x * mask.b + sA.x * mask.a;
     n.xy *= strength;
-    n = normalize(n);
+    n = dot(n,n) > 1e-10 ? normalize(n) : vec3(0,0,1);
     // Cavity: how far the micro-normal tilts off the surface (drives micro AO).
     outCav = clamp(1.0 - n.z, 0.0, 1.0);
 
@@ -30,7 +30,7 @@ vec3 detailNormal(vec3 geomN, vec2 uvs[4], vec4 mask, float strength, out float 
     vec3 dp2p = cross(dp2, geomN), dp1p = cross(geomN, dp1);
     vec3 T = dp2p * du1.x + dp1p * du2.x;
     vec3 B = dp2p * du1.y + dp1p * du2.y;
-    float inv = inversesqrt(max(dot(T, T), dot(B, B)));
+    float inv = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-18));
     T *= inv; B *= inv;
     return normalize(T * n.x + B * n.y + geomN * n.z);
 }

@@ -13,7 +13,8 @@
 //  Same rule, same reason as ddgi_sky.glsl (which the gather and the probes share
 //  so a MISS cannot be worth different amounts to each) — see the header there.
 //
-//  THREE TERMS, AND EVERY ONE OF THEM IS A LOOKUP OR A SINGLE RAY:
+//  Three terms. For visible direct sources the window response may
+//  additionally test cover above the hit (once) and the lamp.
 //    * sun, through ONE any-hit shadow ray, plus the SH9 sky along the normal —
 //      the same sky the raster hands that surface;
 //    * the dynamic lights of the RT world, each with its own shadow ray;
@@ -69,19 +70,28 @@
 // interior went from black to uniformly overbright in one step, which is what a
 // double-counted bounce looks like from the inside.
 //
+// A WRC cell already classified as open passes roof = 0. Otherwise
+// use -1 for a lazy vertical test at the receiver, not at the probe.
 // So: pass ddgi.params.w when the hemisphere was NOT integrated (the probe rays),
 // and params.w * (1 - skyvis_bounce) when it was (the cache). Same "replace, do not
 // add" rule ddgi_receiver.glsl applies to the sky and r_gi_flat to the flat fill.
-vec3 giShadeSurface(RTHit h, vec3 V, vec3 skyIrr, float fieldBounce)
+vec3 giShadeSurface(RTHit h, vec3 V, vec3 skyIrr, float fieldBounce, float roof)
 {
     // The ray range is the BLAS bubble's, not the light's: past its boundary a
     // shadow ray that hits nothing means "nothing built", not "nothing there".
     const float tmax = ddgi.sunDir.w;
 
-    vec3 radiance = rtShadeHitSky(h, ddgi.sunDir.xyz, ddgi.sunColor.rgb, skyIrr, tmax);
+    // Apply the window response once, to the visible direct source.
+    // Sky, cached neighbours and field feedback already carry their energy.
+    float sun = rtDirectSun(h, ddgi.sunDir.xyz, tmax);
+    float day = smoothstep(WINDOW_SUN_LOW, WINDOW_SUN_HIGH,
+                           dot(ddgi.sunColor.rgb, vec3(0.2126, 0.7152, 0.0722)));
+    if (sun > 0.0 && day > 0.0)
+        sun *= 1.0 + WINDOW_SUN_EXTRA * day * rtWindowRoof(h.pos, h.nrm, roof);
+    vec3 radiance = h.albedo * (ddgi.sunColor.rgb * sun + skyIrr);
 
     if (ddgi.casc.z > 0)
-        radiance += h.albedo * rtShadeLights(h.pos, h.nrm, ddgi.casc.z, tmax);
+        radiance += h.albedo * rtShadeLights(h.pos, h.nrm, ddgi.casc.z, tmax, roof);
 
     // Converges: each re-bounce is multiplied by an albedo below 1, so the series
     // sums to 1/(1-albedo), and the caller's clamp catches whatever is left.

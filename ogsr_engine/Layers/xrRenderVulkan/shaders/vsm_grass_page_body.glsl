@@ -59,7 +59,7 @@ void main()
     // Same SSFX wind the colour pass applies (detail.vert) so the cast shadow
     // tracks the swaying blade; wind_params.w = per-type DO_NO_WAVING scale.
     WindSetup W = ssfx_wind_setup(pc.wind_params, pc.wsetup_grass, pc.wind_anim.w);
-    wp += ssfx_wind_grass(wp, aHeight, W, pc.wind_anim.xy) * pc.wind_params.w;
+    wp += ssfx_wind_grass(wp, aHeight, aPos.y * di.row1.y, W, pc.wind_anim.xy) * pc.wind_params.w;
 #endif
 
     // Page routing (clip planes + atlas sub-rect) — shared by all VSM casters.

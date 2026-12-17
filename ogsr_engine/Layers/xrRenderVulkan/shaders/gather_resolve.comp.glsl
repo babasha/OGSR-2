@@ -94,7 +94,7 @@
 // ===========================================================================
 
 layout(set = 0, binding = 0) uniform sampler2D uDepth;   // full-res prepass depth (D32)
-layout(set = 0, binding = 1) uniform sampler2D uRaw;     // this frame's raw gather (rgb = irradiance, a = mean hit distance)
+layout(set = 0, binding = 1) uniform sampler2D uRaw;     // this frame's raw gather (rgb = irradiance, abs(a) = mean hit distance, negative flags a daylight path)
 layout(set = 0, binding = 2) uniform sampler2D uHist;    // previous frame's RESOLVED gather
 layout(set = 0, binding = 3) uniform sampler2D uMV;      // full-res motion vectors (prevUV - curUV)
 layout(rgba16f, set = 0, binding = 4) uniform writeonly image2D outResolved;
@@ -228,30 +228,42 @@ vec3 ffClip(vec3 c, float cap)
 // ⚠ Returns 1 where either side has no normal. Foliage, grass and terrain write no
 // tag (see gbuffer_recon), and a missing normal must never veto a tap: those are
 // the surfaces whose neighbourhoods are already hardest to filter.
-vec3 nrmAt(vec2 uv, out bool ok)
+vec3 nrmAt(vec2 uv)
 {
     const vec4 n = texture(uNormal, uv);
-    ok = n.a > 0.25 && dot(n.xyz - 0.5, n.xyz - 0.5) > 1e-6;
+    const bool ok = n.a > 0.25 && dot(n.xyz - 0.5, n.xyz - 0.5) > 1e-6;
     return ok ? normalize(n.xyz * 2.0 - 1.0) : vec3(0.0);
 }
 
-float nrmWeight(vec3 N0, bool n0ok, vec2 uvT)
+// One 8x8 group shares the depth and decoded normals for up to a 7x7 filter.
+// Sample at each gather texel's own centre, just as the trace pass does. Keep
+// out-of-image UVs for the full-resolution clamp-to-edge samplers.
+const int halo = 3;
+const int pitch = 8 + 2 * halo;
+shared vec4 geometry[pitch * pitch]; // xyz = unit normal or zero, w = view depth
+
+shared vec4 radiance[pitch * pitch];
+
+void loadTile()
 {
-    if (pc.hist.w <= 0.0 || !n0ok) return 1.0;
-    bool nOk;
-    const vec3 Ni = nrmAt(uvT, nOk);
-    if (!nOk) return 1.0;
-    return pow(max(dot(N0, Ni), 0.0), pc.hist.w);
+    const ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(halo);
+    for (int i = int(gl_LocalInvocationIndex); i < pitch * pitch; i += 64) {
+        const ivec2 q = origin + ivec2(i % pitch, i / pitch);
+        const vec2 uv = (vec2(q) + 0.5) * pc.res.zw;
+        const vec3 n = pc.hist.w > 0.0 ? nrmAt(uv) : vec3(0.0);
+        geometry[i] = vec4(n, viewDepth(uv));
+        radiance[i] = texture(uRaw, uv);
+    }
 }
 
 // A tile of the raw SH, addressed by TEXEL. texelFetch and not texture(): the
 // neighbourhood taps land on texel centres anyway, and an integer address cannot
 // wander into the next tile the way a filtered one can.
-vec3 rawSH(ivec2 p, int c)
+vec4 rawSH(ivec2 p, int c)
 {
     const ivec2 hi = ivec2(int(pc.res.x) - 1, int(pc.res.y) - 1);
     const ivec2 q  = clamp(p, ivec2(0), hi);
-    return texelFetch(uRawSH, ivec2(q.x, q.y + c * int(pc.res.y)), 0).xyz;
+    return texelFetch(uRawSH, ivec2(q.x, q.y + c * int(pc.res.y)), 0);
 }
 
 // The history tap, reprojected, and therefore filtered — it lands between texels.
@@ -270,13 +282,21 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 void main()
 {
+    // Partial workgroups must populate the halo before out-of-bounds lanes exit.
+    const bool spatial = pc.temporal.w >= 1.0;
+    if (spatial) {
+        loadTile();
+        barrier();
+    }
+    const ivec2 centre = ivec2(gl_LocalInvocationID.xy) + ivec2(halo);
+    const int idx = centre.y * pitch + centre.x;
     const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(pc.res.x) || px.y >= int(pc.res.y)) return;
     const vec2 uv = (vec2(px) + 0.5) * pc.res.zw;
 
-    const vec4  c0 = texture(uRaw, uv);
-    const float z0 = viewDepth(uv);
-    const float d0 = c0.a;
+    const vec4  c0 = spatial ? radiance[idx] : texture(uRaw, uv);
+    const float z0 = spatial ? geometry[idx].w : viewDepth(uv);
+    const float d0 = abs(c0.a);
 
     // ⚠ RADIANCE ONLY. c0.a is the hit distance the gate below weights by, and it
     // travels unclipped: a clipped SAMPLE is still an honest report of how far its
@@ -284,10 +304,18 @@ void main()
     // neighbours are the same surface.
     const float ffCap = ffCeiling(uv);
 
-    bool       n0ok = false;
-    const vec3 N0   = nrmAt(uv, n0ok);
+    const vec3 N0 = spatial ? geometry[idx].xyz : vec3(0.0);
+    const bool useNormal = pc.hist.w > 0.0 && dot(N0, N0) > 0.0;
 
-    const int R = int(pc.temporal.w);
+    // Narrow daylight paths at a quarter-resolution gather are rare enough
+    // to leave moving patches even after reconstruction. Spend an extra
+    // ring only on dark static receivers, keeping the plane and normal tests.
+    // Raw RR and spatial-off both supply radius zero.
+    const float tag = texture(uNormal, uv).a;
+    const bool darkStatic = tag > 0.27 && tag < 0.42;
+    const int radius = min(int(pc.temporal.w), halo);
+    const bool sparse = darkStatic && radius >= 2 && pc.hist.w > 0.0;
+    const int R = sparse ? max(radius, 3) : radius;
 
     // Screen-space depth slope, central differences, in HALF-RES TEXELS: what turns
     // "is my neighbour at MY DEPTH" into "is my neighbour ON MY PLANE".
@@ -296,14 +324,17 @@ void main()
     // reach across the edge and accept a tap from the surface behind. The cap is a
     // fraction of z0, so it scales with the same distance the tolerance below does.
     vec2 slope = vec2(0.0);
-    if (pc.weights.y > 0.0) {
-        const float zxp = viewDepth(uv + vec2(pc.res.z, 0.0)), zxm = viewDepth(uv - vec2(pc.res.z, 0.0));
-        const float zyp = viewDepth(uv + vec2(0.0, pc.res.w)), zym = viewDepth(uv - vec2(0.0, pc.res.w));
+    if (spatial && pc.weights.y > 0.0) {
+        const float zxp = geometry[idx + 1].w, zxm = geometry[idx - 1].w;
+        const float zyp = geometry[idx + pitch].w, zym = geometry[idx - pitch].w;
         const float cap = max(z0, 0.1) * 0.05;
         slope = clamp(vec2(zxp - zxm, zyp - zym) * 0.5, vec2(-cap), vec2(cap)) * pc.weights.y;
     }
 
-    const vec3 c0f = ffClip(c0.rgb, ffCap);
+    // A confirmed path through an opening is sparse on a dark surface.
+    // Keep the ordinary sigma clip on all other taps, even on this pixel.
+    const float centreCap = c0.a < 0.0 ? max(ffCap, 1.0) : ffCap;
+    const vec3 c0f = ffClip(c0.rgb, centreCap);
 
     vec3  sum  = c0f;
     float wsum = 1.0;
@@ -314,15 +345,28 @@ void main()
     const bool shOn = pc.zp.z > 0.5;
     mat3  shSum = mat3(0.0), shMn = mat3(0.0), shMx = mat3(0.0);
     float shWsum = 1.0;   // its own accumulator: the SH's gate is not the radiance's
-    if (shOn)
-        for (int c = 0; c < 3; ++c) { const vec3 v = rawSH(px, c); shSum[c] = v; shMn[c] = v; shMx[c] = v; }
+    vec3 shUnit = vec3(0.0);
+    vec3 shLight = c0f;
+    mat3 shProduct = mat3(0.0);
+    float shW2 = 1.0;
+    if (shOn) {
+        const float l = ffLuma(c0.rgb);
+        const float scale = R > 0 && l > centreCap ? centreCap / max(l, 1e-6) : 1.0;
+        for (int c = 0; c < 3; ++c) {
+            const vec4 m = rawSH(px, c);
+            shSum[c] = shMn[c] = shMx[c] = m.xyz * scale;
+            shUnit[c] = m.w;
+        }
+        shProduct = outerProduct(shUnit, c0f);
+    }
 
     for (int y = -R; y <= R; ++y)
         for (int x = -R; x <= R; ++x) {
             if (x == 0 && y == 0) continue;
-            const vec2 o  = vec2(x, y) * pc.res.zw;
-            const vec4 t  = texture(uRaw, uv + o);
-            const float zi = viewDepth(uv + o);
+            const int tap = idx + y * pitch + x;
+            const vec4 t  = radiance[tap];
+            const vec4 g = geometry[tap];
+            const float zi = g.w;
 
             // The depth this tap WOULD have if it lay on the centre's plane. With
             // r_gather_plane 0 the slope is zero and this is the shipped test.
@@ -331,7 +375,8 @@ void main()
             // Geometry, judged by geometry — see nrmWeight. Applied to the radiance
             // AND to the SH's gate below it: a direction borrowed from a surface
             // facing elsewhere is wrong for exactly the same reason a radiance is.
-            w *= nrmWeight(N0, n0ok, uv + o);
+            if (useNormal && dot(g.xyz, g.xyz) > 0.0)
+                w *= pow(max(dot(N0, g.xyz), 0.0), pc.hist.w);
             // GEOMETRY agreement alone is the SH's gate — "is this the same
             // surface" (depth, plus the normal since r_gather_nrmw). See the header
             // for why the hit-distance gate below must not apply to it: for a
@@ -341,32 +386,63 @@ void main()
             // Hit-distance gate, scaled by the distances themselves so it is
             // scale-free: 30 cm apart matters when both rays are short and does
             // not when both ran metres before hitting anything.
-            w *= exp(-abs(t.a - d0) * 2.0 * pc.weights.x / max(max(d0, t.a), 0.25));
+            const float di = abs(t.a);
+            w *= exp(-abs(di - d0) * 2.0 * pc.weights.x / max(max(d0, di), 0.25));
 
             // Clipped before it is weighted, and the min/max the temporal clamp
             // rides on are taken from the CLIPPED value too — otherwise a fireball
             // this filter just refused would still widen the window that decides
             // how far the history is allowed to move.
-            const vec3 tf = ffClip(t.rgb, ffCap);
+            const float tapCap = t.a < 0.0 ? max(ffCap, 1.0) : ffCap;
+            const vec3 tf = ffClip(t.rgb, tapCap);
             sum  += tf * w;
             wsum += w;
             mn = min(mn, tf);
             mx = max(mx, tf);
 
-            if (shOn) {
+            if (shOn && wSH > 1e-5) {
+                // Clip both radiance moments by the same ratio. The unit
+                // moment describes sampling geometry, so it stays unscaled.
+                const float l = ffLuma(t.rgb);
+                const float scale = l > tapCap ? tapCap / max(l, 1e-6) : 1.0;
+                shLight += tf * wSH;
+                vec3 unitTap;
                 for (int c = 0; c < 3; ++c) {
-                    const vec3 v = rawSH(px + ivec2(x, y), c);
+                    const vec4 m = rawSH(px + ivec2(x, y), c);
+                    const vec3 v = m.xyz * scale;
+                    unitTap[c] = m.w;
                     shSum[c] += v * wSH;
                     shMn[c]   = min(shMn[c], v);
                     shMx[c]   = max(shMx[c], v);
                 }
+                shUnit += unitTap * wSH;
+                shProduct += outerProduct(unitTap, tf) * wSH;
+                shW2 += wSH * wSH;
                 shWsum += wSH;
             }
         }
 
     vec3 val = sum / max(wsum, 1e-4);
     mat3 shVal = mat3(0.0);
-    if (shOn) for (int c = 0; c < 3; ++c) shVal[c] = shSum[c] / max(shWsum, 1e-4);
+    if (shOn) {
+        // E[tangent(dir)] = 0 under cosine sampling. Subtract the local
+        // constant component before accumulating history. Pool across the
+        // surface so even one ray per pixel can retain a directional signal.
+        // A single isolated tap has no independent baseline (also RR raw).
+        // Correct the finite-sample loss only for covariance BETWEEN taps.
+        // Rays inside a tap are stratified and share a rotation. Limit the
+        // correction to 2x when geometry rejects most of the neighbourhood.
+        const vec3 baseline = shWsum > 1.001 ? shLight / shWsum : vec3(0.0);
+        const float fraction = shW2 / (shWsum * shWsum);
+        const float correction = shWsum > 1.001 ? min(fraction, 0.5) / max(1.0 - fraction, 0.5) : 0.0;
+        for (int c = 0; c < 3; ++c) {
+            const vec3 dc = baseline[c] * shUnit;
+            shVal[c] = (shSum[c] - dc + correction * (shProduct[c] - dc)) / shWsum;
+            // Include zero and the corrected estimate in the temporal bounds.
+            shMn[c] = min(shMn[c], min(vec3(0.0), shVal[c]));
+            shMx[c] = max(shMx[c], max(vec3(0.0), shVal[c]));
+        }
+    }
 
     const float alpha = pc.temporal.x;
     // How many frames this pixel will have accumulated once this one is stored.
@@ -410,10 +486,23 @@ void main()
                 // that costs LEVEL too, because the screen cache's bounce feeds on
                 // this pass's own output and a truncated history truncates the
                 // bounce with it. 1 = the full ramp, 0 = the shipped constant alpha.
-                const float aEff  = mix(alpha, min(alpha, n / (n + 1.0)), pc.hist.x);
+                // Use a longer integration only while the same receiver
+                // stays put. Keep the original response during a pan, on
+                // disocclusion and on large changes to the incident light.
+                const float motion = length(mv * pc.res.xy);
+                const float still = 1.0 - smoothstep(0.25, 1.5, motion);
+                const vec3 previous = texture(uHist, prevUV).rgb;
+                const float change = abs(ffLuma(previous) - ffLuma(val));
+                const float stable = sparse ? still * (1.0 - smoothstep(0.08, 0.28, change)) : 0.0;
+                const float a = alpha + 0.5 * stable * min(alpha, 1.0 - alpha);
+                const float aEff = mix(a, min(a, n / (n + 1.0)), pc.hist.x);
 
+                // On dark static surfaces a small opening can disappear from
+                // the entire kernel for a frame. Allow a bounded positive
+                // history tail after depth validation, only for still pixels.
+                const float tail = darkStatic && R > 0 ? 0.20 * still : 0.0;
                 const vec3 range = max(mx - mn, vec3(1e-3));
-                const vec3 hist  = clamp(texture(uHist, prevUV).rgb, mn - range, mx + range);
+                const vec3 hist  = clamp(previous, mn - range, mx + max(range, vec3(tail)));
                 val = mix(val, hist, aEff);
 
                 // Same clamp shape, per channel, but the SH's OWN alpha — see the
@@ -433,7 +522,7 @@ void main()
                 // Saturate at the handover point. Letting it run to thousands would
                 // make no difference to aEff (min() already picks alpha) and would
                 // only cost precision in the R32F it is stored in.
-                ageOut = min(n + 1.0, max(pc.hist.y, 1.0));
+                ageOut = min(n + 1.0, max(pc.hist.y * (1.0 + stable), 1.0));
             }
         }
     }

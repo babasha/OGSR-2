@@ -41,12 +41,9 @@
 //  mean is that same quantity. That is what lets ddgiAmbient swap one for the
 //  other with a blend factor instead of an exposure knob.
 //
-//  ONE COLOUR PER PIXEL IS STILL A FLAT ANSWER (r_gather_sh) — ⛔PARKED, OFF BY
-//  DEFAULT. At one ray per pixel this channel carries more noise than direction
-//  (|d| / L0 median 0.65) and looked worse than not having it. Kept whole: the
-//  estimator is correct, the fix is the filter. See the PARKED banner in
-//  vk_console_min.cpp.
-//  --------------------------------------------------------
+//  Directional final gather (r_gather_sh). The three spare raw alpha lanes
+//  carry the tangent moment of the sampled directions for gather_resolve.
+//  This lets the filter cancel the random tilt of a constant radiance field.
 //  A single RGB value answers "how much light arrives on THE SURFACE THE DEPTH
 //  BUFFER SHOWS", and that surface is flat. Every bump the normal map carves
 //  into it then receives exactly the same ambient — the detail an ambient term
@@ -161,13 +158,13 @@ layout(push_constant) uniform PC {
 // probe lookup: an isotropic answer has NO deviation, and leaving last frame's
 // there would print a directional term on sky and out-of-bubble texels that the
 // radiance sitting next to it does not agree with.
-void shStore(ivec2 px, vec3 dR, vec3 dG, vec3 dB)
+void shStore(ivec2 px, vec3 dR, vec3 dG, vec3 dB, vec3 unitMoment)
 {
     if (pc.sh.x < 0.5) return;
     const int H = int(pc.res.y);
-    imageStore(outSH, ivec2(px.x, px.y),         vec4(dR, 0.0));
-    imageStore(outSH, ivec2(px.x, px.y +     H), vec4(dG, 0.0));
-    imageStore(outSH, ivec2(px.x, px.y + 2 * H), vec4(dB, 0.0));
+    imageStore(outSH, ivec2(px.x, px.y),         vec4(dR, unitMoment.x));
+    imageStore(outSH, ivec2(px.x, px.y +     H), vec4(dG, unitMoment.y));
+    imageStore(outSH, ivec2(px.x, px.y + 2 * H), vec4(dB, unitMoment.z));
 }
 
 #include "gbuffer_recon.glsl"   // fetchPos / reconNormal, shared with rtao.frag
@@ -321,10 +318,48 @@ float scacheLookup(vec3 hitPos, out vec3 rad)
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// A smooth vertex normal on the far bevel of a sill can face away
+// from the eye while the triangle is still visible. Flipping that normal
+// towards the eye then points *through* the floor. Check the local plane
+// before using it for both the ray origin and the cosine hemisphere.
+vec3 gatherSurfaceNormal(vec2 uv, vec4 C, vec3 viewV, vec3 N)
+{
+    // Nearest full-resolution neighbours, even for a quarter-res gather.
+    // Use the shorter side on each axis to stay on this side of a step.
+    vec2 size = vec2(textureSize(uDepth, 0));
+    vec2 centre = (floor(uv * size) + 0.5) / size;
+    vec2 dx = vec2(1.0 / size.x, 0.0);
+    vec2 dy = vec2(0.0, 1.0 / size.y);
+    vec3 right = fetchPos(centre + dx).xyz - C.xyz;
+    vec3 left  = C.xyz - fetchPos(centre - dx).xyz;
+    vec3 down  = fetchPos(centre + dy).xyz - C.xyz;
+    vec3 up    = C.xyz - fetchPos(centre - dy).xyz;
+    vec3 x = dot(right, right) < dot(left, left) ? right : left;
+    vec3 y = dot(down, down) < dot(up, up) ? down : up;
+    vec3 plane = cross(y, x);
+    float len2 = dot(plane, plane);
+    if (len2 < 1e-20) return N;
+    plane *= inversesqrt(len2);
+    if (dot(plane, viewV) < 0.0) plane = -plane;
+    return dot(N, plane) < 0.0 ? plane : N;
+}
+
+// Test above the visible side of a hit, including the last few cm
+// below the ceiling. A normal shadow bias here can skip the roof.
+bool openAbove(vec3 p)
+{
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, rtTLAS,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0x01u, p, 0.001, vec3(0.0, 1.0, 0.0), max(8.0, ddgi.indoor.y));
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
 void main()
 {
     // GI-only reflectance scale (r_rt_albedo), shipped as an int x256 in the slot
-    // that used to be reserved. Set before any trace: rtTraceClosest reads it.
+    // that used to be reserved. Used only when resolving a diffuse material.
     rtAlbedoBoost = float(ddgi.casc.w) * (1.0 / 256.0);
     const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(pc.res.x) || px.y >= int(pc.res.y)) return;
@@ -342,7 +377,7 @@ void main()
         // every tolerance test, which is exactly the answer for a sky texel.
         imageStore(outDepth, px, vec4(1.0e6, 0.0, 0.0, 0.0));
         imageStore(outGather, px, vec4(ddgiSkyIrradiance(vec3(0.0, 1.0, 0.0)) * ddgi.skyColor.w, pc.camDir.w));   // "nothing was hit", not "hit at zero" — the alpha is a HIT DISTANCE and both the denoiser weight and the debug ramp read it as one
-        shStore(px, vec3(0.0), vec3(0.0), vec3(0.0));
+        shStore(px, vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
         return;
     }
 
@@ -350,7 +385,10 @@ void main()
     const vec3  cPos  = C.xyz;
     const float zview = C.w;
     const vec3  viewV = -normalize(cPos);
-    const vec3  N     = reconNormal(uv, C, viewV);
+    vec3 N = reconNormal(uv, C, viewV);
+    const float gbTag = texture(uNormal, uv).a;
+    if (gbTag > 0.27 && gbTag < 0.77 && dot(N, viewV) < 0.65)
+        N = gatherSurfaceNormal(uv, C, viewV, N);
 
     // THIS frame's linear Z, for the NEXT frame's cache test — written HERE, before
     // every early-out below, so the image is always complete and always this frame's.
@@ -359,14 +397,23 @@ void main()
     // World-space ray origin, lifted off the surface: the reconstructed position
     // carries depth quantisation, and with r_rt_src 0 the BVH is collision
     // geometry that does not sit exactly on the rendered surface at all.
-    const vec3 P = pc.camPos.xyz + cPos + N * (pc.zp.w + zview * 0.002);
+    vec3 P = pc.camPos.xyz + cPos + N * (pc.zp.w + zview * 0.002);
 
     // The baked hemi under this pixel, decoded from the normal tag's alpha
     // (0.30 + hemi*0.45 for statics — see world_normal.frag). -1 = no bake
     // (skinned at 1.0, no-normal at 0.0): the fallback keeps its runtime chain.
-    const float gbTag     = texture(uNormal, uv).a;
     const float bakedHemi = (gbTag > 0.27 && gbTag < 0.77)
                           ? clamp((gbTag - 0.30) / 0.45, 0.0, 1.0) : -1.0;
+
+    // For nearby static interiors offset towards the camera (known free
+    // space), with only a small push along the normal. The usual 5 cm
+    // normal bias can put the origin past a wall at a re-entrant corner.
+    float enclosure = bakedHemi < 0.0 ? 0.0 : 1.0-smoothstep(0.12,0.42,bakedHemi);
+    float local = enclosure * (1.0-smoothstep(8.0,16.0,zview));
+    if (local > 0.0) {
+        float bias = min(pc.zp.w,0.006) + zview * 0.0005;
+        P = mix(P,pc.camPos.xyz + cPos + (N+viewV)*bias,local);
+    }
 
     // Past the cutoff the bubble no longer covers the geometry, so a miss would
     // mean "nothing built" and every ray would report open sky. Fall back to the
@@ -375,7 +422,7 @@ void main()
     const float fade   = 1.0 - smoothstep(cutoff * 0.75, cutoff, zview);
     if (fade <= 0.001) {
         imageStore(outGather, px, vec4(probeFallbackCapped(P, N, viewV, bakedHemi), pc.camDir.w));
-        shStore(px, vec3(0.0), vec3(0.0), vec3(0.0));   // the lattice answer has no direction of its own
+        shStore(px, vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));   // the lattice answer has no direction of its own
         return;
     }
 
@@ -454,18 +501,47 @@ void main()
     // (⚠ that CHANGES THE PICTURE — indoor boost and the screen-cache gate both
     // feed on it — so it is a measurement switch, not a quality knob).
     float indoorF = 0.0;
-    if ((ddgi.indoor.x > 1.001 || pc.sh.z > 0.0) && ddgi.edge2.z > 0.0) {
+    if ((abs(ddgi.indoor.x - 1.0) > 0.001 || pc.sh.z > 0.0) && ddgi.edge2.z > 0.0) {
         const vec2 j = vec2(fract(rot + 0.3), fract(rad + 0.7));
         indoorF = rtIndoorUp(P, ddgi.indoor.y, j);
-        if (ddgi.indoor.x > 1.001) rtAlbedoBoost *= mix(1.0, ddgi.indoor.x, indoorF);
+        if (abs(ddgi.indoor.x - 1.0) > 0.001) rtAlbedoBoost *= mix(1.0, ddgi.indoor.x, indoorF);
     }
 
+    // Apply daylight compensation once, at the receiver. Feeding it back
+    // into neighbouring cells raises the whole room and the street outside.
+    // Require a ceiling and low baked sky access on a static surface.
+    const vec3 luminance = vec3(0.2126, 0.7152, 0.0722);
+    float outside = dot(ddgi.skyColor.rgb + ddgi.sunColor.rgb * max(ddgi.sunDir.y,0.0), luminance);
+    float daylight = smoothstep(0.195,0.38,outside);
+    float inside = enclosure * indoorF * daylight;
+    float softDay = 2.0 * (1.0 - smoothstep(0.52, 0.92, outside));
+    vec3 skyLimit = ddgi.skyColor.rgb * (0.25 * ddgi.skyColor.w);
+    bool useCache = wrc.params2.z > 1.5 && ddgi.edge2.y > 0.0 && wrc.ctl2.z == 0u
+                    && wrc.ctl2.w > 0u && wrc.params.z > 0.0 && ddgi.edge2.z > 0.0;
+    if (!useCache) inside = 0.0;
+    // Small windows occupy only a few percent of a wall's cosine lobe.
+    // Sample it more densely before the spatial outlier filter.
+    if (inside > 0.0) rays = max(rays, 6);
+    // Trim only the outdoor indirect term on bright days. Leave the sun,
+    // sky background, exposure and the night response alone.
+    float openFill = useCache ? 1.0 - 0.15 * (1.0 - indoorF)
+                     * smoothstep(0.38, 1.0, outside) * wrc.params.z : 1.0;
+
+    // A fully suppressed screen hit must not read last frame's depth or colour.
+    const float screenWeight = 1.0 - pc.sh.z * indoorF;
     vec3  acc     = vec3(0.0);
     // The L1 moment, one column per colour channel: column c accumulates
     // radiance_c * omega. outerProduct(dir, rad3)[c] IS dir * rad3[c], so all
     // three channels ride in one matrix and cost one madd each.
     mat3  accD    = mat3(0.0);
+    vec3  dirSum  = vec3(0.0);
     float hitDist = 0.0;
+    // Low baked hemi and a roof overhead also describe an outside wall
+    // under the eaves. Measure how much of the cosine lobe opens onto
+    // the yard using the gather paths, independent of cache confidence.
+    float openPaths = 0.0;
+    vec3 windowLight = vec3(0.0);
+    mat3 windowMoment = mat3(0.0);
 
     for (int i = 0; i < rays; ++i) {
         const float phi = 2.0 * PI * ((float(i) + rot) / float(rays));
@@ -473,7 +549,8 @@ void main()
         const float r   = sqrt(u);
         const vec3  dir = normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(0.0, 1.0 - u)));
 
-        const RTHit h = rtTraceClosestMasked(P, dir, 0.01, tmax, mask);
+        vec2 bary;
+        RTHit h = rtTraceGeometry(P, dir, mix(0.01,0.001,local), tmax, mask, bary);
 
         // Hoisted out of the hit branch so the debug view below can paint a MISS
         // black. Leaving that to the branch is what made r_wrc_debug 2 unreadable
@@ -483,6 +560,7 @@ void main()
         uint  wkey = 0u;
         float ww   = 0.0;
 
+        float resolved = wrc.params.z;
         vec3 rad3;
         if (h.hit) {
             // ZERO SHADING — still the whole point. Neither source re-lights the
@@ -509,8 +587,8 @@ void main()
             // already had. This cache's real job is the rest of the hemisphere —
             // behind the camera, round a corner, under a canopy — and the
             // screenWins counter is what keeps that claim a number.
-            vec3 sc;
-            float scw = scacheLookup(h.pos, sc);
+            vec3 sc = vec3(0.0);
+            float scw = 0.0;
             // ⚠⚠ THE SCREEN IS THE ONE CACHE IN THIS CHAIN THAT BYPASSES THE
             // REFLECTANCE COMPENSATION. A rendered pixel is raw-albedo x lighting;
             // the lattice and the world cache both carry albedo x rtAlbedoBoost
@@ -524,14 +602,16 @@ void main()
             // weighted out by the SAME enclosedness that turns the compensation on
             // (r_gather_scache_indoor rides in sh.z; 0 = the old behaviour) —
             // outdoors indoorF is 0 and nothing changes.
-            scw *= 1.0 - pc.sh.z * indoorF;
+            if (screenWeight > 0.0)
+                scw = scacheLookup(h.pos, sc) * screenWeight;
 
             // edge2.y = r_gather_wrc: the world cache's own switch INSIDE the gather
             // (r_wrc turns the cache off everywhere, which is a different question).
             // It exists so the ray-cost profiler can price this link of the chain
             // alone — a hash walk with linear probing runs on every hit the screen
             // did not answer for.
-            if (scw < 0.99 && ddgi.edge2.y > 0.0) ww = wrcQuery(h.pos, h.nrm, h.albedo, wr, wkey);
+            uint updateIdx = WRC_NO_UPDATE;
+            if (scw < 0.99 && ddgi.edge2.y > 0.0) ww = wrcQuery(h.pos, h.nrm, wr, wkey, updateIdx);
             else if (scw >= 0.99 && wrc.ctl2.y != 0u) atomicAdd(wrcCtrl.screenWins, 1u);
 
             // The chain is APPLIED cheapest-and-bluntest first, each better answer
@@ -556,13 +636,25 @@ void main()
             const bool wantLattice = ddgi.edge2.x <= 0.0
                                    || ((1.0 - scw) * (1.0 - ww) > 1e-4)
                                    || wrc.ctl2.y != 0u || wrc.ctl2.z != 0u;
+            // A resolved screen/cache hit needs no material unless it won
+            // the cell refresh. Debug and audit paths still request the lattice.
+            if (wantLattice || updateIdx != WRC_NO_UPDATE)
+                h.albedo = rtHitAlbedo(h.prim, bary, h.dist);
+            if (updateIdx != WRC_NO_UPDATE)
+                wrcSubmit(updateIdx, h.pos, h.nrm, h.albedo);
+
             vec3 lattice = vec3(0.0);
             // The cells hold the radiance LEAVING the patch, in the same unscaled
             // units ddgi_trace produces (hence the skyColor.w here and on the sky
             // line below), so this replaces the whole `albedo x irradiance` product
             // rather than one factor of it.
+            resolved = ww * (1.0 - scw);
             if (wantLattice) {
-                lattice = h.albedo * probeFallback(h.pos, h.nrm, -dir);
+                // Cap the coarse fallback at a closed receiver, just as at
+                // the outer edge of the BVH. Never cap a resolved cache hit.
+                // A negative hemi disables the cap. Keep one probe lookup across mixed lanes.
+                const float hemi = local > 0.0 && indoorF > 0.0 && wrc.params.z > 0.0 ? bakedHemi : -1.0;
+                lattice = h.albedo * probeFallbackCapped(h.pos, h.nrm, -dir, hemi);
                 rad3 = lattice;
                 if (ww  > 0.0) rad3 = mix(rad3, wr * ddgi.skyColor.w, ww);
                 if (scw > 0.0) rad3 = mix(rad3, sc, scw);
@@ -610,6 +702,25 @@ void main()
             }
         }
 
+        // Only compensate paths that leave the room. The first hit may
+        // be the fence or hillside outside, so test for open sky a short
+        // step back along the same unobstructed segment. Keep the return
+        // from a covered wall at its measured diffuse radiance.
+        float aperture = 0.0;
+        if (inside > 0.0 && openPaths * 3.0 < float(rays)) {
+            bool openPath = !h.hit;
+            if (h.hit && h.dist > 0.5 && h.nrm.y > -0.8) {
+                vec3 q = h.pos - dir * 0.10;
+                openPath = openAbove(q);
+            }
+            if (openPath) {
+                openPaths += 1.0;
+                aperture = inside * resolved;
+            }
+        }
+
+        rad3 *= openFill;
+
         // Clamp BEFORE the mean, like the probe trace: one bright outlier out of
         // one or two rays would otherwise dominate the pixel and then live on in
         // the temporal history for dozens of frames.
@@ -625,15 +736,32 @@ void main()
         const float m = max(max(rad3.r, rad3.g), rad3.b);
         if (m > clampTo) rad3 *= clampTo / m;
 
+        // Keep the unmodified irradiance even for a wide opening. Only
+        // the additional response to a narrow window depends on its size.
+        // Keep the additional twilight response proportional to measured
+        // light, but cap it at the sky level for bright exterior hits.
+        vec3 extra = (rad3 + min(rad3, skyLimit) * softDay) * aperture;
+        windowLight += extra;
         acc += rad3;
-        // ⚠ THE SAME rad3 THE MEAN GETS, clamp and all. Feeding the moment the
-        // unclamped value would let one fireball steer the direction of a pixel
-        // whose brightness the clamp has already refused to believe.
-        accD += outerProduct(dir, rad3);
+        if (pc.sh.x >= 0.5) {
+            accD += outerProduct(dir, rad3);
+            windowMoment += outerProduct(dir, extra);
+            dirSum += dir;
+        }
     }
 
-    // Cosine-weighted sampling makes the plain mean the cosine-weighted mean
-    // radiance — the probe atlas's own convention (see the header).
+    // Once a third of the lobe is open there is no window gain. At
+    // that point the loop can skip all remaining sky visibility tests.
+    float gain = 7.0 * (1.0 - smoothstep(0.17, 1.0/3.0, openPaths / float(rays)));
+    bool sawDaylight = gain > 0.0 && any(greaterThan(windowLight, vec3(0.0)));
+    if (sawDaylight) {
+        acc += gain * windowLight;
+        if (pc.sh.x >= 0.5) accD += gain * windowMoment;
+        float energy = dot(acc, luminance) / float(rays);
+        float limit = 1.0 / (1.0 + max(energy - 0.75, 0.0));
+        acc *= limit;
+        accD *= limit;
+    }
     vec3 irr = acc / float(rays);
 
     // At the bubble's edge slide back to the probe answer over the same band the
@@ -654,8 +782,11 @@ void main()
             const vec3 a1 = accD[c];
             d[c] = (a1 - dot(a1, N) * N) * k;
         }
-        shStore(px, d[0], d[1], d[2]);
+        const vec3 unitMoment = (dirSum - dot(dirSum, N) * N) * k;
+        shStore(px, d[0], d[1], d[2], unitMoment);
     }
 
-    imageStore(outGather, px, vec4(irr, hitDist / float(rays)));
+    // Raw alpha carries distance in its magnitude. Its sign tells resolve
+    // which samples contain window light. The resolved alpha stays view Z.
+    imageStore(outGather, px, vec4(irr, (sawDaylight ? -hitDist : hitDist) / float(rays)));
 }

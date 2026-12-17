@@ -45,6 +45,8 @@ r_sky_sh 0
 ; The r_gi COMMAND gets around that - cfg_load runs it like any console line.
 ; off = tear the producers down | 1 probes | 2 + final gather | 3 + world cache
 r_gi off
+r_gather_sh 0
+r_rtao 0
 
 ; Draw distance. far_plane_render = the weather far_plane (~400 m) TIMES this.
 ; The 8.0 default was measured free on a 4070-class laptop; on a weak GPU in
@@ -97,3 +99,10 @@ r_wtr_sim 0
 r_dither 1.
 r_txstream 1
 r_gpu_particles 0
+
+; Skeleton LOD windows. Background-built windows for every non-HUD skinned leaf
+; (bodies 50/25/12 % at 1x/2x/4x r_skin_lod_bg metres, weapons 5 windows from r_skin_lod_wpn metres). Read at model load.
+; Switch uses 6 / 0.5 for a 540p frame; 15 / 1.25 is the same angular distance at ~1350p. 0 = the OGF's own sliding windows.
+; Minimum renders at r_render_scale 0.67 (~720p on a 1080p screen): the Switch pixel error at that height is 8 / 0.67.
+r_skin_lod_bg 8.
+r_skin_lod_wpn 0.67

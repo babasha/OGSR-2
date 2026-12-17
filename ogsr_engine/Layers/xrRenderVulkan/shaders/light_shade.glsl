@@ -7,6 +7,8 @@
 #ifndef LIGHT_SHADE_GLSL
 #define LIGHT_SHADE_GLSL
 
+#include "window_spill.glsl"
+
 #include "light_atten.glsl"   // dynLightAtten — falloff/cone/N.L, shared with the RT world
 
 #ifdef WORLD_VARIANTS_GLSL
@@ -57,7 +59,13 @@ vec3 shadeDynLight(vec4 lpos, vec4 lcol, vec4 ldir, vec3 wp, vec3 N, int gi, int
         // Spot shadow POOL: every pooled spot samples its own atlas tile —
         // several headlights/searchlights + the flashlight all shadow at once.
         int tile = spotTileOf(gi);
-        if (tile >= 0) att *= spotShadowF(wp, lpos.w, tile);
+        if (tile >= 0) {
+            att *= spotShadowF(wp, lpos.w, tile);
+#if !defined(WORLD_FLAT) && !defined(TERRAIN_FLAT)
+            if (att > 0.0 && ndl > 0.0)
+                att *= 1.0 + WINDOW_SPOT_EXTRA * windowEntryF(wp, winLamp[gi].x, L.rain_vp);
+#endif
+        }
         // Flashlight cookie (R4 projective light texture): the beam pattern
         // projected through the cookie light's tile VP (L.spot_vp).
         if (gi == sIdx && L.shadow_params.z > 0.5) {
@@ -72,7 +80,18 @@ vec3 shadeDynLight(vec4 lpos, vec4 lcol, vec4 ldir, vec3 wp, vec3 N, int gi, int
     else {
         // Point shadow POOL: a pooled point samples its own cube.
         int cube = pointCubeOf(gi);
-        if (cube >= 0) att *= pointShadowF(wp, lpos.xyz, lpos.w, cube);
+        if (cube >= 0) {
+            float vis = pointShadowF(wp, lpos.xyz, lpos.w, cube);
+#if !defined(WORLD_FLAT) && !defined(TERRAIN_FLAT)
+            // Unlike diffuse spill into the yard, entry is direct light:
+            // keep the cube visibility, including the shadow of the sill.
+            if (vis > 0.0 && ndl > 0.0)
+                att += WINDOW_POINT_EXTRA * windowEntryF(wp, winLamp[gi].x, L.rain_vp) * windowFalloff(d, lpos.w);
+#endif
+            float response = max(N.y, ndl * vis);
+            float spill = response > 0.0 ? windowSpillF(wp, lpos, cube, d, winLamp[gi].z, L.rain_vp, L.hemi_color.rgb + 0.25 * L.sun_color.rgb) : 0.0;
+            return tint * (att * vis * max(ndl, 0.0) + spill * response);
+        }
     }
     return tint * (att * max(ndl, 0.0));
 }

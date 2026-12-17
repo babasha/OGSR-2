@@ -13,6 +13,7 @@
 #include "vk_render_view.h"
 #include "vk_rendering.h"          // VK::RenderingBuilder
 #include "vk_pass_water.h"
+#include "vk_reflections.h"
 #include "vk_render_queue.h"       // g_RenderQueue - the WATER list
 #include "vk_Visual.h"             // vkFVisual / m_mesh
 #include "vk_world_material.h"     // WorldMaterial::isWater
@@ -100,6 +101,7 @@ extern float ps_r_wtr_fft_slope;   // slope gain — shading response, independe
 namespace VK {
 
 namespace {
+ReflectionPass s_reflections;
 
 constexpr u32 kFramesInFlight = CVulkanCommandManager::FRAMES_IN_FLIGHT;
 
@@ -256,7 +258,7 @@ bool EnsureRefract(VkExtent2D scene)
 // in the vertex stage saves two stages per frame.
 // `lean` builds the r_wtr_lean twin: the -DWATER_LEAN fragment stage and no
 // tessellation, so the level polygons go straight through water.vert.
-VkPipeline BuildPipeline(u32 tcOffset, bool grid = false, bool lean = false)
+VkPipeline BuildPipeline(u32 tcOffset, bool grid = false, bool lean = false, bool rt = false)
 {
     const bool tess = s_tess && !grid && !lean;
 
@@ -278,8 +280,8 @@ VkPipeline BuildPipeline(u32 tcOffset, bool grid = false, bool lean = false)
     // a flooded basement looking UP at the surface from below.
     // No depth attachment at all — the FS does the LEQUAL test against the
     // sampled depth (see water.frag.glsl).
-    VK::GfxPipelineBuilder b(s_layout);
-    b.Vert(grid ? s_gridVS : s_vs).Frag(lean ? s_fsLean : s_fs);
+    VK::GfxPipelineBuilder b(rt ? s_reflections.layout : s_layout);
+    b.Vert(grid ? s_gridVS : s_vs).Frag(rt ? s_reflections.fs : lean ? s_fsLean : s_fs);
     if (!grid) {
         b.Binding(0, 32)
          .Attr(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0)
@@ -580,6 +582,7 @@ bool Init()
     VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     plci.setLayoutCount = 2; plci.pSetLayouts = sets;
     plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
+    s_reflections.push = pcr;
     if (vkCreatePipelineLayout(VulkanHW.m_Device, &plci, nullptr, &s_layout) != VK_SUCCESS) {
         s_failed = true; return false;
     }
@@ -661,6 +664,8 @@ void Pass_Water(FrameContext& ctx)
     if (items.empty()) return;
 
     VkCommandBuffer cmd = ctx.cmd;
+    // The preview pass comes later. With AO/GI off we are the first RT consumer.
+    if (ps_r_rt_reflections & 1) RTScene::Update(cmd, RV().vCameraPosition);
     const int zone = VK::Prof::ZoneBegin(cmd, "Water");
 
     // Hoisted above the pool mask, which now reads the tuning UBO for the wave.
@@ -1500,6 +1505,8 @@ void Pass_Water(FrameContext& ctx)
     std::memcpy(up.rainVP, &ShadowMap::GetRainVP(), sizeof(up.rainVP));
     if (void* dst = s_ubo[slot].Map()) { std::memcpy(dst, &up, sizeof(up)); s_ubo[slot].Unmap(); }
 
+    const bool rt = !lean && (ps_r_rt_reflections & 1) &&
+        s_reflections.Prepare(cmd, s_setLayout, EnvLight::GetSetLayout(), "water_rt.frag.spv");
     WaterPush push{};
 
     VkDescriptorSet envSet = EnvLight::GetCurrentSet();
@@ -1523,6 +1530,12 @@ void Pass_Water(FrameContext& ctx)
         VkPipeline* slotPipe = lean ? &s_pipeLean[s] : &s_pipe[s];
         if (*slotPipe == VK_NULL_HANDLE) *slotPipe = BuildPipeline(fv->m_mesh.tcOffset, false, lean);
         VkPipeline pipe = *slotPipe;
+        if (rt) {
+            auto& variant = s_reflections.pipes[s];
+            if (!variant) variant = BuildPipeline(fv->m_mesh.tcOffset, false, false, true);
+            if (variant) pipe = variant;
+            else s_reflections.failed = true;
+        }
         if (pipe == VK_NULL_HANDLE) continue;
 
         if (pipe != lastPipe) {
@@ -1577,8 +1590,11 @@ void Pass_Water(FrameContext& ctx)
     // in the vertex stage. No buffers: every position comes out of gl_VertexIndex.
     if (gridOn) {
         if (s_gridPipe == VK_NULL_HANDLE) s_gridPipe = BuildPipeline(28, true);
-        if (s_gridPipe != VK_NULL_HANDLE) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_gridPipe);
+        auto& gridRT = s_reflections.pipes[2];
+        if (rt && !gridRT) gridRT = BuildPipeline(28, true, false, true);
+        VkPipeline grid = rt && gridRT ? gridRT : s_gridPipe;
+        if (grid) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grid);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &s_set[slot], 0, nullptr);
             if (envSet != VK_NULL_HANDLE)
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 1, 1, &envSet, 0, nullptr);
@@ -1648,6 +1664,7 @@ void Water_Destroy()
     s_waterSeen = true;
     s_refExt = VkExtent2D{}; s_refFirst = true;
     for (auto& b : s_ubo) b.Destroy();
+    s_reflections.Destroy();
     for (auto& p : s_pipe)
         if (p) { vkDestroyPipeline(VulkanHW.m_Device, p, nullptr); p = VK_NULL_HANDLE; }
     for (auto& p : s_pipeLean)

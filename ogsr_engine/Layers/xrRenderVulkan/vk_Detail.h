@@ -56,6 +56,14 @@ public:
     Fsphere    bv_sphere{};
     Fbox       bv_bb{};
 
+    // Use the same mean scaled height for ground coverage and blade AO.
+    // Flat debris in level.details should receive neither tuft effect.
+    float GrassAOWeight() const
+    {
+        const float h = (bv_bb.max.y - bv_bb.min.y) * (0.25f * m_MinScale + 0.45f * m_MaxScale);
+        return _min(1.f, _max(0.f, (h - 0.06f) / 0.35f));
+    }
+
     // Texture / shader names parsed from the file. Texture loading is
     // deferred — Session B's render pipeline binds the DDS at draw time.
     shared_str m_TextureName;

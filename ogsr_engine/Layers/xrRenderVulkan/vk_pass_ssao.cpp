@@ -21,18 +21,21 @@
 #include "vk_fullscreen.h"         // VK::Fullscreen — shared fullscreen pipeline + draw
 #include "vk_profiler.h"           // VK::Prof::NameImage — TEMP VUID-hunt instrumentation
 #include "vk_motionvec.h"          // VK::MotionVec — temporal reprojection of the IL/AO history
-#include "vk_pass_rtao.h"          // VK::RTAOPass — hardware-traced AO min-blended over the GTAO result
+#include "vk_pass_rtao.h"          // VK::RTAOPass — standalone or hybrid ray-traced AO
 #include "vk_rt_dyn.h"             // VK::RTDyn::Update — per-frame skeleton BLAS/TLAS, built before RTAO
 #include "vk_rt_scene.h"           // VK::RTScene — the camera-local BLAS it traces against
 #include "HW_Vulkan.h"
 #include "../../xr_3da/device.h"   // Device camera basis + mProject
 
 extern u32 ps_r_ao_quality;        // r2_ssao token (0 off / 1 low / 2 med / 3 high / 4 ultra)
+extern int ps_r_rtao, ps_r_rtao_backface, ps_r_rtao_rays, ps_r_rtao_debug, ps_r_rtao_alpha, ps_r_rtao_adaptive, ps_r_rt_dyn;
+extern float ps_r_rtao_temporal, ps_r_rtao_bent, ps_r_rtao_grass;
+extern int ps_r_rtao_multiscale, ps_r_rtao_360, ps_r_grass;
 extern int ps_r_ssao_enable;       // r_ssao — global GTAO on/off (GLOBAL scope: block-scope extern inside the namespace would mangle as VK::SSAOPass::* → LNK2001)
 extern int ps_r_ssao_debug;        // r_ssao_debug — also enables the readback stats below
-extern int   ps_r_ssil_enable;     // r_ssil — fold-in SSIL on/off (gates the prev-colour taps in the horizon march)
+extern int   ps_r_ssil_enable;     // r_ssil — independent indirect light
 extern float ps_r_ssil_strength;   // r_ssil_strength — baked into the IL output (forward receivers apply a fixed ssilBoost)
-extern float ps_r_ssil_temporal;   // r_ssil_temporal — GTAO temporal accumulation α (0 = off; per-frame jitter + MV-reprojected EMA)
+extern float ps_r_ssil_temporal;   // r_ssil_temporal — SSIL temporal accumulation α (0 = off; per-frame jitter + MV-reprojected EMA)
 extern float ps_r_ssao_temporal;   // r_ssao_temporal — same temporal accumulation as a first-class AO control (works without r_ssil)
 extern float ps_r_ssao_bias;       // r_ssao_bias — grazing-angle N·V fade of the AO result (flat grazing floor → fully open)
 extern int   ps_r_ssao_reproj;     // r_ssao_reproj — 1 = history reprojected from depth+prevVP in the blur (this frame); 0 = legacy MV target (one frame stale)
@@ -83,18 +86,35 @@ namespace {
     VkSampler             s_sampNear  = VK_NULL_HANDLE;   // nearest/clamp — depth + raw AO taps
     VkSampler             s_sampLin   = VK_NULL_HANDLE;   // linear/clamp — receivers upsample
 
-    // Half-res ping-pong: [0] = final (blurred), [1] = raw GTAO.
-    // [1] is R16F (AO only). [0] is RG16F: r = AO the receivers sample, g = the
-    // pixel's VIEW DEPTH — it rides into the temporal history so next frame's
-    // blur can tell "same surface, moved on screen" from "a different surface
-    // is now here" (disocclusion) and drop the stale sample instead of blending it.
-    constexpr VkFormat kAORawFormat   = VK_FORMAT_R16_SFLOAT;
-    constexpr VkFormat kAOFinalFormat = VK_FORMAT_R16G16_SFLOAT;
+    // Raw samples carry visibility and the signed missing light direction.
+    // The temporal resolve keeps scalar moments and directional history separate.
+    constexpr VkFormat kAORawFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    constexpr VkFormat kFullFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    struct AOImage {
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation alloc = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        bool create(VkFormat fmt, VkExtent2D size, const char* name) {
+            if (!VK::CreateImage2D(fmt, size, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, image, alloc, name)) return false;
+            view = VK::CreateImageView(image, fmt);
+            return view != VK_NULL_HANDLE;
+        }
+        void destroy() {
+            if (view) vkDestroyImageView(VulkanHW.m_Device, view, nullptr);
+            if (image) VK::Vram::DestroyImage(VulkanHW.m_Allocator, image, alloc);
+            *this = {};
+        }
+    };
+    AOImage s_direction[2], s_full;
+    VkPipeline s_pipeUpsample = VK_NULL_HANDLE;
+    bool s_fullFirst = true;
+    constexpr VkFormat kAOFinalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
     VkImage       s_img[2]   = {};
     VmaAllocation s_alloc[2] = {};
     VkImageView   s_view[2]  = {};
 
-    // SSIL (folded into the GTAO horizon march, MRT target 1). Same half-res
+    // SSIL (independent gather, MRT target 1). Same half-res
     // ping-pong as AO ([0] = final/blurred IL, [1] = raw IL). RGBA16F (rgb = HDR
     // indirect radiance). Plus a persistent half-res PREV-frame colour buffer the
     // horizon gather samples (captured from the composited scene each frame).
@@ -111,7 +131,7 @@ namespace {
     // TEMPORAL (r_ssil_temporal): persistent half-res copies of the PREVIOUS frame's
     // FINAL AO and IL. The blur reprojects them through the motion vectors and EMA-
     // blends — the per-frame-jittered gather averages into a band-free result. AO
-    // history is R16F (matches s_img[0]); IL history is kILFormat (s_ilImg[0]).
+    // history is RGBA16F (AO, depth, variance, length); IL history is kILFormat (s_ilImg[0]).
     VkImage       s_aoHist      = VK_NULL_HANDLE;
     VmaAllocation s_aoHistAlloc = VK_NULL_HANDLE;
     VkImageView   s_aoHistView  = VK_NULL_HANDLE;
@@ -121,19 +141,20 @@ namespace {
     bool          s_histCleared = false;   // false → first Execute clears both history buffers to a valid SHADER_READ black
     bool          s_histValid   = false;   // a fresh final result was copied in last frame → safe to reproject
     bool          s_temporalWasOn = false; // tracks the cvar edge so off→on starts clean (no stale-history blend)
+    float         s_histJitter[2] = {};    // NDC offset of the last copied history
     u32           s_frame       = 0;       // monotonic frame counter → per-frame jitter phase
     u32           s_mvWarm      = 0;       // frames MV has been enabled+present → only reproject once it has surely rendered (SHADER_READ)
 
     // Temporal reprojection constants (r_ssao_reproj 1): the blur rebuilds each
     // pixel's world position from the prepass depth and projects it with the
     // PREVIOUS frame's view-proj — the same arithmetic motion_vec.frag does, but
-    // done here, THIS frame, for THIS depth. A 4×4 does not fit next to the 112-byte
+    // done here, THIS frame, for THIS depth. A 4×4 does not fit next to the 128-byte
     // push (128 is the guaranteed minimum), so it travels in a small per-slot UBO
     // (binding 8), persistently mapped, one 256-aligned slot per frame in flight.
     struct TemporalUBO {
         float prevVP[16];   // previous frame's UNJITTERED view-proj (row-major Fmatrix → GLSL reads the transpose, like motion_vec.frag)
         float eye[4];       // xyz = camera position; w unused
-        float jitter[4];    // xy = this frame's sub-pixel jitter in D3D-NDC (unjitter the pixel before reconstructing); zw unused
+        float jitter[4];    // D3D-NDC raster jitter: xy current, zw previous history
     };
     static_assert(sizeof(TemporalUBO) == 96, "must match ssao_blur.frag TemporalUBO block");
     CVulkanBuffer s_tempUbo;
@@ -174,17 +195,6 @@ namespace {
         return u8(v * 255.0f + 0.5f);
     }
 
-    struct SSAOPush {
-        float camDir[4];
-        float camRightT[4];   // xyz = right * tan(fovX/2), w = tan(fovX/2)
-        float camTopT[4];     // xyz = top   * tan(fovY/2), w = tan(fovY/2)
-        float zp[4];          // proj _33, proj _43, radius, samples/side
-        float res[4];         // AO size xy, 1/AO size zw
-        float dbg[4];         // x = r_ssao_debug mode (2 = depth, 3 = normal); y = SSIL on; z = SSIL firefly clamp; w = SSIL strength
-        float temporal[4];    // x = EMA α (0 = off); y = per-frame jitter phase [0,1); z = MV valid; w = history valid
-    };
-    static_assert(sizeof(SSAOPush) == 112, "must match ssao.frag / ssao_blur.frag PC blocks");
-
     u32 SampleCount()
     {
         // r2_ssao token → GTAO_SAMPLE (R4: low 2 / medium 3 / high+ 4). The
@@ -209,6 +219,9 @@ namespace {
             if (s_img[i])  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_img[i], s_alloc[i]); s_img[i] = VK_NULL_HANDLE; s_alloc[i] = VK_NULL_HANDLE; }
             s_first[i] = true;
         }
+        for (auto& t : s_direction) t.destroy();
+        s_full.destroy();
+        s_fullFirst = true;
         if (s_normView) { vkDestroyImageView(VulkanHW.m_Device, s_normView, nullptr); s_normView = VK_NULL_HANDLE; }
         if (s_normImg)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_normImg, s_normAlloc); s_normImg = VK_NULL_HANDLE; s_normAlloc = VK_NULL_HANDLE; }
         for (u32 i = 0; i < 2; ++i) {
@@ -231,13 +244,12 @@ namespace {
     {
         VkExtent2D want{ sceneExtent.width  / 2 ? sceneExtent.width  / 2 : 1,
                          sceneExtent.height / 2 ? sceneExtent.height / 2 : 1 };
-        if (s_img[0] && want.width == s_extent.width && want.height == s_extent.height)
+        if (s_full.view && sceneExtent.width == s_normExtent.width && sceneExtent.height == s_normExtent.height)
             return true;
         DestroyRTs();
         s_extent = want;
-        // AO only (R16F kills R8 contouring; bent normal retired → 4× less bandwidth
-        // than the old RGBA16F). The FINAL [0] carries view depth in .g for the
-        // temporal history (RG16F); the raw [1] stays R16F.
+        for (auto& t : s_direction)
+            if (!t.create(kAOFinalFormat, want, "AO.Direction")) return false;
         const char* const kAoName[2] = { "SSAO.AO0", "SSAO.AO1" };
         const VkFormat    kAoFmt[2]  = { kAOFinalFormat, kAORawFormat };
         for (u32 i = 0; i < 2; ++i) {
@@ -271,7 +283,7 @@ namespace {
             if (s_prevColorView == VK_NULL_HANDLE) return false;
             s_prevColorCleared = false;
         }
-        // Temporal history pair (half-res): AO history = RG16F (matches s_img[0]:
+        // Temporal history pair (half-res): AO history = RGBA16F (matches s_img[0]:
         // AO + view depth), IL history = kILFormat (matches s_ilImg[0]). copy dst
         // (capture the final result) + sampled (reproject next frame). Cleared to
         // black on first Execute — depth 0 fails the disocclusion test, so a fresh
@@ -302,22 +314,23 @@ namespace {
             if (s_normView == VK_NULL_HANDLE) return false;
         }
 
-        // Host buffer for the debug readback (final is RG16F = two halves per texel;
+        // Host buffer for the debug readback (final is RGBA16F = four halves per texel;
         // the stats read the first — AO — and skip the depth).
         s_dbgBuf.Destroy();
         s_dbgMap = nullptr;
         s_dbgCountdown = -1;
-        s_dbgBuf.Create(VkDeviceSize(want.width) * want.height * sizeof(u16) * 2,
+        s_dbgBuf.Create(VkDeviceSize(want.width) * want.height * sizeof(u16) * 4,
                         VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
         s_dbgMap = static_cast<u16*>(s_dbgBuf.Map());
 
+        if (!s_full.create(kFullFormat, sceneExtent, "AO.Bilateral")) return false;
         ++s_generation;
         Msg("[VK SSAO] RTs ready (%ux%u half-res, gen %u, samples %u)",
             want.width, want.height, s_generation, SampleCount());
         return true;
     }
 
-    // MRT: target 0 = AO (raw R16F for gtao, final RG16F for the blur), target 1 =
+    // MRT: target 0 = AO (raw R16F for gtao, final RGBA16F for the blur), target 1 =
     // SSIL (RGBA16F). Both opaque, all channels, no blend. gtao + blur share this
     // two-attachment layout; only the AO format differs per stage.
     VkPipeline CreatePipe(VkShaderModule vs, VkShaderModule fs, VkFormat aoFmt)
@@ -341,15 +354,13 @@ namespace {
 // the prepass is unavailable) Strength() keeps the receivers on plain 1.0.
 static bool s_hasResult = false;
 
-bool        Enabled()       { return s_inited && !s_failed && ps_r_ssao_enable != 0; }
-VkImageView GetResultView() { return Enabled() ? s_view[0] : VK_NULL_HANDLE; }  // disabled → EnvLight uses white fallback
+bool        Enabled()       { return s_inited && !s_failed && (ps_r_ssao_enable || ps_r_ssil_enable); }
+VkImageView GetResultView() { return Enabled() ? s_full.view : VK_NULL_HANDLE; }  // disabled → EnvLight uses white fallback
 VkSampler   GetSampler()    { return s_sampLin; }
 u32         Generation()    { return s_generation; }
-float       Strength()      { return (Enabled() && s_hasResult && s_view[0]) ? kStrength : 0.f; }
+float       Strength()      { return (ps_r_ssao_enable && Enabled() && s_hasResult && s_view[0]) ? kStrength : 0.f; }
 
-// SSIL result (MRT target 1). Folded into the GTAO march, so it requires the
-// GTAO pass to be running (r_ssao on) AND r_ssil on. Null otherwise → tonemap
-// binds its fallback and skips the IL composite.
+// SSIL can run with either AO source or on its own.
 VkImageView GetILResultView() { return (Enabled() && s_hasResult && ps_r_ssil_enable != 0 && s_ilView[0]) ? s_ilView[0] : VK_NULL_HANDLE; }
 
 // The prev-frame colour history. Handed out unconditionally once it exists: it is
@@ -376,12 +387,12 @@ VkExtent2D  GetNormalExtent() { return s_normExtent; }
 // only goes FLAT — no light through a window, no bounce, no contact darkening —
 // which reads as "the GI got worse", not as "a pass stopped running".
 //
-// Enabled() keeps its meaning: COMPUTE AO. This one means: SOMEBODY NEEDS THESE
+// Enabled() covers AO and SSIL. This one means: SOMEBODY NEEDS THESE
 // BUFFERS. Two independent systems, one shared resource, and now one gate each —
 // the same producer/consumer trap CapturePrevColor below already warns about.
 bool ResourcesWanted()
 {
-    return s_inited && !s_failed && (ps_r_ssao_enable != 0 || GatherPass::Wanted());
+    return s_inited && !s_failed && (ps_r_ssao_enable || ps_r_ssil_enable || GatherPass::Wanted());
 }
 
 bool EnsureTargets(VkExtent2D sceneExtent)
@@ -399,7 +410,8 @@ bool Init()
     VkShaderModule vs   = g_ShaderManager->Load("tonemap.vert.spv");   // shared fullscreen triangle
     VkShaderModule gtao = g_ShaderManager->Load("ssao.frag.spv");
     VkShaderModule blur = g_ShaderManager->Load("ssao_blur.frag.spv");
-    if (vs == VK_NULL_HANDLE || gtao == VK_NULL_HANDLE || blur == VK_NULL_HANDLE) {
+    VkShaderModule upsample = g_ShaderManager->Load("ao_upsample.frag.spv");
+    if (!upsample || vs == VK_NULL_HANDLE || gtao == VK_NULL_HANDLE || blur == VK_NULL_HANDLE) {
         Msg("![VK SSAO] ssao.{frag,blur}.spv missing — SSAO disabled");
         s_failed = true; return false;
     }
@@ -408,6 +420,7 @@ bool Init()
     // (GTAO only), 3 = prev-frame colour (GTAO+IL gather), 4 = raw IL (blur only),
     // 5 = motion vectors, 6 = AO history, 7 = IL history (blur temporal only),
     // 8 = TemporalUBO (blur reprojection: prevVP + eye + jitter).
+    // 9 = previous tilt/normal, 10 = resolved tilt/normal, 11 = resolved AO/depth.
     // Each pipeline statically uses a subset; the others' stale layout during a
     // draw is legal (all bindings are written each frame).
     constexpr auto kTex = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -415,7 +428,7 @@ bool Init()
     const u32 nSets = kFramesInFlight * 2;
     {
         VkDescriptorSet sets[kFramesInFlight * 2]{};
-        if (!VK::MakeDescriptorSets({ kTex, kTex, kTex, kTex, kTex, kTex, kTex, kTex, kUbo }, nSets,
+        if (!VK::MakeDescriptorSets({ kTex, kTex, kTex, kTex, kTex, kTex, kTex, kTex, kUbo, kTex, kTex, kTex }, nSets,
                                     s_setLayout, s_pool, sets,
                                     VK_SHADER_STAGE_FRAGMENT_BIT, "SSAO")) {
             s_failed = true; return false;
@@ -461,12 +474,16 @@ bool Init()
     }
 
     s_pipeGtao = CreatePipe(vs, gtao, kAORawFormat);     // → s_img[1]
-    s_pipeBlur = CreatePipe(vs, blur, kAOFinalFormat);   // → s_img[0]
-    if (s_pipeGtao == VK_NULL_HANDLE || s_pipeBlur == VK_NULL_HANDLE) { s_failed = true; return false; }
+    const VkFormat fmts[] = { kAOFinalFormat, kILFormat, kAOFinalFormat };
+    const auto opaque = Fullscreen::OpaqueAttachment();
+    const VkPipelineColorBlendAttachmentState blends[] = { opaque, opaque, opaque };
+    s_pipeBlur = Fullscreen::CreatePipelineMRT(vs, blur, fmts, 3, s_layout, blends, "AO resolve");
+    s_pipeUpsample = Fullscreen::CreatePipeline(vs, upsample, kFullFormat, s_layout, opaque, "AO bilateral");
+    if (!s_pipeGtao || !s_pipeBlur || !s_pipeUpsample) { s_failed = true; return false; }
 
     // RTAO rides on these targets; a failure there is not fatal (no ray query on
     // the device, or the .spv is missing) — GTAO keeps running alone.
-    RTAOPass::Init();
+    RTAOPass::Init(s_setLayout, kFullFormat);
 
     Msg("[VK SSAO] init OK (GTAO half-res, radius %.1f, r2_ssao quality %u)", kRadius, ps_r_ao_quality);
     return true;
@@ -483,24 +500,35 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     RTScene::Update(cmd, RV().vCameraPosition);
     // Same rule for the per-frame skeleton structure (r_rt_dyn): builds recorded
     // here, after the PreSkin pass wrote the pool and before RTAO traces it.
-    RTDyn::Update(cmd);
+    const bool rt = ps_r_ssao_enable && ps_r_ssao_debug <= 1 && RTAOPass::Enabled();
+    const bool hybrid = rt && ps_r_rtao == 2 && !ps_r_rtao_debug;
+    const bool gtao = ps_r_ssao_enable && (!rt || hybrid);
+    const bool il = ps_r_ssil_enable != 0;
+    if (rt) RTDyn::Update(cmd);
 
-    // Temporal accumulation state (r_ssil_temporal). Reproject the previous frame's
-    // FINAL AO/IL through the motion vectors and EMA-blend; the per-frame-jittered
-    // gather (ssao.frag) makes each history a different realisation → averaging
-    // removes the directional banding. Only reproject with CONTINUOUS history (it was
-    // refreshed last frame) so an off→on toggle or a resize starts clean, and only
-    // once the MV target has surely rendered (else it could be UNDEFINED layout).
+    // Reuse motion and depth, but never inherit another estimator's history.
     ++s_frame;
-    // Temporal is now driven by EITHER r_ssao_temporal (AO, standalone) OR r_ssil_temporal
-    // (legacy SSIL path). AO and IL share one per-frame jitter + one history pair, so the
-    // blur EMA uses the stronger of the two α's.
-    // ⚠ The SSIL α only counts while SSIL runs: with r_ssil off it used to win the
-    // max() anyway (0.9 over the AO's 0.85) and quietly lengthen the AO's memory.
-    const float temporalAlpha = (ps_r_ssil_enable != 0) ? std::max(ps_r_ssao_temporal, ps_r_ssil_temporal)
-                                                         : ps_r_ssao_temporal;
-    const bool temporalOn = (temporalAlpha > 0.0f);
-    const bool histUsable = temporalOn && s_temporalWasOn && s_histValid;
+    const float temporalAlpha = rt ? ps_r_rtao_temporal : (gtao ? ps_r_ssao_temporal : 0.f);
+    const float ilAlpha = il ? ps_r_ssil_temporal : 0.f;
+    const bool temporalOn = temporalAlpha > 0.f || ilAlpha > 0.f;
+    static u64 previousFrame = ~0ull;
+    static int lastMode = -1;
+    static bool hadIL = false;
+    const int mode = (ps_r_rtao_multiscale << 12) | (ps_r_rtao_360 << 13) |
+        ((ps_r_grass && ps_r_rtao_grass > 0.f) ? 16384 : 0) | (ps_r_ssao_debug << 8) | (gtao ? 1 : 0) |
+        (rt ? 2 | (ps_r_rtao_backface << 15) | (ps_r_rtao_rays << 16) | (ps_r_rtao_alpha << 2) | (ps_r_rtao_adaptive << 3) |
+         (ps_r_rt_dyn << 4) | (RTScene::UsingRenderGeometry() ? 32 : 0) : 0) |
+        (temporalAlpha > 0.f ? 64 : 0);
+    const bool continuous = temporalOn && s_temporalWasOn && s_histValid &&
+                            previousFrame + 1 == (u64)RV().frameIndex;
+    const bool histUsable = continuous && mode == lastMode;
+    const bool ilUsable = continuous && hadIL && ilAlpha > 0.f;
+    if (mode != lastMode)
+        Msg("[VK AO] GTAO=%d RTAO=%d SSIL=%d alpha=%d temporal=%.2f",
+            gtao, rt, il, rt && ps_r_rtao_alpha && RTScene::UsingRenderGeometry(), temporalAlpha);
+    previousFrame = RV().frameIndex;
+    lastMode = mode;
+    hadIL = ilAlpha > 0.f;
     if (MotionVec::Enabled() && MotionVec::GetResultView() != VK_NULL_HANDLE) { if (s_mvWarm < 4) ++s_mvWarm; }
     else s_mvWarm = 0;
     // History reprojection mode for the blur (push.temporal.z):
@@ -521,9 +549,9 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     //   0 = always the motion target (⚠ one frame stale without r_mv_prepass).
     const bool  mvFresh     = MotionVec::ResolvedEarly();
     const bool  wantMV      = (ps_r_ssao_reproj == 0) || (ps_r_ssao_reproj >= 2 && mvFresh);
-    const bool  mvReady     = histUsable && wantMV && (s_mvWarm >= 2)
+    const bool  mvReady     = (histUsable || ilUsable) && wantMV && (s_mvWarm >= 2)
                            && MotionVec::GetResultView() != VK_NULL_HANDLE;
-    const bool  reprojDepth = histUsable && !mvReady;
+    const bool  reprojDepth = (histUsable || ilUsable) && !mvReady;
     const float reprojMode  = mvReady ? 1.0f : (reprojDepth ? 2.0f : 0.0f);
     VkImageView mvBind  = mvReady ? MotionVec::GetResultView() : s_prevColorView;  // placeholder is valid SHADER_READ, never sampled when !mvReady
     float jitterPhase = float(s_frame) * 0.61803399f; jitterPhase -= std::floor(jitterPhase);
@@ -533,17 +561,21 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     // so without the call PrevVP() would still be last frame's "previous" (a two-
     // frame-old camera, i.e. the very lag this path exists to remove).
     const u32 slot = CommandManager.GetCurrentFrame() % kFramesInFlight;
+    float jitterX, jitterY;
+    MotionVec::FrameJitter(jitterX, jitterY);
     {
         MotionVec::EnsureHistory();
         TemporalUBO tu{};
         std::memcpy(tu.prevVP, &MotionVec::PrevVP(), sizeof(tu.prevVP));
         const Fvector eye = RV().vCameraPosition;
         tu.eye[0] = eye.x; tu.eye[1] = eye.y; tu.eye[2] = eye.z; tu.eye[3] = 0.0f;
-        MotionVec::FrameJitter(tu.jitter[0], tu.jitter[1]);
-        tu.jitter[2] = 0.0f; tu.jitter[3] = 0.0f;
+        tu.jitter[0] = jitterX; tu.jitter[1] = jitterY;
+        tu.jitter[2] = s_histJitter[0]; tu.jitter[3] = s_histJitter[1];
         std::memcpy(s_tempUboMap + s_tempUboStride * slot, &tu, sizeof(tu));
     }
 
+    AOImage& dir = s_direction[s_frame & 1u];
+    AOImage& prevDir = s_direction[(s_frame & 1u) ^ 1u];
     // Refresh this slot's sets (fence-guarded): depth view can change on swapchain
     // recreate, AO/IL/prevColor/history views on RT recreate. 8 images + 1 UBO × 2 sets/frame.
     {
@@ -561,6 +593,9 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
             VK::DescriptorWriter dw(set);
             for (u32 b = 0; b < 8; ++b)
                 dw.Image(b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, src[b]);
+            dw.ImageSampler(9, prevDir.view, s_sampNear);
+            dw.ImageSampler(10, dir.view, s_sampNear);
+            dw.ImageSampler(11, s_view[0], s_sampNear);
             dw.UniformBuffer(8, s_tempUbo.GetHandle(), sizeof(TemporalUBO), s_tempUboStride * slot);
             dw.Flush();
         }
@@ -584,7 +619,7 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     if (!s_histCleared) {
         VkClearColorValue black{};
         VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        for (VkImage h : { s_aoHist, s_ilHist }) {
+        for (VkImage h : { s_aoHist, s_ilHist, dir.image, prevDir.image }) {
             ImageBarrier(cmd, h, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             vkCmdClearColorImage(cmd, h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
             ImageBarrier(cmd, h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -604,9 +639,9 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
         ImageBarrier(cmd, s_ilImg[i], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     };
 
-    // Everything derived from the matrix that RENDERED the prepass depth —
-    // RV().mProject is not maintained on this path (reads as identity).
-    const ProjTerms pt = DeriveProjTerms(RV().mFullTransform);
+    // The blur and contact shaders undo raster jitter explicitly. Extract
+    // a clean basis so the screen shift is not also baked into right/top.
+    const ProjTerms pt = DeriveProjTerms(rt ? RV().mFullTransformUnjit : RV().mFullTransform);
     SSAOPush push{};
     push.camDir[0] = pt.dir.x; push.camDir[1] = pt.dir.y; push.camDir[2] = pt.dir.z;
     push.camDir[3] = ps_r_ssao_bias;   // grazing-surface horizon bias (ssao.frag rejects coplanar samples)
@@ -622,8 +657,12 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     push.res[1] = float(s_extent.height);
     push.res[2] = 1.f / float(s_extent.width);
     push.res[3] = 1.f / float(s_extent.height);
+    push.filter[0] = rt ? 1.f : 0.f;
+    push.filter[1] = ilAlpha;
+    push.filter[2] = gtao ? 0.f : 1.f;
+    push.filter[3] = ilUsable ? 1.f : 0.f;
     push.dbg[0] = float(ps_r_ssao_debug);
-    push.dbg[1] = ps_r_ssil_enable ? 1.0f : 0.0f;   // SSIL: gather prev-frame colour in the horizon march
+    push.dbg[1] = ps_r_ssil_enable ? 1.0f : 0.0f;   // SSIL: gather prev-frame colour
     push.dbg[2] = kILFireClamp;
     push.dbg[3] = ps_r_ssil_enable ? ps_r_ssil_strength : 0.0f;   // baked into IL → forward ssilBoost; 0 when off
     push.temporal[0] = temporalOn ? temporalAlpha : 0.0f;          // EMA α (gather: gates jitter; blur: history weight)
@@ -639,24 +678,48 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
             pt.p33, pt.p43, pt.tanX, pt.tanY, pt.dir.x, pt.dir.y, pt.dir.z);
     }
 
-    // 1) GTAO+IL: depth + prev-colour → raw AO [1] + raw IL [1].
+    // The gather writes neutral AO in SSIL-only mode. Pure RT without
+    // SSIL skips that draw completely and clears the unused IL attachment.
     toColor(1);
-    Draw(cmd, s_view[1], s_ilView[1], s_pipeGtao, s_setGtao[slot], push);
-
-    // 1b) RTAO (r_rtao): hardware ray query against the camera-local BLAS,
-    // MIN-blended over the raw AO still in the attachment. Deliberately here and
-    // not as its own target — the blur, the temporal EMA and every AO consumer
-    // downstream then need no knowledge of it at all. Same jitter phase, so the
-    // EMA averages a different ray set each frame just like it does for GTAO.
-    RTAOPass::Overlay(cmd, s_view[1], s_ilView[1], s_extent,
-                      Swapchain.m_DepthView, s_normView, s_sampNear, pt, jitterPhase);
+    if (gtao || il)
+        Draw(cmd, s_view[1], s_ilView[1], s_pipeGtao, s_setGtao[slot], push);
+    if (rt) {
+        if (gtao || il)
+            VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        // Fold the constant NDC shift into the base ray used by fetchPos.
+        // Keep the unshifted basis for reprojection and the full-size resolve.
+        ProjTerms rayBasis = pt;
+        rayBasis.dir.mad(pt.right, -jitterX * pt.tanX);
+        rayBasis.dir.mad(pt.top, -jitterY * pt.tanY);
+        RTAOPass::Overlay(cmd, s_view[1], s_ilView[1], s_extent,
+                          Swapchain.m_DepthView, s_normView, s_sampNear, rayBasis,
+                          temporalAlpha > 0.f ? jitterPhase : 0.f, hybrid, il);
+    }
     toRead(1);
 
     // 2) Depth-aware 3×3 blur: raw [1] → final [0] (both AO and IL). When temporal
     // is on this draw also EMA-blends the reprojected history bound above.
     toColor(0);
-    Draw(cmd, s_view[0], s_ilView[0], s_pipeBlur, s_setBlur[slot], push);
+    ImageBarrier(cmd, dir.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const VkImageView views[] = {s_view[0], s_ilView[0], dir.view};
+    Fullscreen::DrawMRT(cmd, views, 3, s_extent, s_pipeBlur, s_layout, s_setBlur[slot], &push, sizeof(push));
     toRead(0);
+    ImageBarrier(cmd, dir.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    // Same full-size result view in all modes: the scene descriptors may
+    // already have been written before the RT scene became available.
+    ImageBarrier(cmd, s_full.image, s_fullFirst ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    s_fullFirst = false;
+    push.dbg[2] = rt ? ps_r_rtao_bent : 0.f;
+    const int zone = VK::Prof::ZoneBegin(cmd, "AO/Upsample");
+    if (!rt || !RTAOPass::UpsampleContacts(cmd, s_full.view, sceneExtent, s_setBlur[slot], push))
+        Fullscreen::DrawSimple(cmd, s_full.view, sceneExtent, s_pipeUpsample, s_layout,
+                               s_setBlur[slot], &push, sizeof(push));
+    VK::Prof::ZoneEnd(cmd, zone);
+    ImageBarrier(cmd, s_full.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     // 3) Capture this frame's FINAL AO + IL as next frame's temporal history. Single-
     // buffered like prevColor: the dst→SHADER_READ barrier orders the next frame's
@@ -676,13 +739,10 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
             ImageBarrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         };
         copyHist(s_img[0], s_aoHist);
-        // IL history only while SSIL actually runs — with r_ssil off the IL
-        // final is black anyway and the blur never samples uILhist (ilOn gate);
-        // skipping saves a full-image RGBA16F copy per frame. A later ssil-on
-        // starts against stale/black history, which the neighbourhood clamp
-        // bounds and the EMA re-converges in ~1/(1-α) frames.
-        if (ps_r_ssil_enable != 0)
+        if (ilAlpha > 0.f)
             copyHist(s_ilImg[0], s_ilHist);
+        s_histJitter[0] = jitterX;
+        s_histJitter[1] = jitterY;
         s_histValid = true;
     } else {
         s_histValid = false;   // stale frames must not be reprojected after a gap
@@ -695,9 +755,9 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     // buffer; a few frames later (fence-safe by frames-in-flight) log stats.
     if (ps_r_ssao_debug && s_dbgMap) {
         if (s_dbgCountdown > 0 && --s_dbgCountdown == 0) {
-            // Final is RG16F: texel i = halves [2i] (AO) and [2i+1] (view depth).
+            // Final is RGBA16F: texel i = [AO, view depth, variance, history length].
             const u32 n = s_extent.width * s_extent.height;
-            auto aoAt = [&](u32 i) { return AoHalfToU8(s_dbgMap[i * 2]); };
+            auto aoAt = [&](u32 i) { return AoHalfToU8(s_dbgMap[i * 4]); };
             u32 mn = 255, mx = 0; u64 sum = 0; u32 below200 = 0;
             for (u32 i = 0; i < n; ++i) {
                 const u8 v = aoAt(i);
@@ -724,7 +784,7 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
             if (FILE* f = fopen("ssao_dump.bin", "wb")) {
                 fwrite(&s_extent.width, 4, 1, f);
                 fwrite(&s_extent.height, 4, 1, f);
-                for (u32 i = 0; i < n; ++i) fwrite(&s_dbgMap[i * 2], sizeof(u16), 1, f);
+                for (u32 i = 0; i < n; ++i) fwrite(&s_dbgMap[i * 4], sizeof(u16), 1, f);
                 fclose(f);
                 Msg("[VK SSAO] AO dump written: ssao_dump.bin (%ux%u R16F)", s_extent.width, s_extent.height);
             }
@@ -809,6 +869,7 @@ void Destroy()
     s_dbgBuf.Destroy(); s_dbgMap = nullptr; s_dbgCountdown = -1; s_dbgCooldown = 0;
     if (s_tempUboMap) { s_tempUbo.Unmap(); s_tempUboMap = nullptr; }
     s_tempUbo.Destroy(); s_tempUboStride = 0;
+    if (s_pipeUpsample) { vkDestroyPipeline(VulkanHW.m_Device, s_pipeUpsample, nullptr); s_pipeUpsample = VK_NULL_HANDLE; }
     if (s_pipeGtao)  { vkDestroyPipeline(VulkanHW.m_Device, s_pipeGtao, nullptr); s_pipeGtao = VK_NULL_HANDLE; }
     if (s_pipeBlur)  { vkDestroyPipeline(VulkanHW.m_Device, s_pipeBlur, nullptr); s_pipeBlur = VK_NULL_HANDLE; }
     if (s_layout)    { vkDestroyPipelineLayout(VulkanHW.m_Device, s_layout, nullptr); s_layout = VK_NULL_HANDLE; }

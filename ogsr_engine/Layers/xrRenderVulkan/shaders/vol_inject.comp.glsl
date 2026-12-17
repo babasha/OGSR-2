@@ -171,13 +171,12 @@ float sampleVSMStatic(vec3 wp)
 // map it read. Sun occlusion now comes from the VSM atlas, falling back to the
 // cascades. Binding 10 is a reserved hole; see vk_volumetrics.cpp.)
 
-float skyVis(vec3 wp);   // defined below (top-down statics depth, 1 = open sky)
 
 // Occlusion-source tag of the LAST sunShadow call (leak forensics, r_vol_debug 4):
 // 0 = cascade / fog-shadow path, 1 = VSM atlas hit, 2 = VSM page miss -> skyVis.
 int g_occSrc = 0;
 
-float sunShadow(vec3 worldPos)
+float sunShadow(vec3 worldPos, float sky)
 {
     // Occlusion source (gridParams.w): 1 = VSM atlas, 0 = cascade. (Mode 2, the
     // dedicated per-frame fog shadow, was removed 12-08-2026.) Falls through to the
@@ -195,7 +194,7 @@ float sunShadow(vec3 worldPos)
         // open air → lit (identical to the old policy).
         float v = sampleVSMStatic(worldPos);
         g_occSrc = (v >= 0.0) ? 1 : 2;
-        return (v >= 0.0) ? v : skyVis(worldPos);
+        return (v >= 0.0) ? v : sky;
     }
     // Smaller bias than the surface receivers: a froxel is in AIR (no self-shadow
     // acne to hide), so a tight bias just reduces light leaking THROUGH walls.
@@ -267,6 +266,21 @@ float microDip(vec3 wp, float ground)
     return sum * 0.25 - h0;                      // >0 = this spot sits in a dip
 }
 
+// A cleared depth is a hole, not a very low patch of terrain. Hardware
+// bilinear filtering across the edge of a building mixes in 1.0 *before*
+// the hole test. At the eye this can switch off immersion thinning for
+// the entire volume for a fraction of a metre. Renormalize valid taps.
+float terrainDepth(vec2 uv)
+{
+    vec4 d = textureGather(uTerrainH, uv).wzxy;
+    vec2 f = fract(uv * vec2(textureSize(uTerrainH, 0)) - 0.5);
+    vec4 w = vec4(1.0-f.x, f.x, 1.0-f.x, f.x) *
+             vec4(1.0-f.y, 1.0-f.y, f.y, f.y);
+    w *= 1.0 - step(vec4(0.99999), d);
+    float coverage = dot(w, vec4(1.0));
+    return coverage > 1e-5 ? dot(d, w) / coverage : 1.0;
+}
+
 // Ground height (world Y) under an arbitrary world position, read from the terrain
 // field baked once per level. Height fog is measured from the GROUND, not from the
 // camera: fog.y (eye.y - 2) is only the fallback for positions outside the baked map
@@ -290,7 +304,7 @@ float terrainGround(vec3 wp, out vec2 tuvOut)
     t.y = 1.0 - t.y;
     if (any(lessThan(t, vec2(0.0))) || any(greaterThan(t, vec2(1.0)))) return g;
     tuvOut = t;
-    float td = textureLod(uTerrainH, t, 0.0).r;
+    float td = terrainDepth(t);
     // 1.0 = cleared texel. X-Ray levels CUT the terrain under buildings and roads, so
     // those footprints are holes in this map. Heal them from the surroundings: take
     // the smallest depth (= highest surface) among a few rings, so the fog sheet stays
@@ -302,7 +316,7 @@ float terrainGround(vec3 wp, out vec2 tuvOut)
             vec2( 16.0, 0.0), vec2(-16.0, 0.0), vec2(0.0,  16.0), vec2(0.0, -16.0),
             vec2( 40.0, 40.0), vec2(-40.0, 40.0), vec2(40.0, -40.0), vec2(-40.0, -40.0));
         for (int i = 0; i < 8; ++i)
-            td = min(td, textureLod(uTerrainH, t + kRing[i] * px, 0.0).r);
+            td = min(td, terrainDepth(t + kRing[i] * px));
     }
     if (td < 0.99999) g = V.terra.x - (V.terra.y + td * V.terra.z);
     return g;
@@ -355,7 +369,7 @@ float hollowGate(vec2 tuv, float ground, float hGround)
     const vec2 kFar[4] = vec2[4](vec2(64.0, 0.0), vec2(-64.0, 0.0), vec2(0.0, 64.0), vec2(0.0, -64.0));
     float sum = 0.0, n = 0.0;
     for (int i = 0; i < 4; ++i) {
-        float td = textureLod(uTerrainH, clamp(tuv + kFar[i] * px, vec2(0.0), vec2(1.0)), 0.0).r;
+        float td = terrainDepth(clamp(tuv + kFar[i] * px, vec2(0.0), vec2(1.0)));
         if (td < 0.99999) { sum += V.terra.x - (V.terra.y + td * V.terra.z); n += 1.0; }
     }
     return (n > 0.5) ? smoothstep(0.0, V.fog5.w, sum / n - ground) : 1.0;
@@ -440,6 +454,14 @@ float lightTerrainOcc(vec3 wp, vec3 lpos)
     return 1.0 - V.light_occ.w * (1.0 - smoothstep(0.0, V.light_occ.z, max(fragBelow, 0.0)));
 }
 
+#define WINDOW_LAMP_NO_SSBO     // own set; the lamp factors live in shared memory instead
+#include "window_spill.glsl"
+
+// Lamp-side window factors (windowLampSide), once per WORKGROUP instead of once per
+// froxel per lamp: 8 lamps, 64 invocations. Filled at the top of main(), before the
+// bounds return, so the barrier sits in uniform control flow.
+shared vec2 s_winLamp[8];
+
 // P2 — local lights (flashlight CONE, lamp/campfire/anomaly HALO) scattering in the
 // fog. Distance falloff × HG phase × (spot) cone gate × occlusion (budget spot/point
 // shadow, else the r_light_occ heightfield so indoor lamps don't leak through walls).
@@ -449,9 +471,10 @@ vec3 localLights(vec3 world, vec3 viewDir)
     vec3 acc = vec3(0.0);
     for (int i = 0; i < n; ++i) {
         vec3  toL   = V.lights[i].pos.xyz - world;
-        float dist  = length(toL);
+        float d2    = dot(toL, toL);
         float range = V.lights[i].pos.w;
-        if (range <= 0.0 || dist >= range) continue;
+        if (range <= 0.0 || d2 >= range * range) continue;
+        float dist = sqrt(d2);
         vec3  Ld    = toL / max(dist, 1e-3);
         // Narrow beams get the windowed falloff (far half of the beam still
         // glows in the fog) — matches the surface shaders (light_shade.glsl).
@@ -478,9 +501,20 @@ vec3 localLights(vec3 world, vec3 viewDir)
         if ((lw & 2) == 2) atten *= 3.0;                  // volumetric lamp beam boost
         int pool = (lw >> 2) - 1;                         // pool index (bits 2+, idx+1)
         if (isSpot) {
-            if (pool >= 0) atten *= spotShadowF(world, range, pool);
+            if (atten <= 0.0) continue;
+            if (pool >= 0) {
+                atten *= spotShadowF(world, range, pool);
+                if (atten > 0.0)
+                    atten *= 1.0 + 4.0 * windowEntryF(world, s_winLamp[i].x, V.rain_vp);
+            }
         } else if (pool >= 0) {
-            atten *= pointShadowF(world, V.lights[i].pos.xyz, range, pool);   // pooled campfire cube
+            float vis = pointShadowF(world, V.lights[i].pos.xyz, range, pool);
+            if (vis > 0.0)
+                atten += 5.0 * windowEntryF(world, s_winLamp[i].x, V.rain_vp) * windowFalloff(dist, range);
+            atten *= vis;
+            // Only the directly visible part of the beam scatters in the air.
+            if (vis > 0.0) atten += 0.55 * windowColumnF(world, s_winLamp[i].y, V.rain_vp, V.sky_ambient.rgb + 0.25 * V.sun_color.rgb)
+                * windowFalloff(dist, range);
         } else {
             // Un-shadowed OMNI lamp → no leak through roof/floor (matches
             // light_shade.glsl): the top-down heightfield buries basement lamps.
@@ -549,8 +583,42 @@ float depthVis(vec3 wp)
     return (rc.w > vzScene + V.sun_dir.w - V.sky_ambient.w) ? 0.0 : 1.0;
 }
 
+vec4 blendHistory(vec4 cur, vec3 worldCenter)
+{
+    // ---- Temporal accumulation: reproject this froxel's world pos into the PREV
+    // frame's volume and EMA-blend (alpha = temporal.w). Converges the jittered
+    // samples into a clean, dense volume; rejected (off-screen / behind cam) → cur.
+    float alpha = V.temporal.w;
+    if (alpha > 0.0) {
+        vec4 pc = V.prevViewProj * vec4(worldCenter, 1.0);
+        if (pc.w > 0.0) {
+            vec2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
+            puv.y = 1.0 - puv.y;
+            float pvz = dot(worldCenter - V.prevCamPos.xyz, V.prevCamDir.xyz);   // prev view-space depth
+            float pw  = Froxel_SliceFromViewZ(max(pvz, 1e-3), V.prevCamPos.w, V.prevCamDir.w);
+            if (all(greaterThanEqual(vec3(puv, pw), vec3(0.0))) &&
+                all(lessThanEqual   (vec3(puv, pw), vec3(1.0)))) {
+                // Full EMA blend (no rejection): the moving-sun shadow crawl through
+                // foliage is exactly the noise temporal accumulation is meant to
+                // average into a stable shaft. Rejecting it (drop history on change)
+                // re-exposed the crawl = "trembling". Off-screen → reprojection bounds
+                // above already fall back to `cur`, so disocclusion can't ghost badly.
+                vec4 hist = textureLod(uHistory, vec3(puv, pw), 0.0);
+                cur = mix(cur, hist, alpha);
+            }
+        }
+    }
+    return cur;
+}
+
 void main()
 {
+    {
+        uint li = gl_LocalInvocationIndex;
+        if (li < 8u)
+            s_winLamp[li] = (int(li) < int(V.lightParams.x)) ? windowLampSide(V.lights[li].pos.xyz, V.rain_vp) : vec2(0.0);
+        barrier();
+    }
     ivec3 id = ivec3(gl_GlobalInvocationID);
     int dimX = int(V.gridParams.x), dimY = int(V.gridParams.y), dimZ = int(V.gridParams.z);
     if (id.x >= dimX || id.y >= dimY || id.z >= dimZ) return;
@@ -574,9 +642,6 @@ void main()
     float viewZC = Froxel_ViewZFromSlice((float(id.z) + 0.5) / float(dimZ), nearZ, logFN);
     vec3 worldCenter = V.camPos.xyz + (V.camDir.xyz + V.camRightT.xyz * ndcC.x + V.camTopT.xyz * ndcC.y) * viewZC;
 
-    // Sky visibility (0 under a roof, 1 open) drives BOTH the indoor density boost
-    // and the ambient occlusion — sampled once.
-    float skyv = skyVis(world);
 
     // Base extinction: base × exponential height falloff above the anchor.
     // This drives the TRANSMITTANCE (scene dimming) — kept at base so small rooms
@@ -721,13 +786,17 @@ void main()
     // and the transmittance keeps hissing. On the scattering side the same wisps read
     // as shape in the LIGHT, where a residual shimmer is far less visible — and the
     // transmittance stays smooth, which is what the composite multiplies the scene by.
+    // PERF: only the legacy mode (noise on thickness) changes the extinction, which
+    // the occluded-froxel early-out below still needs. The scattering-side noise
+    // (fog3.y = 1, the shipped mode) is evaluated after that early-out, together with
+    // skyVis: neither feeds the extinction, so a blocked froxel never pays for them.
     float noiseMul = 1.0;
-    if (V.noiseParams.x > 0.001) {
+    if (V.fog3.y < 0.5 && V.noiseParams.x > 0.001) {
         float t  = V.noiseParams.z * V.noiseParams.w;
         vec3  np = world * V.noiseParams.y + vec3(t, t * 0.4, t * 0.8);
         noiseMul = max(1.0 + V.noiseParams.x * (fbm3(np) - 0.5) * 2.0, 0.0);
+        extDust *= noiseMul; extMist *= noiseMul; extinction *= noiseMul; noiseMul = 1.0;   // legacy: noise on thickness
     }
-    if (V.fog3.y < 0.5) { extDust *= noiseMul; extMist *= noiseMul; extinction *= noiseMul; noiseMul = 1.0; }   // legacy: noise on thickness
 
     // V-0 — ALBEDO: the scattering coefficient finally has its own life. Until now
     // sigma_s was IDENTICALLY sigma_t (albedo == 1 everywhere, hardcoded), so "how
@@ -741,18 +810,47 @@ void main()
     // them — the thin dust can keep a razor forward lobe (a visible shaft) while the
     // mist bank scatters near-isotropically (a soft glowing body) in the same froxel.
     // Everything non-directional (ambient, lamps) sees only the total.
-    float sigmaSDust = extDust * V.fog3.x * noiseMul;
-    float sigmaSMist = extMist * V.fog3.x * noiseMul;
-    float sigmaS     = sigmaSDust + sigmaSMist;
     // Indoor density boost (fog2.z, ×(1+indoor) under a roof) makes the thin diffuse
     // AMBIENT haze visible across a short interior sightline. It is applied ONLY to
     // the ambient term: the SUN BEAM and LOCAL LIGHTS are strong DIRECTIONAL sources,
     // and boosting THEM ×(1+indoor) indoors accumulated over the Z-march into a WHITE
     // BLOWOUT (the campfire column / a god-ray through a doorway). Those use the BASE
     // extinction so bright sources stay bounded; the ambient haze keeps the interior
-    // atmosphere. NOTE outdoors skyv=1 → boost=0 → ambDens==extinction → this is
-    // byte-identical to the old outdoor look (only interiors change).
-    float ambDens = sigmaS * (1.0 + V.fog2.z * (1.0 - skyv));
+    // atmosphere. Outdoors skyv=1 removes the indoor boost.
+    // visJ (the jittered sample's test) is only read by the lit path: taken after
+    // the early-out below, so a blocked froxel pays for one depthVis, not two.
+    float visJ = 1.0, visC = 1.0;
+    if (V.sun_dir.w > 0.0)
+        visC = depthVis(worldCenter);
+    // A blocked centre stores black after temporal accumulation. Keep the
+    // exact extinction (including smoke and reprojected history), but skip
+    // shadow maps, GI, light loops and phase functions for this froxel.
+    if (visC == 0.0 && V.sun_color.w < 2.5 && V.terra.w <= 1.5 && V.smokeParams.y <= 0.5) {
+        if (V.smokeParams.x > 0.0) {
+            vec3 coord = vec3(uv, (float(id.z) + 0.5 + V.temporal.z) / float(dimZ));
+            float smokeDens = textureLod(uSmokeMedia, coord, 0.0).a * V.smokeParams.x;
+            if (smokeDens > 1e-5) extinction += smokeDens;
+        }
+        float a = blendHistory(vec4(0.0, 0.0, 0.0, extinction), worldCenter).a;
+        imageStore(uScatter, id, vec4(0.0, 0.0, 0.0, isnan(a) ? 0.0 : clamp(a, 0.0, 16384.0)));
+        return;
+    }
+
+    // Sky visibility (0 under a roof, 1 open) drives BOTH the indoor density boost
+    // and the ambient occlusion — sampled once, and only for froxels that get lit.
+    float skyv = skyVis(world);
+    if (V.sun_dir.w > 0.0)
+        visJ = depthVis(world);
+    if (V.fog3.y >= 0.5 && V.noiseParams.x > 0.001) {
+        float t  = V.noiseParams.z * V.noiseParams.w;
+        vec3  np = world * V.noiseParams.y + vec3(t, t * 0.4, t * 0.8);
+        noiseMul = max(1.0 + V.noiseParams.x * (fbm3(np) - 0.5) * 2.0, 0.0);
+    }
+    float sigmaSDust = extDust * V.fog3.x * noiseMul;
+    float sigmaSMist = extMist * V.fog3.x * noiseMul;
+    float sigmaS     = sigmaSDust + sigmaSMist;
+
+    float ambDensityScale = 1.0 + V.fog2.z * (1.0 - skyv);
 
     // Sun in-scatter (cascade-occluded → the beam stops at walls/roof, passing
     // only through openings like windows) + sky ambient (occluded by sky visibility
@@ -760,7 +858,7 @@ void main()
     vec3  viewDir = normalize(ray);
     vec3  toSun   = normalize(-V.sun_dir.xyz);
     float cosT    = dot(viewDir, toSun);
-    float occ     = sunShadow(world);
+    float occ     = sunShadow(world, skyv);
     // Grass canopy. Composed with min(), NOT a product: inside the ~48 m band where
     // grass is also in the shadow atlas these two describe the SAME occluder, and
     // multiplying would double-darken exactly where the player stands. Taking the
@@ -843,10 +941,33 @@ void main()
     // Sun beam + local lights at BASE extinction (no indoor ×boost → no blowout);
     // the ambient haze at the indoor-boosted density (the visible interior glow).
     // Local lights carry their OWN boost (r_vol_lights) so lamps can be dialed.
-    vec3  localL     = localLights(world, viewDir);
+    // The depth mask discards the current lighting, but extinction and
+    // history still matter. Debug views can select the unmasked local term.
+    vec3 localL = vec3(0.0);
+    if ((visJ > 0.0 && visC > 0.0) || V.sun_color.w >= 2.5 || V.fog4.w > 0.0)
+        localL = localLights(world, viewDir);
     // Kept as named terms so r_vol_term can isolate them (see the selector below).
-    vec3  termSun    = (sunScatter * sigmaSDust + sunScatterMist * sigmaSMist) * V.fog2.x;
-    vec3  termAmb    = ambient    * V.fog2.x * ambDens;
+    // Outdoor dust: do not stack the full shaft and volume boosts across
+    // the entire sky. Keep the forward lobe visible when looking into the sun.
+    // Use incident light, not shadow visibility, so crossing a shadow does
+    // not abruptly change the gain. Mist and local lights stay independent.
+    float daylight = smoothstep(0.03, 0.45, dot(V.sun_color.rgb, vec3(0.2126, 0.7152, 0.0722)));
+    // At the default gains (3 for volume, 6 for shafts) bring the wide
+    // dust lobe down from 18 to about 1.5. Keep both sliders proportional.
+    float forwardLobe = smoothstep(0.78, 0.99, cosT);
+    float dustGain = V.fog2.x * mix(1.0, 0.28, daylight);
+    float shaftGain = mix(1.0, mix(0.30, 0.58, forwardLobe), daylight);
+    vec3 termSun = sunScatter * (sigmaSDust * dustGain * shaftGain)
+                 + sunScatterMist * (sigmaSMist * V.fog2.x);
+    // A broad dust lobe makes side-lit shafts visible across a short room.
+    // Use only direct visibility, never the VSM fallback or the softened
+    // multiple-scatter shadow. Respect both volume and shaft controls.
+    if (g_occSrc != 2 && skyv < 1.0 && occ > 0.0 && daylight > 0.0 && sigmaSDust > 0.0) {
+        float aperture = daylight * (1.0 - skyv) * occ * windowRoof(world, V.rain_vp);
+        termSun += V.sun_color.rgb * (0.16 * aperture * sigmaSDust * V.fog2.x * V.fog2.w);
+    }
+    vec3 termAmb = ambient * (sigmaSDust * dustGain + sigmaSMist * V.fog2.x)
+                 * ambDensityScale;
     vec3  termLocal  = localL * sigmaS;
     vec3  termAtmo   = vec3(0.0);
     vec3  inscatter  = termSun + termAmb + termLocal;
@@ -868,7 +989,7 @@ void main()
         // multiplying a blue-tinted term — hanging aerial perspective on the mist
         // would paint a valley fog bank blue with distance. With r_vol_mist 0 the
         // dust density IS the old total, so this is unchanged for the single layer.
-        termAtmo   = atmoScatter * V.fog2.x * sigmaSDust;
+        termAtmo   = atmoScatter * dustGain * sigmaSDust;
         inscatter += termAtmo;
     }
 
@@ -932,11 +1053,6 @@ void main()
     //      fraction of its air — supersampling-correct partial coverage.
     //  (2) the blended history at the CENTRE: a froxel fully hidden behind geometry
     //      goes dark immediately (no multi-frame EMA fade-out of an old glow).
-    float visJ = 1.0, visC = 1.0;
-    if (V.sun_dir.w > 0.0) {
-        visJ = depthVis(world);
-        visC = depthVis(worldCenter);
-    }
     inscatter *= visJ;
 
     // ---- Leak forensics (sun_color.w = r_vol_debug; tonemap shows the RAW volume):
@@ -977,29 +1093,7 @@ void main()
     }
     vec4 cur = vec4(inscatter, extinction);
 
-    // ---- Temporal accumulation: reproject this froxel's world pos into the PREV
-    // frame's volume and EMA-blend (alpha = temporal.w). Converges the jittered
-    // samples into a clean, dense volume; rejected (off-screen / behind cam) → cur.
-    float alpha = V.temporal.w;
-    if (alpha > 0.0) {
-        vec4 pc = V.prevViewProj * vec4(worldCenter, 1.0);
-        if (pc.w > 0.0) {
-            vec2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
-            puv.y = 1.0 - puv.y;
-            float pvz = dot(worldCenter - V.prevCamPos.xyz, V.prevCamDir.xyz);   // prev view-space depth
-            float pw  = Froxel_SliceFromViewZ(max(pvz, 1e-3), V.prevCamPos.w, V.prevCamDir.w);
-            if (all(greaterThanEqual(vec3(puv, pw), vec3(0.0))) &&
-                all(lessThanEqual   (vec3(puv, pw), vec3(1.0)))) {
-                // Full EMA blend (no rejection): the moving-sun shadow crawl through
-                // foliage is exactly the noise temporal accumulation is meant to
-                // average into a stable shaft. Rejecting it (drop history on change)
-                // re-exposed the crawl = "trembling". Off-screen → reprojection bounds
-                // above already fall back to `cur`, so disocclusion can't ghost badly.
-                vec4 hist = textureLod(uHistory, vec3(puv, pw), 0.0);
-                cur = mix(cur, hist, alpha);
-            }
-        }
-    }
+    cur = blendHistory(cur, worldCenter);
 
     // Centre-rejection applied AFTER the history blend: the stored history goes dark
     // there immediately (no multi-frame EMA fade-out of a through-wall glow).

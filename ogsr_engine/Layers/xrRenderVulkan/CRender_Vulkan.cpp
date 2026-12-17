@@ -44,6 +44,7 @@ extern int ps_r_particles_mt;   // r_particles_mt — CPU particle sim on the TT
 extern int ps_r_particles_core; // r_particles_core -- which core's worker runs the particle sim beside the main thread
 namespace VK { namespace PartStats { void Take(u64& steps, u64& rays, string512& top); } }   // vk_ParticleEffectDef.cpp
 extern int ps_r_dlss_sl;        // r_dlss_sl — route the SR evaluate through Streamline (FG prerequisite)
+extern int ps_r_ssao_debug;
 extern int ps_r_dlss_rr;        // r_dlss_rr — Ray Reconstruction; overrides Super Resolution in the same slot
 extern int ps_r_dlss_nr;        // r_dlss_nr — Neural Rendering; overrides BOTH of the above in the same slot
 extern u32 ps_r_dlss_nr_featid; // r_dlss_nr_featid — the NGX feature ID being tried (no public constant exists)
@@ -57,7 +58,9 @@ extern float ps_r_render_scale; // r_render_scale — internal resolution / disp
 #include "vk_pipeline_cache.h"  // PrewarmPending — the precache countdown asks whether the warm-up still needs frames
 #include "vk_framegraph.h"      // VK::g_FrameGraph — frame-wide resource-state tracker
 #include "vk_async.h"           // VK::Async — async compute (cross-queue) foundation
+extern int ps_r_profiler;
 #include "vk_profiler.h"        // VK::Prof — GPU/CPU zones, debug labels, VRAM
+#include "vk_shot_png.h"
 #include "vk_imgui.h"           // VK::ImGuiVK — profiler overlay (r_profiler 2)
 #include "vk_DetailManager.h"   // VK::CDetailManager — grass render entry
 #include "vk_TreeManager.h"     // VK::CTreeManager — tree render entry
@@ -141,6 +144,8 @@ constexpr VkClearColorValue kBackgroundClear{ {0.0f, 0.0f, 0.0f, 1.0f} };
 // Set by CRender::Screenshot, consumed (and cleared) by CRender::End once the
 // frame has finished rendering but before vkQueuePresent.
 xr_string g_PendingScreenshotPath;
+unsigned g_MenuShotDelay = 0; // render frames after closing the pause UI
+bool g_UserShot = false;
 std::mutex g_ShotMx;   // guards g_PendingScreenshotPath: queued from the main thread, consumed by the render thread (two-slot pipeline)
 } // namespace
 
@@ -152,10 +157,11 @@ struct PendingShot {
     VmaAllocationInfo info{};
     u32            width{}, height{};
     xr_string      path;
+    bool user = false;
 };
 static PendingShot g_pendingShot{};
 
-static void ScreenshotRecord(VkCommandBuffer cmd, VkImage src, VkExtent2D extent, const xr_string& path)
+static void ScreenshotRecord(VkCommandBuffer cmd, VkImage src, VkExtent2D extent, const xr_string& path, bool user)
 {
     if (g_pendingShot.buf) {
         // Previous shot wasn't drained yet — skip this one.
@@ -177,6 +183,7 @@ static void ScreenshotRecord(VkCommandBuffer cmd, VkImage src, VkExtent2D extent
     if (VK::Vram::CreateBuffer(VulkanHW.m_Allocator, &bci, &aci,
                         &g_pendingShot.buf, &g_pendingShot.alloc, &g_pendingShot.info) != VK_SUCCESS) {
         Msg("![VK Screenshot] staging buffer alloc failed");
+        if (user) VK::ImGuiVK::ShotResult(nullptr);
         g_pendingShot = {};
         return;
     }
@@ -225,14 +232,53 @@ static void ScreenshotRecord(VkCommandBuffer cmd, VkImage src, VkExtent2D extent
     g_pendingShot.width  = width;
     g_pendingShot.height = height;
     g_pendingShot.path   = path;
+    g_pendingShot.user = user;
 }
 
 // Drained next frame after the GPU has definitely flushed the CopyImageToBuffer.
+#ifdef _WIN32
+// Keep one encoder in flight. Only the render thread publishes the result.
+// During device shutdown the worker must finish before the engine allocator goes away.
+static std::future<bool> shotWorker;
+static std::string workerPath;
+static void FinishUserShot(bool wait)
+{
+    if (!shotWorker.valid()) return;
+    if (!wait && shotWorker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    bool ok = false;
+    try { ok = shotWorker.get(); } catch (...) {}
+    VK::ImGuiVK::ShotResult(ok ? workerPath.c_str() : nullptr);
+    Msg("[VK Screenshot] %s %s", ok ? "saved" : "FAILED", workerPath.c_str());
+}
+void VK_FlushUserShot() { FinishUserShot(true); }
+#endif
+
 static void ScreenshotDrain()
 {
     if (!g_pendingShot.buf) return;
 
     const u8* mapped = (const u8*)g_pendingShot.info.pMappedData;
+#ifdef _WIN32
+    if (g_pendingShot.user) {
+        FinishUserShot(true);
+        const u32 w = g_pendingShot.width, h = g_pendingShot.height;
+        workerPath = g_pendingShot.path.c_str();
+        if (mapped && vmaInvalidateAllocation(VulkanHW.m_Allocator, g_pendingShot.alloc, 0, VK_WHOLE_SIZE) == VK_SUCCESS) {
+            try {
+                std::vector<u8> pixels(mapped, mapped + size_t(w)*h*4);
+                shotWorker = std::async(std::launch::async, [path=workerPath, pixels=std::move(pixels), w, h] {
+                    return UserShot::save(path.c_str(),pixels.data(),w,h);
+                });
+            } catch (...) {
+                Msg("![VK Screenshot] could not start PNG encoder");
+            }
+        }
+        if (!shotWorker.valid()) {
+            Msg("![VK Screenshot] FAILED %s", workerPath.c_str());
+            VK::ImGuiVK::ShotResult(nullptr);
+        }
+    } else
+#endif
     if (mapped) {
         FILE* f = nullptr;
         fopen_s(&f, g_pendingShot.path.c_str(), "wb");
@@ -2271,6 +2317,7 @@ void CRender::Render_Record()
     // stays at render res and still feeds the avg-luminance mip chain + bloom. DLAA
     // (r_dlss_quality 0) takes the same path with render==display. Gated r_dlss
     // (default 0) → the normal path is untouched.
+    bool puddlesResolved = false;
     if (VK::Dlss::Enabled() && VK::MotionVec::Enabled())
     {
         const u32   idx  = g_FrameCtx.imageIndex;
@@ -2311,7 +2358,7 @@ void CRender::Render_Record()
         }
         // Say it once when the user asked for RR and cannot have it, instead of
         // silently running SR and letting them conclude RR "does nothing".
-        if (ps_r_dlss_rr && !useRR && !useNR) {
+        if (!ps_r_ssao_debug && (ps_r_dlss_rr == 1 || VK::RRGuide::Wanted()) && !useRR && !useNR) {
             static bool s_saidNoRR = false;
             if (!s_saidNoRR) {
                 s_saidNoRR = true;
@@ -2358,6 +2405,13 @@ void CRender::Render_Record()
             // MV already sits in SHADER_READ from its producing pass.
             const VkImageLayout inLayout = useSL ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                                                  : VK_IMAGE_LAYOUT_GENERAL;
+            // Nested GPU timestamps split the input pass from the NGX dispatch.
+            // The guide MRT writes themselves belong to the earlier world passes.
+            const bool profileRR = useRR && ps_r_profiler >= 2;
+            const int zw = profileRR ? VK::Prof::ZoneBegin(cmd, "DLSS/Puddles") : -1;
+            const bool wetInput = useRR && VK::PrepareRRPuddles(g_FrameCtx, scImg, scView);
+            if (profileRR) VK::Prof::ZoneEnd(cmd, zw);
+            const int zi = profileRR ? VK::Prof::ZoneBegin(cmd, "DLSS/Inputs") : -1;
             VK::ImageBarrier(cmd, scImg, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, inLayout);
             VK::ImageBarrier(cmd, Swapchain.m_DepthImage, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                          inLayout, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -2367,6 +2421,7 @@ void CRender::Render_Record()
             // the caller owns their transitions, NGX gets them in GENERAL, and they
             // go back to COLOR_ATTACHMENT (their frame-wide layout) after.
             if (useRR) VK::RRGuide::ToGeneral(cmd);
+            if (profileRR) VK::Prof::ZoneEnd(cmd, zi);
 
             // Stage B (r_dlss_sl): route the SR evaluate through Streamline's sl.dlss
             // instead of raw NGX — same inputs/output/barriers, prerequisite for FG.
@@ -2415,6 +2470,7 @@ void CRender::Render_Record()
                     VK::Dlss::Img gd{ VK::RRGuide::DiffAlbView(), VK::RRGuide::DiffAlbImage(), VK::RRGuide::DiffAlbFormat() };
                     VK::Dlss::Img gs{ VK::RRGuide::SpecAlbView(), VK::RRGuide::SpecAlbImage(), VK::RRGuide::SpecAlbFormat() };
                     evalOk = VK::Dlss::EvaluateRR(cmd, c, d, m, gn, gd, gs, rext.width, rext.height, histReset);
+                    puddlesResolved = wetInput && evalOk;
                 } else {
                     evalOk = VK::Dlss::Evaluate(cmd, c, d, m, rext.width, rext.height, histReset);
                 }
@@ -2555,7 +2611,7 @@ void CRender::Render_Record()
     }
     {
         const int z = VK::Prof::ZoneBegin(g_FrameCtx.cmd, "Tonemap");
-        VK::Pass_TonemapComposite(g_FrameCtx);
+        VK::Pass_TonemapComposite(g_FrameCtx, puddlesResolved);
         VK::Prof::ZoneEnd(g_FrameCtx.cmd, z);
     }
 
@@ -2597,15 +2653,30 @@ void CRender::ScreenshotImpl(ScreenshotMode /*mode*/, LPCSTR name)
     if (name && name[0]) {
         xr_strcpy(fname, name);
     } else {
-        // Timestamped under $screenshots$/ss_<user>_<timestamp>.tga
+#ifdef _WIN32
+        SYSTEMTIME t; GetLocalTime(&t);
+        string_path leaf;
+        xr_sprintf(leaf,"OGSR_%04u-%02u-%02u_%02u-%02u-%02u_%03u.png",
+                   t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,t.wMilliseconds);
+#else
         SYSTEMTIME t; GetLocalTime(&t);
         string_path leaf;
         xr_sprintf(leaf, "ss_%s_%02d-%02d-%02d_%02d-%02d-%02d.tga",
                    Core.UserName, t.wDay, t.wMonth, t.wYear % 100, t.wHour, t.wMinute, t.wSecond);
+#endif
         FS.update_path(fname, "$screenshots$", leaf);
     }
-    { std::lock_guard<std::mutex> g(g_ShotMx); g_PendingScreenshotPath = fname; }
+    { std::lock_guard<std::mutex> g(g_ShotMx);
+        g_PendingScreenshotPath = fname;
+        g_UserShot = !name || !name[0];
+    }
     Msg("[VK Screenshot] queued: %s", fname);
+}
+
+void VK_RequestMenuShot()
+{
+    std::lock_guard<std::mutex> g(g_ShotMx);
+    g_MenuShotDelay = 3;
 }
 
 // ----- Render mode ----------------------------------------------------------
@@ -3121,7 +3192,7 @@ void CRender::Begin_Render()
                                  renderExtent.width, renderExtent.height);
         extentOwner = "FSR quality";
     }
-    else if (ps_r_render_scale < 0.999f) {
+    else if (ps_r_render_scale < 0.999f && !VK::RRGuide::Wanted()) {
         // ⭐r_render_scale — the same render<display path DLSS drives, offered as
         // a plain knob for the machines DLSS cannot serve (and for anyone who
         // wants it off). No new machinery: every scene pass already sizes itself
@@ -3334,30 +3405,6 @@ void CRender::End()
     // rectangle as the UI pass (laid out in Device px, scaled to the output like the UI).
     VK::ImGuiVK::DrawGame(g_FrameInFlight.cmd, Swapchain.m_ImageViews[g_FrameInFlight.imageIndex], VK::OutputExtent());
 
-    // Profiler overlay (r_profiler 2) — drawn on top of the finished frame while
-    // the swapchain image is still COLOR_ATTACHMENT, before the PRESENT barrier.
-    {
-        const int zOv = VK::Prof::ZoneBegin(g_FrameInFlight.cmd, "ImGuiOverlay");
-        VK::ImGuiVK::DrawOverlay(g_FrameInFlight.cmd,
-                                 Swapchain.m_ImageViews[g_FrameInFlight.imageIndex],
-                                 Swapchain.m_Extent, RV().fTimeDeltaReal);
-        VK::Prof::ZoneEnd(g_FrameInFlight.cmd, zOv);
-    }
-
-    VkImage image = Swapchain.m_Images[g_FrameInFlight.imageIndex];
-
-    // Bring the image home to PRESENT exactly once. This used to assert a fixed
-    // COLOR_ATTACHMENT source ("in COLOR_ATTACHMENT since Begin") — which is only
-    // true on frames where the tonemap or the UI actually touched it; a frame that
-    // drew neither transitioned FROM a layout the image was never in. Asking the
-    // registry instead makes the source whatever it really is, and correctly emits
-    // NOTHING when the image is already in PRESENT_SRC (untouched frame).
-    // ScreenshotRecord below round-trips PRESENT↔TRANSFER_SRC on its own.
-    VK::g_FrameGraph.Track(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED)
-        .Require(g_FrameInFlight.cmd, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                 VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
-    Swapchain.m_bRenderedThisFrame = false;
-
     // UNATTENDED CAPTURE (XROS_AUTO_SHOT). A scripted run has no keyboard, so
     // the only way it could ever look at what it built was the console channel —
     // and when that channel is unavailable the run is blind. This is the same
@@ -3460,9 +3507,45 @@ void CRender::End()
     // F12 / `screenshot` console cmd → record CopyImageToBuffer into this
     // frame's cmd buffer.
     xr_string shotPath;
-    { std::lock_guard<std::mutex> g(g_ShotMx); shotPath.swap(g_PendingScreenshotPath); }
+    bool userShot = false, menuShot = false;
+    {
+        std::lock_guard<std::mutex> g(g_ShotMx);
+        if (g_MenuShotDelay && g_PendingScreenshotPath.empty()) menuShot = (--g_MenuShotDelay == 0);
+        shotPath.swap(g_PendingScreenshotPath);
+        userShot = g_UserShot;
+        g_UserShot = false;
+    }
+    if (menuShot) ScreenshotImpl(IRender_interface::SM_NORMAL, nullptr);
     const bool recordScreenshot = !shotPath.empty();
-    if (recordScreenshot) ScreenshotRecord(g_FrameInFlight.cmd, image, Swapchain.m_Extent, shotPath);
+
+#ifdef _WIN32
+    FinishUserShot(false);
+#endif
+    // Profiler overlay (r_profiler 2) — drawn on top of the finished frame while
+    // the swapchain image is still COLOR_ATTACHMENT, before the PRESENT barrier.
+    {
+        const int zOv = VK::Prof::ZoneBegin(g_FrameInFlight.cmd, "ImGuiOverlay");
+        VK::ImGuiVK::DrawOverlay(g_FrameInFlight.cmd,
+                                 Swapchain.m_ImageViews[g_FrameInFlight.imageIndex],
+                                 Swapchain.m_Extent, RV().fTimeDeltaReal, recordScreenshot);
+        VK::Prof::ZoneEnd(g_FrameInFlight.cmd, zOv);
+    }
+
+    VkImage image = Swapchain.m_Images[g_FrameInFlight.imageIndex];
+
+    // Bring the image home to PRESENT exactly once. This used to assert a fixed
+    // COLOR_ATTACHMENT source ("in COLOR_ATTACHMENT since Begin") — which is only
+    // true on frames where the tonemap or the UI actually touched it; a frame that
+    // drew neither transitioned FROM a layout the image was never in. Asking the
+    // registry instead makes the source whatever it really is, and correctly emits
+    // NOTHING when the image is already in PRESENT_SRC (untouched frame).
+    // ScreenshotRecord below round-trips PRESENT↔TRANSFER_SRC on its own.
+    VK::g_FrameGraph.Track(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED)
+        .Require(g_FrameInFlight.cmd, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                 VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
+    Swapchain.m_bRenderedThisFrame = false;
+
+    if (recordScreenshot) ScreenshotRecord(g_FrameInFlight.cmd, image, Swapchain.m_Extent, shotPath, userShot);
 
     VK::Prof::FrameEnd(g_FrameInFlight.cmd);   // nfs13: here, so the UI zones above are this frame's
 #ifdef __SWITCH__

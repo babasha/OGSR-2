@@ -57,7 +57,7 @@ void main()
         // ⚠From uRaw, not uResolved: the resolved alpha now carries view depth
         // (the upsample needs it). The raw buffer is where the hit distance was
         // measured anyway, so this view got MORE honest, not less.
-        const float d = texture(uRaw, uv).a / max(pc.params.w, 0.01);
+        const float d = abs(texelFetch(uRaw, ivec2(uv * vec2(textureSize(uRaw, 0))), 0).a) / max(pc.params.w, 0.01);
         // near -> red, mid -> green, far/sky -> blue
         const vec3 c = clamp(vec3(1.0 - d * 2.0,
                                   1.0 - abs(d - 0.5) * 2.0,

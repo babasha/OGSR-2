@@ -5,12 +5,9 @@
 // use only (per the X-Ray Engine license); redistribution in source or binary
 // form must keep this notice and credit the author in-game (credits or splash).
 
-// xrRenderVulkan — GTAO screen-space ambient occlusion (R4 gtao.h port).
-//
-// Runs INSIDE Pass_World, between the depth prepass and the color pass: the
-// prepass depth (statics + alpha-tested statics) is the only input, so AO is
-// ready before any forward shading samples it. Half-res R8 target: GTAO
-// (ssao.frag) → depth-aware 3×3 blur (ssao_blur.frag).
+// Half-resolution AO and SSIL between the depth prepass and forward shading.
+// AO comes from GTAO, RTAO or their minimum. SSIL gathers previous lit colour
+// independently. The resolve pass shares reprojection between both outputs.
 //
 // Consumers reach the result through the shared EnvLight set (binding 8) — the
 // world/skinned fragments multiply their hemisphere+ambient terms by it, which
@@ -37,10 +34,22 @@ ProjTerms DeriveProjTerms(const Fmatrix& viewProj);
 
 namespace SSAOPass {
 
+struct SSAOPush {
+    float camDir[4];
+    float camRightT[4];   // xyz = right * tan(fovX/2), w = tan(fovX/2)
+    float camTopT[4];     // xyz = top   * tan(fovY/2), w = tan(fovY/2)
+    float zp[4];          // proj _33, proj _43, radius, samples/side
+    float res[4];         // AO size xy, 1/AO size zw
+    float dbg[4];         // x = r_ssao_debug mode (2 = depth, 3 = normal); y = SSIL on; z = SSIL firefly clamp; w = SSIL strength
+    float temporal[4];    // x = EMA α (0 = off); y = per-frame jitter phase [0,1); z = MV valid; w = history valid
+    float filter[4];      // x = RT filter, y = SSIL alpha, z = skip GTAO, w = IL history valid
+};
+static_assert(sizeof(SSAOPush) == 128, "must match ssao.frag / ssao_blur.frag PC blocks");
+
 bool Init();      // pipelines/sets; call after the SPIRV loader exists (vk_RenderDeviceRender)
 void Destroy();
 
-// True when the pass will actually run (init OK + quality > 0). Pass_World
+// True when the pass will actually run (init OK and AO or SSIL enabled). Pass_World
 // uses this to decide whether to flip depth to SHADER_READ around Execute.
 bool Enabled();
 
@@ -58,7 +67,7 @@ bool ResourcesWanted();
 // Execute will render into this frame (not one a resize is about to destroy).
 bool EnsureTargets(VkExtent2D sceneExtent);
 
-// Record GTAO + blur. Depth must already be SHADER_READ_ONLY; leaves the AO
+// Record AO, indirect light and temporal resolve. Depth must already be SHADER_READ_ONLY; leaves the AO
 // result in SHADER_READ_ONLY for the color pass that follows.
 void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent);
 
@@ -67,13 +76,11 @@ VkSampler   GetSampler();      // linear/clamp — receivers bilinearly upsample
 u32         Generation();      // bumps when the RTs are (re)created — rebind triggers
 float       Strength();        // ao_params.z for the Lighting UBO (0 disables in-shader)
 
-// SSIL — one-bounce indirect light, gathered in the SAME GTAO horizon march (MRT
-// target 1) from the previous frame's lit colour. The tonemap composite adds it
-// (binding 5). VK_NULL_HANDLE until the first Execute with r_ssil on.
+// Independent indirect light (MRT target 1), null when SSIL is disabled.
 VkImageView GetILResultView();
 
 // Capture THIS frame's lit scene (half-res, linear HDR) into the history buffer
-// the NEXT frame's GTAO samples for IL. Blits `srcImage` (the composited HDR
+// the NEXT frame samples for IL. Blits `srcImage` (the composited HDR
 // scene, SHADER_READ) down to the half-res prev-colour target. Called from the
 // tonemap pass after the scene is complete. No-op when nothing wants the history.
 void CapturePrevColor(VkCommandBuffer cmd, VkImage srcImage, VkExtent2D srcExtent);

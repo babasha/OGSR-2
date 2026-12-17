@@ -1,4 +1,8 @@
 #version 450
+#ifdef WORLD_BINDLESS
+#define WORLD_BINDLESS_VS
+#include "world_bindless.glsl"
+#endif
 // xrRenderVulkan — NORMAL G-buffer caster for STATIC level geometry.
 //
 // Hands GTAO the SAME vertex normal the colour pass shades with
@@ -21,7 +25,7 @@
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec4 inNormal;     // D3DCOLOR @ 12 (BGRA in memory)
 #ifdef NORMAL_AT
-layout(location = 2) in vec2 inUV_short_raw;   // SHORT2 SSCALED @ tcOffset (24/28)
+layout(location = 2) in vec4 inUV_short_raw;   // base UV and optional lightmap UV
 #ifndef XR_SHORT_ATTR_DECLARED
 #define XR_SHORT_ATTR_DECLARED
 layout(constant_id = 200) const float XR_SHORT_ATTR = 1.0; // 32767 where SSCALED is missing and SHORT2 comes as SNORM (vk_gfx_pipeline.cpp)
@@ -39,6 +43,7 @@ layout(push_constant) uniform PC {
 layout(location = 0) out vec3 vNormal;
 #ifdef NORMAL_AT
 layout(location = 1) out vec2 vUV;
+layout(location = 3) out vec2 vLmapUV;
 #endif
 // The baked sky access (hemi) rides in the SAME attribute's alpha — the byte
 // this pass has fetched all along and threw away. Exported so the gather can
@@ -70,6 +75,10 @@ void main()
     // No sub-pixel du/dv here — shadow_depth_at.vert does not use it either, and
     // matching IT is what keeps the punched-out coverage identical to the depth
     // the LEQUAL test runs against.
-    vUV = inUV_short * vec2(pc.mi.w, pc.mj.w);
+#ifdef WORLD_BINDLESS
+    vMatId = worldEntryMat[uint(gl_InstanceIndex) & 0xFFFFFu];
+#endif
+    vUV = inUV_short.xy * vec2(pc.mi.w, pc.mj.w);
+    vLmapUV = inUV_short.zw * (1.0 / 32768.0);
 #endif
 }

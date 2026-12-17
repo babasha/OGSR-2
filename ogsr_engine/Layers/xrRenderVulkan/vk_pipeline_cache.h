@@ -18,6 +18,7 @@
 #include "vk_authorship.h"   // build-identity tokens folded into the key hash below
 
 namespace VK {
+struct WorldMaterial;
 namespace PipelineCache {
 
 // World uber-FS variant bits (Inc 1). Baked as specialization constants so the
@@ -260,14 +261,16 @@ VkPipeline       GetDepthATPipeline(u32 stride, u32 tcOffset, bool mv = false);
 // with instead of a depth-derivative guess. Position @0 + packed normal @12 are
 // at fixed offsets in every level static layout, so the solid variant keys on
 // stride alone; the AT variant adds the base UV (keyed like GetDepthATPipeline)
-// and the material set so grates punch out.
+// and the material set for cutouts and per-texel baked sky access.
 // Push (both): { mat4 mvp; vec4 mi; vec4 mj; vec4 misc } — 112 B. mi/mj carry
 // the dynamic-prop model rows (.w = uvScale), misc.x = alphaRef, misc.y = "the
 // rows are real". VK_NULL_HANDLE when world_normal*.spv are missing.
 VkPipelineLayout GetNormalLayout();
 VkPipeline       GetNormalPipeline(u32 stride);
+bool             HasNormalLightmap(const WorldMaterial* mat, u32 stride, u32 tcOffset);
 VkPipelineLayout GetNormalATLayout();
-VkPipeline       GetNormalATPipeline(u32 stride, u32 tcOffset);
+VkPipelineLayout GetNormalBindlessLayout();
+VkPipeline       GetNormalATPipeline(u32 stride, u32 tcOffset, bool bindless = false);
 
 // Push block of both statics-normal pipelines (mirrors world_normal.vert).
 struct NormalPush
@@ -275,7 +278,7 @@ struct NormalPush
     Fmatrix mvp;
     float   mi[4];     // xyz = model row i, w = uvScale.x
     float   mj[4];     // xyz = model row j, w = uvScale.y
-    float   misc[4];   // x = alphaRef, y = model rows are real, zw = pad
+    float   misc[4];   // x = alphaRef, y = model rows are real, z = sample lightmap
 };
 static_assert(sizeof(NormalPush) == 112, "must match world_normal.vert/.frag PC block");
 

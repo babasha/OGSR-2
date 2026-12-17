@@ -60,7 +60,10 @@ namespace VK { class RenderingBuilder; class GfxPipelineBuilder; }
 
 namespace VK { namespace RRGuide {
 
-// r_dlss_rr != 0 — the cvar alone. Decides whether the targets get built at all;
+// Gameplay policy before any diagnostic override. Does not require allocated guides.
+bool Requested();
+
+// RR policy and device support. Decides whether the targets get built at all;
 // with RR off they do not exist and no pass pays for them.
 bool Wanted();
 
