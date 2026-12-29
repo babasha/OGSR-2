@@ -22,6 +22,7 @@
 #include "vk_barriers.h"
 #include "vk_texture_stream.h"   // VK::TextureStreamer::Frame — per-frame streaming tick
 #include "vk_vram_stats.h"       // VK::Vram::DumpVmaJson — DLSS-rescue post-mortem
+#include "vk_bad_value.h"        // VK::BadValue — GPU NaN / Inf / firefly detector
 #include "vk_cluster_stream.h"   // VK::ClusterStream — cluster-IB page streaming (Stage B)
 #include "vk_world_material.h"   // WorldMaterialCache::FrameTick — retired-set recycling
 #include "vk_UIPipeline.h"
@@ -29,6 +30,7 @@
 #include "vk_render_queue.h"   // g_RenderQueue (its glass/water lists are reset in Calculate)
 #include "vk_pass_sky.h"
 #include "vk_pass_snow.h"
+#include "vk_pass_ssao.h"
 #include "vk_scene_color.h"     // HDR scene target (passes render here, then tonemap)
 #include "vk_shaders.h"         // g_ShaderManager (SPIRV loader) — editor overlay lines (Spike 2)
 #include "vk_gfx_pipeline.h"    // VK::GfxPipelineBuilder
@@ -36,6 +38,8 @@
 #include "vk_motionvec.h"       // screen-space motion vectors + r_mv_debug overlay
 #include "vk_dlss.h"            // VK::Dlss — DLSS Super Resolution (DLAA) upscale before tonemap
 #include "vk_fsr.h"                     // VK::Fsr - FidelityFX Super Resolution 3.1.4 (the AMD/Intel/older-NVIDIA seat)
+#include "vk_fsr1.h"                    // VK::Fsr1 - the spatial upscaler (EASU + RCAS)
+void vk_upscaler_publish();             // vk_console_min.cpp - what the options screen may show about the upscaler
 #include "vk_rr_guides.h"       // VK::RRGuide — albedo/normal/roughness G-buffer for Ray Reconstruction
 #include "vk_sl.h"              // VK::SL — Streamline (Stage B: SR evaluate via sl.dlss, r_dlss_sl)
 
@@ -54,6 +58,7 @@ extern int ps_r_grass;
 extern int ps_r_trees;
 extern float ps_r_render_scale; // r_render_scale — internal resolution / display resolution when DLSS is not upscaling
 #include "vk_pass_tonemap.h"    // Pass_TonemapComposite — HDR → swapchain
+#include "vk_pass_bloom.h"      // VK::BloomPass — BadValue Bloom check
 #include "vk_pass_registry.h"   // VK::RegisterPass / ExecutePasses — framegraph seam
 #include "vk_pipeline_cache.h"  // PrewarmPending — the precache countdown asks whether the warm-up still needs frames
 #include "vk_framegraph.h"      // VK::g_FrameGraph — frame-wide resource-state tracker
@@ -61,6 +66,7 @@ extern float ps_r_render_scale; // r_render_scale — internal resolution / disp
 extern int ps_r_profiler;
 #include "vk_profiler.h"        // VK::Prof — GPU/CPU zones, debug labels, VRAM
 #include "vk_shot_png.h"
+#include <array>
 #include "vk_imgui.h"           // VK::ImGuiVK — profiler overlay (r_profiler 2)
 #include "vk_DetailManager.h"   // VK::CDetailManager — grass render entry
 #include "vk_TreeManager.h"     // VK::CTreeManager — tree render entry
@@ -84,6 +90,7 @@ extern int ps_r_profiler;
 #include "vk_pass_rtgi.h"        // VK::RTGIPass::Execute (RT preview + the RT scene step)
 #include "vk_ddgi.h"             // VK::DDGI::Update (probe volume — trace + blend)
 #include "vk_pass_gather.h"      // VK::GatherPass::DrawDebug (r_gather_debug)
+#include "vk_surface_rays.h"
 #include "vk_light.h"            // VK::vkLight (dynamic point/spot lights, STEP 3)
 #include "vk_instance_gpu.h"     // VK::InstanceGPU (host scene → GPU-driven instanced casters)
 #include "../../xrCDB/ISpatial.h"      // g_SpatialSpace, ISpatial, STYPE_RENDERABLE (dynamic collection)
@@ -412,6 +419,15 @@ constexpr u32   kHemiMinFrames     = 4;
 constexpr u32   kHemiPerFrame      = 8;
 u32 s_hemiBudgetFrame = 0, s_hemiBudget = 0;
 
+float TraceSkyVisibility(const Fvector& center)
+{
+    u32 miss = 0;
+    for (const Fvector& d : kHemiDirs)
+        if (!g_pGameLevel->ObjectSpace.RayTest(center, d, kHemiRange, collide::rqtStatic, nullptr, nullptr))
+            ++miss;
+    return float(miss) / 9.0f;
+}
+
 float ComputeObjectHemi(const void* key, const Fvector& center)
 {
     if (!g_pGameLevel) return 1.0f;
@@ -423,11 +439,7 @@ float ComputeObjectHemi(const void* key, const Fvector& center)
     const bool moved = center.distance_to_sqr(e.pos) > kHemiMoveSqr && age >= kHemiMinFrames;
     if (e.frame == 0 || ((moved || age > kHemiRetraceFrames) && s_hemiBudget > 0)) {
         if (s_hemiBudget) --s_hemiBudget;
-        u32 miss = 0;
-        for (const Fvector& d : kHemiDirs)
-            if (!g_pGameLevel->ObjectSpace.RayTest(center, d, kHemiRange, collide::rqtStatic, nullptr, nullptr))
-                ++miss;
-        e.target = float(miss) / 9.0f;
+        e.target = TraceSkyVisibility(center);
         e.frame  = Device.dwFrame ? Device.dwFrame : 1;
         e.pos    = center;
     }
@@ -436,6 +448,48 @@ float ComputeObjectHemi(const void* key, const Fvector& center)
     return e.smooth;
 }
 }  // namespace
+
+// Static decor only. Fixed cosine-weighted hemisphere, shared across probes.
+// Dynamic actors keep their inexpensive temporally filtered nine-ray sampler.
+// RayTest(rqtStatic, no cache) with a worker-private result list.
+// The serial validation path deliberately uses the original ObjectSpace query.
+static bool DecorOccluded(const Fvector& from, const Fvector& dir, float range, bool serial)
+{
+    auto& space=g_pGameLevel->ObjectSpace;
+    if (serial) return space.RayTest(from,dir,range,collide::rqtStatic,nullptr,nullptr);
+    thread_local CDB::COLLIDER query;
+    query.ray_query(CDB::OPT_ONLYFIRST,space.GetStaticModel(),from,dir,range);
+    return query.r_count()!=0;
+}
+
+bool DecorSkyBlocked(const Fvector& from, const Fvector& to, bool serial)
+{
+    Fvector dir;
+    dir.sub(to, from);
+    const float range = dir.magnitude();
+    if (range < .002f) return false;
+    dir.mul(1.f / range);
+    return DecorOccluded(from,dir,range,serial);
+}
+
+float TraceDecorSky(const Fvector& point, bool serial)
+{
+    static const auto directions = [] {
+        std::array<Fvector, 128> rays{};
+        for (unsigned i = 0; i < rays.size(); ++i)
+        {
+            const float r2 = (i + .5f) / float(rays.size());
+            const float angle = i * 2.39996323f;
+            rays[i].set(sqrtf(r2) * cosf(angle), sqrtf(1.f - r2), sqrtf(r2) * sinf(angle));
+        }
+        return rays;
+    }();
+    unsigned visible = 0;
+    for (const auto& ray : directions)
+        if (!DecorOccluded(point,ray,kHemiRange,serial))
+            ++visible;
+    return float(visible) / float(directions.size());
+}
 
 // Dynamic (spawned) visual registration. Called per-frame from the object
 // traversal kicked off in CRender::Calculate(). Collect {visual, world-xform,
@@ -449,6 +503,7 @@ void CRender::add_Visual(u32, IRenderable* root, IRenderVisual* V, Fmatrix& m)
     // the actor's own model, which the colour pass must keep invisible. No hemi (the
     // shadow pass doesn't light) and no wallmark tick (the same skeleton already got
     // one from its normal traversal, and a shadow caster shows no decals anyway).
+    if (collect_rays) { collect_rays->push_back({ rv, m, 1.0f }); return; }
     if (b_collect_shadow_only) { VK::ShadowOnlyVisuals().push_back({ rv, m, 1.0f }); return; }
 
     // HUD visuals (player hands + active item) are flagged via renderable_HUD()
@@ -456,9 +511,18 @@ void CRender::add_Visual(u32, IRenderable* root, IRenderVisual* V, Fmatrix& m)
     const bool isHud = (root && root->renderable_HUD());
     auto& list = isHud ? VK::HudVisuals() : VK::DynamicVisuals();
 
-    // Sky-visibility for the ambient gate (world dynamics only; HUD is hand-lit).
+    // ParticlePass collects effects directly. They never submit lit meshes.
+    if (rv->dcast_ParticleCustom()) {
+        list.push_back({ rv, m, 1.0f, b_collect_no_shadow });
+        return;
+    }
+
+    // Sky-visibility for the ambient gate (HUD shares the eye position).
     float hemi = 1.0f;
-    if (!isHud && root) {
+    if (isHud) {
+        static const char hudProbe = 0;
+        hemi = ComputeObjectHemi(&hudProbe, Device.vCameraPosition);
+    } else if (root) {
         Fvector center; m.transform_tiny(center, rv->vis.sphere.P);
         hemi = ComputeObjectHemi(root, center);
     }
@@ -467,8 +531,8 @@ void CRender::add_Visual(u32, IRenderable* root, IRenderVisual* V, Fmatrix& m)
     // Skeleton wallmarks (blood on NPCs): age + append this skeleton's visible
     // marks for the Wallmarks pass (self-guarded per frame; bridge defined in
     // vk_SkeletonCustom.cpp — needs the full CKinematics type).
-    extern void VK_SkelWM_Calculate(IRenderVisual* V, bool hud);
-    VK_SkelWM_Calculate(V, isHud);
+    extern void VK_SkelWM_Calculate(IRenderVisual* V, bool hud, float hemi);
+    VK_SkelWM_Calculate(V, isHud, hemi);
 }
 
 // Wallmark bridges (vk_RenderFactory.cpp) — pull the decal texture name out of
@@ -725,7 +789,7 @@ void Execute(VK::FrameContext& ctx)
     u32 n = (u32)s_Lines.size(); if (n > MAX_VERTS) n = MAX_VERTS;
     memcpy(s_VBMap, s_Lines.data(), size_t(n) * sizeof(LineVertex));
 
-    VK::BeginOverlayRendering(ctx.cmd, ctx, VK_ATTACHMENT_STORE_OP_DONT_CARE);   // test depth, don't write
+    VK::BeginOverlayRendering(ctx.cmd, ctx, VK_ATTACHMENT_STORE_OP_NONE);   // test depth, don't write
     vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_Pipe);
     Fmatrix mvp = ctx.viewProj ? *ctx.viewProj : Fidentity;
     vkCmdPushConstants(ctx.cmd, s_Layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Fmatrix), &mvp);
@@ -1785,6 +1849,8 @@ void CRender::Calculate()
     CFrustum frustum;
     Fmatrix fullT = Device.mFullTransform;   // CreateFromMatrix takes a non-const ref
     frustum.CreateFromMatrix(fullT, FRUSTUM_P_LRTB | FRUSTUM_P_FAR);
+    extern void CollectLevelDecor(const CFrustum&, float (*skyVisibility)(const Fvector&));
+    CollectLevelDecor(frustum, TraceSkyVisibility);
     // Publish the camera frustum on the interface: CKinematics::CalculateWallmarks
     // (skeleton blood decals) and engine code (IGame_Persistent grass benders)
     // read ::Render->ViewBase — it was never set on the VK path before.
@@ -2018,6 +2084,7 @@ static void RegisterScenePassesOnce()
         VK::RegisterPrepare("Capsule shadows", [] { VK::CapsuleShadows_Extract(); });
         VK::RegisterPrepare("Sun probe", [] { VK::EnvLight::ExtractSunProbe(); });
         VK::RegisterPrepare("Exposure enclosure", [] { VK::Tonemap_ExtractEnclosure(); });
+        VK::RegisterPrepare("DDGI surface", [] { VK::DDGI::ExtractSurface(); });
         VK::RegisterPrepare("Water lid", [] { VK::WaterRipple::LidExtract(); });
         // r_ptcl_mt: the particle billboards a core-1 worker filled while the prepares above ran -- LAST, whatever is added
         VK::RegisterPrepare("Particles finish", [] { VK::Particles_ExtractFinish(); });
@@ -2078,8 +2145,7 @@ static void RegisterScenePassesOnce()
             if (ps_r_grass && RImplementation.Details && RImplementation.Details->IsLoaded())
                 RImplementation.Details->Render(c);
         });
-        // Imposters carry their own baked lighting — no EnvLight set, so no read set.
-        VK::RegisterPass("LODs", {}, { R::SceneColor, R::SceneDepth },
+        VK::RegisterPass("LODs", { VK_ENVLIGHT_READS }, { R::SceneColor, R::SceneDepth },
             [](VK::FrameContext& c) {
             if (RImplementation.LODs && RImplementation.LODs->IsReady())
                 RImplementation.LODs->Render(c);
@@ -2102,7 +2168,16 @@ static void RegisterScenePassesOnce()
         // surface gets the same flat grey constant regardless of its normal.
         // Same "empty viewport vs real scene" split as the grid and auto-exposure.
         VK::RegisterPass("Sky", { R::SceneDepth }, { R::SceneColor },
-            [](VK::FrameContext& c) { if (!VKEditor::Active() || VKEditor::HostModelCount() > 0) VK::Pass_Sky(c); });
+            [](VK::FrameContext& c) {
+                if (!VKEditor::Active() || VKEditor::HostModelCount() > 0) VK::Pass_Sky(c);
+                // Gather reprojects opaque depth. Never pair it with a later
+                // glass, light cone or particle composited over that surface.
+                VK::SSAOPass::CapturePrevColor(c.cmd, VK::SceneColor::GetImage(c.imageIndex), c.extent, true);
+            });
+        // Reflections of the real world in bare metal and glaze (r_surface_rays). After the whole
+        // opaque frame, so grass over a mirror hides it, and before everything seen through.
+        VK::RegisterPass("SurfaceRays", { VK::Sampled(R::SceneDepth), R::DDGIProbes, R::RTScene, R::SkinnedPool }, { R::SceneColor },
+            [](VK::FrameContext& c) { VK::SurfaceRays::Execute(c); });
         // SPIKE 2 (editor-on-Vulkan): editor overlay — depth-tested world-space
         // lines (grid / gizmo / selection box) drawn on top of the opaque scene.
         // In -vk_editor the grid is drawn POST-TONEMAP (crisp, no bloom) — see the
@@ -2131,7 +2206,7 @@ static void RegisterScenePassesOnce()
             [](VK::FrameContext& c) { VK::Pass_Water(c); });
         // Same shape as Water, and adjacent to it on purpose — the two share one
         // depth flip now (the cone march samples the depth in its fragment shader).
-        VK::RegisterPass("LightCones", { VK::Sampled(R::SceneDepth), VK_ENVLIGHT_READS }, { R::SceneColor },
+        VK::RegisterPass("LampFaces", { VK::Sampled(R::SceneDepth), VK_ENVLIGHT_READS }, { R::SceneColor },
             [](VK::FrameContext& c) { VK::Pass_LightCones(c); });
         // R1-hybrid shadow option (r_shadow_lite 1): characters leave the sun cascades and are drawn here as analytic
         // capsule shadows -- one depth-sampled multiply over the HDR scene. No-op with the option off.
@@ -2140,13 +2215,16 @@ static void RegisterScenePassesOnce()
         // Translucent GLASS panes — late flush AFTER the whole opaque world + sky
         // (they blend without z-write; anything drawn after them behind the pane
         // would overwrite the blended pixels). Before wallmarks/particles.
-        VK::RegisterPass("Glass", { R::SceneDepth, VK_ENVLIGHT_READS }, { R::SceneColor },
+        VK::RegisterPass("Glass", { VK_ENVLIGHT_READS }, { R::SceneColor, R::SceneDepth },   // depth: painted frames
             [](VK::FrameContext& c) { VK::Pass_WorldGlass(c); });
+        // Over the glass: a lamp's self-lit tube is a glass shell and would dim its own glow.
+        VK::RegisterPass("LampTubes", { VK::Sampled(R::SceneDepth) }, { R::SceneColor },
+            [](VK::FrameContext& c) { VK::Pass_LampTubes(c); });
         // Particles last: camera-facing billboards composited over the scene
         // (depth-tested vs world, additive/alpha blend, no depth write).
         // Wallmarks (bullet holes / scorch decals) over the lit world, before
         // particles so impact smoke composites on top of the fresh hole.
-        VK::RegisterPass("Wallmarks", { R::SceneDepth }, { R::SceneColor },
+        VK::RegisterPass("Wallmarks", { R::SceneDepth, VK_ENVLIGHT_READS }, { R::SceneColor },   // blood is lit
             [](VK::FrameContext& c) { VK::Wallmarks::Render(c); });
         VK::RegisterPass("Particles", { R::SceneDepth }, { R::SceneColor },
             [](VK::FrameContext& c) { VK::Pass_Particles(c); });
@@ -2282,6 +2360,11 @@ void CRender::Render_Record()
     // skipping a present — into a dropped frame instead of a hard crash.
     if (!g_FrameInFlight.valid) return;
 
+    // Resize before any pass can record a reference to the old pyramid.
+    // Waiting for device idle only protects previously submitted work.
+    if (Details && Details->IsLoaded())
+        Details->EnsureHZBExtent();
+
     VK::ExecutePasses(g_FrameCtx);
     LoadProf::Scope _lpPost("rt.post"); // [rt prof]: async split, DLSS, tonemap, UI -- everything after the passes
 
@@ -2308,8 +2391,40 @@ void CRender::Render_Record()
     // Resolve the HDR scene target to the swapchain: exposure + Reinhard-white
     // tonemap (R4 combine_tonemap). After this the swapchain holds the final LDR
     // image in COLOR_ATTACHMENT; the UI pass (End) draws on top, un-tonemapped.
-    // Profiled as its own zone (hosts the SSR puddle march — a rain cost), then
+    // Profiled as its own zone, then
     // FrameEnd closes the profiler frame.
+    // GPU NaN / Inf / firefly detector (r_bad_value 1|2, r_bad_value_test): no-op when off.
+    VK::BadValue::RunSelfTestIfRequested(g_FrameCtx.cmd);
+    const bool badValueOn = VK::BadValue::Enabled();
+    if (badValueOn)
+    {
+        VkCommandBuffer bvCmd = g_FrameCtx.cmd;
+        VK::BadValue::BeginFrame(bvCmd, RV().frameIndex);
+        if (VkImageView aoView = VK::SSAOPass::GetResultView())
+            VK::BadValue::Check(bvCmd, VK_NULL_HANDLE, aoView, VK::SSAOPass::GetNormalExtent(),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "SSAO", VK::BadValue::MASK_R);
+        if (VkImageView ilView = VK::SSAOPass::GetILResultView())
+            VK::BadValue::Check(bvCmd, VK_NULL_HANDLE, ilView, VK::SSAOPass::GetILExtent(),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "SSIL", VK::BadValue::MASK_RGB);
+        if (VkImageView giView = VK::GatherPass::ResultView())
+            VK::BadValue::Check(bvCmd, VK_NULL_HANDLE, giView, VK::GatherPass::Extent(),
+                VK_IMAGE_LAYOUT_GENERAL, "GatherGI", VK::BadValue::MASK_RGB);
+        if (VK::MotionVec::Enabled() && VK::MotionVec::GetResultView() != VK_NULL_HANDLE)
+            VK::BadValue::Check(bvCmd, VK::MotionVec::GetResultImage(), VK::MotionVec::GetResultView(),
+                g_FrameCtx.extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "MotionVec", VK::BadValue::MASK_RG);
+        if (VK::RRGuide::Ready())
+        {
+            VK::BadValue::Check(bvCmd, VK::RRGuide::NormalImage(), VK::RRGuide::NormalView(),
+                VK::RRGuide::Extent(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, "RR.NormalRough", VK::BadValue::MASK_RGBA);
+            VK::BadValue::Check(bvCmd, VK::RRGuide::DiffAlbImage(), VK::RRGuide::DiffAlbView(),
+                VK::RRGuide::Extent(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, "RR.DiffAlb", VK::BadValue::MASK_RGB);
+            VK::BadValue::Check(bvCmd, VK::RRGuide::SpecAlbImage(), VK::RRGuide::SpecAlbView(),
+                VK::RRGuide::Extent(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, "RR.SpecAlb", VK::BadValue::MASK_RGB);
+        }
+        if (VkImage scImg = VK::SceneColor::GetImage(g_FrameCtx.imageIndex))
+            VK::BadValue::Check(bvCmd, scImg, VK::SceneColor::GetView(g_FrameCtx.imageIndex),
+                g_FrameCtx.extent, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, "SceneColor", VK::BadValue::MASK_RGB);
+    }
     // DLSS Super Resolution (increment 2c): temporal-upscale the render-res HDR scene
     // to display resolution BEFORE tonemap, using color + depth + motion vectors (all
     // at render res). The upscaled DlssOutput (display res) is left in SHADER_READ and
@@ -2317,15 +2432,17 @@ void CRender::Render_Record()
     // stays at render res and still feeds the avg-luminance mip chain + bloom. DLAA
     // (r_dlss_quality 0) takes the same path with render==display. Gated r_dlss
     // (default 0) → the normal path is untouched.
-    bool puddlesResolved = false;
+    // Puddles and air are a part of the scene: drawn before any upscaler, in every mode.
+    VkImage     sceneImg  = VK::SceneColor::GetImage(g_FrameCtx.imageIndex);
+    VkImageView sceneView = VK::SceneColor::GetView(g_FrameCtx.imageIndex);
+    VK::PrepareScene(g_FrameCtx, sceneImg, sceneView);
     if (VK::Dlss::Enabled() && VK::MotionVec::Enabled())
     {
-        const u32   idx  = g_FrameCtx.imageIndex;
         const VkExtent2D rext = g_FrameCtx.extent;        // scene render res
         const VkExtent2D dext = g_FrameCtx.displayExtent; // upscale target
         VkCommandBuffer  cmd = g_FrameCtx.cmd;
-        VkImage     scImg  = VK::SceneColor::GetImage(idx);
-        VkImageView scView = VK::SceneColor::GetView(idx);
+        VkImage     scImg  = sceneImg;
+        VkImageView scView = sceneView;
         VkImageView mvView = VK::MotionVec::GetResultView();
         VkImage     mvImg  = VK::MotionVec::GetResultImage();
         // RAY RECONSTRUCTION (r_dlss_rr). NVIDIA's guide: "when DLSS-RR is enabled it
@@ -2338,7 +2455,12 @@ void CRender::Render_Record()
         // the player asks for it. It reads colour/depth/MV like SR and wants no
         // guides — so unlike RR it has nothing extra to be ready first.
         const bool useNR = VK::Dlss::NeuralRenderEnabled();
-        const bool useRR = !useNR && VK::Dlss::RayReconEnabled();
+        // RR without room (or refused by NGX) falls through to plain SR with the engine's
+        // own denoisers -- not to no upscaler at all. It is asked again every frame.
+        const bool inputs = scImg != VK_NULL_HANDLE && mvImg != VK_NULL_HANDLE;
+        const bool useRR  = inputs && !useNR && VK::Dlss::RayReconEnabled()
+            && VK::Dlss::EnsureFeatureRR(cmd, rext.width, rext.height, dext.width, dext.height,
+                                         VK::SceneColor::Generation());
         // SL route: sl.dlss owns the NGX feature — the raw EnsureFeature would build
         // a SECOND tensor set (the mid-game-enable OOM crash, 22:51 log).
         const bool useSL = !useNR && !useRR && ps_r_dlss_sl && VK::SL::SuperResAvailable();
@@ -2358,7 +2480,7 @@ void CRender::Render_Record()
         }
         // Say it once when the user asked for RR and cannot have it, instead of
         // silently running SR and letting them conclude RR "does nothing".
-        if (!ps_r_ssao_debug && (ps_r_dlss_rr == 1 || VK::RRGuide::Wanted()) && !useRR && !useNR) {
+        if (!ps_r_ssao_debug && (ps_r_dlss_rr == 1 || VK::RRGuide::Wanted()) && !useRR && !useNR && !VK::RRGuide::Preparing()) {
             static bool s_saidNoRR = false;
             if (!s_saidNoRR) {
                 s_saidNoRR = true;
@@ -2379,10 +2501,9 @@ void CRender::Render_Record()
                     "-force_sl) and RESTART; raw NGX stays active meanwhile.");
             }
         }
-        if (scImg != VK_NULL_HANDLE && mvImg != VK_NULL_HANDLE &&
-            (useNR ? VK::Dlss::EnsureFeatureNR(cmd, rext.width, rext.height, dext.width, dext.height,
-                                               VK::SceneColor::Generation())
-                   : useRR ? VK::Dlss::EnsureFeatureRR(cmd, rext.width, rext.height, dext.width, dext.height,
+        if (inputs &&
+            (useRR ? true
+                   : useNR ? VK::Dlss::EnsureFeatureNR(cmd, rext.width, rext.height, dext.width, dext.height,
                                                        VK::SceneColor::Generation())
                    : useSL ? VK::Dlss::EnsureFeatureSL(rext.width, rext.height, dext.width, dext.height)
                            : VK::Dlss::EnsureFeature(cmd, rext.width, rext.height, dext.width, dext.height,
@@ -2408,9 +2529,6 @@ void CRender::Render_Record()
             // Nested GPU timestamps split the input pass from the NGX dispatch.
             // The guide MRT writes themselves belong to the earlier world passes.
             const bool profileRR = useRR && ps_r_profiler >= 2;
-            const int zw = profileRR ? VK::Prof::ZoneBegin(cmd, "DLSS/Puddles") : -1;
-            const bool wetInput = useRR && VK::PrepareRRPuddles(g_FrameCtx, scImg, scView);
-            if (profileRR) VK::Prof::ZoneEnd(cmd, zw);
             const int zi = profileRR ? VK::Prof::ZoneBegin(cmd, "DLSS/Inputs") : -1;
             VK::ImageBarrier(cmd, scImg, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, inLayout);
             VK::ImageBarrier(cmd, Swapchain.m_DepthImage, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
@@ -2446,11 +2564,12 @@ void CRender::Render_Record()
                 // Explicit stage/access for the same reason as the raw path: sl.dlss ends
                 // up in the same NGX snippet, which CLEARS this image as well as computing
                 // into it, and the layout-derived compute-only pair does not cover that.
-                VK::ImageBarrier(cmd, VK::Dlss::OutputImage(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
-                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                if (VK::Dlss::OutputReady())
+                    VK::ImageBarrier(cmd, VK::Dlss::OutputImage(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 float jpx = 0.f, jpy = 0.f;
                 VK::Dlss::GetJitterPix(jpx, jpy);
                 VK::SL::SrImg c{ scImg, scView, VK::SceneColor::Format(), rext.width, rext.height };
@@ -2470,7 +2589,6 @@ void CRender::Render_Record()
                     VK::Dlss::Img gd{ VK::RRGuide::DiffAlbView(), VK::RRGuide::DiffAlbImage(), VK::RRGuide::DiffAlbFormat() };
                     VK::Dlss::Img gs{ VK::RRGuide::SpecAlbView(), VK::RRGuide::SpecAlbImage(), VK::RRGuide::SpecAlbFormat() };
                     evalOk = VK::Dlss::EvaluateRR(cmd, c, d, m, gn, gd, gs, rext.width, rext.height, histReset);
-                    puddlesResolved = wetInput && evalOk;
                 } else {
                     evalOk = VK::Dlss::Evaluate(cmd, c, d, m, rext.width, rext.height, histReset);
                 }
@@ -2520,11 +2638,12 @@ void CRender::Render_Record()
             // it outright, `vkCmdClearColorImage[DLSS::nv.ngx.dlss.Evaluate]`. NGX clears
             // the output inside its own evaluate, so a src of COMPUTE/STORAGE_WRITE alone
             // leaves this transition racing that clear (151 hits in one run, 16-08).
-            VK::ImageBarrier(cmd, outImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            if (outImg != VK_NULL_HANDLE)
+                VK::ImageBarrier(cmd, outImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             VK::ImageBarrier(cmd, scImg,  inLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             VK::ImageBarrier(cmd, Swapchain.m_DepthImage, inLayout,
                          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -2547,12 +2666,11 @@ void CRender::Render_Record()
     // missing was an upscaler that would run on the other 60% of GPUs.
     else if (VK::Fsr::Enabled() && VK::MotionVec::Enabled())
     {
-        const u32        idx  = g_FrameCtx.imageIndex;
         const VkExtent2D rext = g_FrameCtx.extent;
         const VkExtent2D dext = g_FrameCtx.displayExtent;
         VkCommandBuffer  cmd  = g_FrameCtx.cmd;
-        VkImage     scImg  = VK::SceneColor::GetImage(idx);
-        VkImageView scView = VK::SceneColor::GetView(idx);
+        VkImage     scImg  = sceneImg;
+        VkImageView scView = sceneView;
         VkImage     mvImg  = VK::MotionVec::GetResultImage();
         VkImageView mvView = VK::MotionVec::GetResultView();
 
@@ -2610,9 +2728,25 @@ void CRender::Render_Record()
         }
     }
     {
+        if (badValueOn)
+        {
+            if (VK::Dlss::ResolvedThisFrame() && VK::Dlss::OutputView() != VK_NULL_HANDLE)
+                VK::BadValue::Check(g_FrameCtx.cmd, VK::Dlss::OutputImage(), VK::Dlss::OutputView(),
+                    g_FrameCtx.displayExtent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "DLSS_Out", VK::BadValue::MASK_RGB);
+            else if (VK::Fsr::ResolvedThisFrame() && VK::Fsr::OutputView() != VK_NULL_HANDLE)
+                VK::BadValue::Check(g_FrameCtx.cmd, VK::Fsr::OutputImage(), VK::Fsr::OutputView(),
+                    g_FrameCtx.displayExtent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "FSR_Out", VK::BadValue::MASK_RGB);
+        }
         const int z = VK::Prof::ZoneBegin(g_FrameCtx.cmd, "Tonemap");
-        VK::Pass_TonemapComposite(g_FrameCtx, puddlesResolved);
+        VK::Pass_TonemapComposite(g_FrameCtx, sceneImg, sceneView);
         VK::Prof::ZoneEnd(g_FrameCtx.cmd, z);
+        if (badValueOn)
+        {
+            if (VkImageView bView = VK::BloomPass::GetResultView())
+                VK::BadValue::Check(g_FrameCtx.cmd, VK_NULL_HANDLE, bView, VK::BloomPass::Extent(),
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "Bloom", VK::BadValue::MASK_RGB);
+            VK::BadValue::EndFrame(g_FrameCtx.cmd);
+        }
     }
 
     // PHASE B (editor-on-Vulkan): draw the editor grid/gizmos POST-TONEMAP on the
@@ -2717,6 +2851,8 @@ void FillEnvDesc(EnvDescSnap& d, const CEnvDescriptor& s)
 }
 } // namespace
 
+extern ENGINE_API u32 g_load_generation;
+
 void EnvSnapshot::Capture()
 {
     static Fvector s_lastRealSun{0.f, -1.f, 0.f};   // main thread only (Capture runs in Begin_Extract)
@@ -2725,6 +2861,7 @@ void EnvSnapshot::Capture()
     sunDirVisual = s_lastRealSun;
     if (!g_pGamePersistent) return;
     const CEnvironment& env = g_pGamePersistent->Environment();
+    loadGeneration = g_load_generation;
     wetness_factor = env.wetness_factor;
     wind_anim = env.wind_anim;
     thunderActive = env.IsThunderboltActive();
@@ -2732,9 +2869,16 @@ void EnvSnapshot::Capture()
     if (env.CurrentEnv)
     {
         FillEnvDesc(m_cur, *env.CurrentEnv);
+        m_cur.exec_time = env.GetGameTime(); // actual clock, not the weather key time
         m_cur.weight = env.CurrentEnv->weight; m_cur.fog_near = env.CurrentEnv->fog_near; m_cur.fog_far = env.CurrentEnv->fog_far;
         CurrentEnv = &m_cur;
-        if (!thunderActive) s_lastRealSun = m_cur.sun_dir;
+        if (!thunderActive) {
+            // Hold the same sun for VSM, direct lighting and diffuse ray queries.
+            // A chord of 0.15 mrad corresponds to 7.5 mm of lateral motion at 50 m.
+            if (s_lastRealSun.distance_to_sqr(m_cur.sun_dir) >= 0.00015f * 0.00015f)
+                s_lastRealSun = m_cur.sun_dir;
+            m_cur.sun_dir = s_lastRealSun;
+        }
         sunDirVisual = s_lastRealSun;
     }
     if (env.Current[0]) { FillEnvDesc(m_c0, *env.Current[0]); Current[0] = &m_c0; }
@@ -2769,6 +2913,7 @@ void RenderView::ApplyJitter(float jx, float jy)
         Fmatrix Tj; Tj.identity(); Tj._41 = jx; Tj._42 = jy;
         mFullTransform.mulA_44(Tj);        // M := M * T  -> clip.x += jx*clip.w
         mFullTransform_hud.mulA_44(Tj);
+        mFullTransform_hud2.mulA_44(Tj);   // world-space HUD particles share the weapon depth test
     }
 }
 
@@ -3022,7 +3167,7 @@ void CRender::Begin_Extract()
     const bool nxMarks = Device.OnMainThread();
     if (nxMarks) xr_nx_stall_mark("rbx_fence");
 #endif
-    RV().ringReady = g_bDeviceLost || Sync.WaitForFence(ring);   // a failed wait (2 s timeout): the GPU may still read this slot's rings
+    RV().ringReady = Sync.WaitForFence(ring);
 #ifdef __SWITCH__
     if (nxMarks) xr_nx_stall_mark("rbx_ui");
 #endif
@@ -3077,7 +3222,7 @@ void CRender::Begin_Render()
     // answer for a frame nobody is going to present.
     // ⚠The same comment three screens down (in Render()) describes this exact
     // hazard for the SCENE and was written before the UI shared the buffer.
-    if (!Swapchain.ShouldRender() || g_bDeviceLost) {
+    if (!RV().ringReady || !Swapchain.ShouldRender() || g_bDeviceLost) {
         g_FrameInFlight.valid = false;
         g_VkUI_FrameCmd = VK_NULL_HANDLE;
         return;
@@ -3103,9 +3248,7 @@ void CRender::Begin_Render()
         }
     }
 #endif
-    // (Already signalled: the extract side waited this fence. Kept as the cheap proof the next lines rely on.) The reset
-    // is NOT here any more: it sits right before the submit that signals the fence again (CRender::End).
-    if (!Sync.WaitForFence(frame)) { g_FrameInFlight.valid = false; g_VkUI_FrameCmd = VK_NULL_HANDLE; return; }
+    // Begin_Extract already waited for this slot. Only End resets its fence.
 
     // Texture streamer tick — BEFORE this frame's command buffer opens: the frame
     // fence just proved slot N-3 done, so (a) the feedback readback slot is safe to
@@ -3144,6 +3287,8 @@ void CRender::Begin_Render()
 #ifdef __SWITCH__
     NxGpu2::FrameStart(g_FrameInFlight.cmd, frame);
 #endif
+    // UI-only loading frames also write timestamps in End.
+    VK::Prof::FrameBegin(g_FrameInFlight.cmd, frame);
 
     // Texture-streaming GPU feedback resolve: copy LAST frame's per-texture
     // desired-LOD buffer into this slot's host region, then refill it with
@@ -3156,6 +3301,7 @@ void CRender::Begin_Render()
     // MUST precede every world/VSM cull dispatch this frame (they consume the
     // bits) — first thing in the frame cmd, right after the texture resolve.
     VK::ClusterStream::RecordFrameOps(g_FrameInFlight.cmd, frame);
+    VK::InstanceGPU::BeginFrame(g_FrameInFlight.cmd);
 
     // Streamline frame start: acquire this frame's SL token (shared by the DLSS SR
     // eval + FG) and, when Frame Generation is on, run Reflex sleep + the sim-start
@@ -3174,14 +3320,20 @@ void CRender::Begin_Render()
     // (< display when upscaling); End() upscales the HDR result to the swapchain via
     // DLSS. When not upscaling, renderExtent == the swapchain extent → identical to
     // before. NGX gives the recommended render dims for the r_dlss_quality preset.
+    vk_upscaler_publish();
+    // FSR: build/resize its context and output HERE, not from the evaluate at the end
+    // of the frame. Keyed on the DISPLAY size, so this is a no-op after the first
+    // frame and a quality change never rebuilds anything. Before the extent: while the context is
+    // being built, the previous upscaler still decides it.
+    VK::Fsr::OnFrameBegin(Swapchain.m_Extent.width, Swapchain.m_Extent.height);
     VkExtent2D renderExtent = Swapchain.m_Extent;
     const char* extentOwner = "native";
-    if (VK::Dlss::Upscaling() && VK::MotionVec::Enabled()) {
+    if (VK::Dlss::Upscaling() && VK::MotionVec::Wanted()) {
         VK::Dlss::GetRenderExtent(Swapchain.m_Extent.width, Swapchain.m_Extent.height,
                                   renderExtent.width, renderExtent.height);
         extentOwner = "DLSS quality";
     }
-    else if (VK::Fsr::Upscaling() && VK::MotionVec::Enabled()) {
+    else if (VK::Fsr::Upscaling() && VK::MotionVec::Wanted()) {
         // FSR sits between DLSS and the plain scale knob on purpose. Above
         // r_render_scale because a temporal upscaler that picked its own render
         // size and then had it overridden by a slider would produce a ratio its
@@ -3191,6 +3343,11 @@ void CRender::Begin_Render()
         VK::Fsr::GetRenderExtent(Swapchain.m_Extent.width, Swapchain.m_Extent.height,
                                  renderExtent.width, renderExtent.height);
         extentOwner = "FSR quality";
+    }
+    else if (VK::Fsr1::Upscaling()) {
+        VK::Fsr1::GetRenderExtent(Swapchain.m_Extent.width, Swapchain.m_Extent.height,
+                                  renderExtent.width, renderExtent.height);
+        extentOwner = "FSR1 quality";
     }
     else if (ps_r_render_scale < 0.999f && !VK::RRGuide::Wanted()) {
         // ⭐r_render_scale — the same render<display path DLSS drives, offered as
@@ -3227,14 +3384,11 @@ void CRender::Begin_Render()
     // (so highlights exceed 1.0); the Tonemap pass maps it to the swapchain.
     // One per swapchain image index, sized to the render resolution.
     VK::SceneColor::EnsureSize(renderExtent, (u32)Swapchain.m_Images.size());
-    // FSR: build/resize its context and output HERE, not from the evaluate at the end
-    // of the frame. Keyed on the DISPLAY size, so this is a no-op after the first
-    // frame and a quality change never rebuilds anything.
-    VK::Fsr::OnFrameBegin(Swapchain.m_Extent.width, Swapchain.m_Extent.height);
     VK::MotionVec::EnsureSize(renderExtent);   // RG16F motion target tracks the render resolution
     // Ray Reconstruction guide G-buffer — render-res like every other scene target.
     // Built only while r_dlss_rr is on; EnsureSize releases it when it goes off.
     VK::RRGuide::EnsureSize(renderExtent);
+    if (!VK::Dlss::Enabled()) VK::Dlss::ReleaseIdle();
     VkImage     hdrImage = VK::SceneColor::GetImage(g_FrameInFlight.imageIndex);
     VkImageView hdrView  = VK::SceneColor::GetView(g_FrameInFlight.imageIndex);
 
@@ -3299,8 +3453,9 @@ void CRender::Begin_Render()
     // ready) while Pass_Sky / Details still run and use the depth attachment with
     // loadOp=LOAD; if the transition lived in Pass_World those passes would begin
     // rendering against an UNDEFINED depth layout (VUID-vkCmdBeginRendering-09588).
-    // UNDEFINED as oldLayout is fine — Pass_World clear-loads depth each frame and
-    // nothing samples the previous contents. The renderer is depth-ONLY: every
+    // Last frame's picture stays readable until the prepass clears it (froxel depth
+    // rejection, VSM page requests), so acquire from the layout it was left in; a
+    // fresh or unfinished image starts from UNDEFINED. The renderer is depth-ONLY: every
     // depth attachment uses DEPTH_ATTACHMENT_OPTIMAL and no stencil aspect, so the
     // barrier must match (adding a stencil aspect to a depth-only layout would trip
     // VUID-VkImageMemoryBarrier2-aspectMask-08703). FindDepthFormat prefers the
@@ -3308,12 +3463,14 @@ void CRender::Begin_Render()
     {
         VkImageMemoryBarrier2 b{};
         b.sType         = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        b.srcStageMask  = VK_PIPELINE_STAGE_2_NONE;
+        const bool kept = VK::TakeKeptSceneDepth(Swapchain.m_DepthImage);
+        b.srcStageMask  = kept ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                               : VK_PIPELINE_STAGE_2_NONE;
         b.srcAccessMask = 0;
         b.dstStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                           VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
         b.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        b.oldLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.oldLayout     = kept ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
         b.newLayout     = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
         b.image         = Swapchain.m_DepthImage;
         b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -3403,7 +3560,7 @@ void CRender::End()
 
     // The embedded game editor (Shift+F10): its draw data was handed over by End_Render just before this. Same
     // rectangle as the UI pass (laid out in Device px, scaled to the output like the UI).
-    VK::ImGuiVK::DrawGame(g_FrameInFlight.cmd, Swapchain.m_ImageViews[g_FrameInFlight.imageIndex], VK::OutputExtent());
+    VK::ImGuiVK::DrawGame(g_FrameInFlight.cmd, g_FrameInFlight.imageIndex, VK::OutputExtent());
 
     // UNATTENDED CAPTURE (XROS_AUTO_SHOT). A scripted run has no keyboard, so
     // the only way it could ever look at what it built was the console channel —
@@ -3526,7 +3683,7 @@ void CRender::End()
     {
         const int zOv = VK::Prof::ZoneBegin(g_FrameInFlight.cmd, "ImGuiOverlay");
         VK::ImGuiVK::DrawOverlay(g_FrameInFlight.cmd,
-                                 Swapchain.m_ImageViews[g_FrameInFlight.imageIndex],
+                                 g_FrameInFlight.imageIndex,
                                  Swapchain.m_Extent, RV().fTimeDeltaReal, recordScreenshot);
         VK::Prof::ZoneEnd(g_FrameInFlight.cmd, zOv);
     }

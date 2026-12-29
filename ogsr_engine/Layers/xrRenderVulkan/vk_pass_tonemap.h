@@ -22,10 +22,16 @@ namespace TonemapPass {
     void Destroy();
 }
 
-// Composite the HDR scene (SceneColor[imageIndex]) → swapchain image[imageIndex].
-bool PrepareRRPuddles(FrameContext& ctx, VkImage& input, VkImageView& view);
-void Pass_TonemapComposite(FrameContext& ctx, bool puddlesResolved);
+// What belongs to the scene and not to the display: the puddles, then the air over them.
+// Drawn at render resolution over a copy, the meter keeps reading the scene itself. image/view
+// come in as the scene and leave as the picture for the upscaler or, without one, the composite.
+// Both are in COLOR_ATTACHMENT.
+void PrepareScene(FrameContext& ctx, VkImage& image, VkImageView& view);
+// Composite the upscaler's output, or that picture, to the swapchain image[imageIndex].
+void Pass_TonemapComposite(FrameContext& ctx, VkImage scene, VkImageView sceneView);
 // RENDER_THREAD_PLAN step 8: the exposure enclosure rays, PREPARE phase (extract side).
 void Tonemap_ExtractEnclosure();
+// Five-ray roof fraction from this frame's prepare slot, or -1 if unavailable.
+float Tonemap_EnclosureSample();
 
 }  // namespace VK

@@ -15,6 +15,7 @@
 // PBM_ADD for lightning) inside the "Rain" pass, after Particles.
 
 #include "stdafx.h"
+#include "vk_env_light.h"
 #include "vk_render_view.h"
 #include "vk_env_snapshot.h"
 #include <thread>                  // Rain.h: max_desired_items uses hardware_concurrency
@@ -245,6 +246,7 @@ public:
 
         const Fvector& vEye = RV().vCameraPosition;
         u32 total_cnt = (u32)owner.items.size();
+        size_t kept = 0;
 
         for (auto& one : owner.items)
         {
@@ -253,10 +255,12 @@ public:
 
             if (one.dwTime_Life < RV().dwTimeGlobal)
             {
-                if (total_cnt <= desired_items)
-                    ++s_nBorn, owner.Born(one, source_radius, _drop_speed, ps_r_rain_rq_static ? collide::rqtStatic : collide::rqtBoth);
-                else
-                    total_cnt--;
+                if (total_cnt > desired_items)
+                {
+                    --total_cnt;
+                    continue;
+                }
+                ++s_nBorn, owner.Born(one, source_radius, _drop_speed, ps_r_rain_rq_static ? collide::rqtStatic : collide::rqtBoth);
             }
 
             const float dt = RV().fTimeDelta;
@@ -304,7 +308,12 @@ public:
                     }
                 }
             }
+            // Compact in place only after the first expired excess drop.
+            if (&one != &owner.items[kept])
+                owner.items[kept] = one;
+            ++kept;
         }
+        owner.items.resize(kept);
     }
 
     // ----- visualization (dxRainRender::Render over the ring) ---------------
@@ -314,10 +323,13 @@ public:
             return;
 
         const float factor = g_pGamePersistent->Environment().CurrentEnv->rain_density;
-        if (factor < EPS_L || owner.items.empty())
+        if (factor < EPS_L)
             return;
 
-        const float _drop_len   = ps_ssfx_rain_1.x;
+        // Fixed 1/100 s shutter, independent of simulation dt. Keep the art limit in metres.
+        const float maxTrail = _max(0.f, ps_ssfx_rain_1.x);
+        const Fmatrix& clip = RV().mFullTransform;
+        const float aspect = float(RV().dwWidth) / float(_max(1u, RV().dwHeight));
         const float _drop_width = ps_ssfx_rain_1.y;
 
         const float factor_visual = factor / 2.f + .5f;
@@ -349,9 +361,10 @@ public:
         const float fwd = -RV().vCameraDirection.dotproduct(sunD);   // +1 = looking INTO the light
         const float g = _max(0.f, fwd);
         const float lobe = ps_r_rain_sun * (0.12f + 0.88f * g * g * g);
-        u32 u_drop_color = color_rgba_f(_min(E->hemi_color.x * 0.6f + E->sun_color.x * lobe, 1.f),
-                                        _min(E->hemi_color.y * 0.6f + E->sun_color.y * lobe, 1.f),
-                                        _min(E->hemi_color.z * 0.6f + E->sun_color.z * lobe, 1.f),
+        const auto beam = VK::EnvLight::AuxiliarySunRadiance(E->sun_color.x, E->sun_color.y, E->sun_color.z);
+        u32 u_drop_color = color_rgba_f(_min(E->hemi_color.x * 0.6f + beam.x * lobe, 1.f),
+                                        _min(E->hemi_color.y * 0.6f + beam.y * lobe, 1.f),
+                                        _min(E->hemi_color.z * 0.6f + beam.z * lobe, 1.f),
                                         factor_visual * 0.32f);
         // Splashes stay alpha-blended (their texture alpha works): fog+hemi mix.
         const u32 u_splash_color = color_rgba_f(_min(E->fog_color.x + E->hemi_color.x * 0.4f, 1.f),
@@ -378,13 +391,36 @@ public:
         {
             Fvector& pos_head = one.P;
             Fvector pos_trail;
-            pos_trail.mad(pos_head, one.D, -_drop_len * factor_visual);
+            const float length = _min(one.fSpeed * 0.01f, maxTrail);
+            if (length <= 0.f)
+                continue;
+            pos_trail.mad(pos_head, one.D, -length);
+
+            // Limit the projected segment to 1/25 of the image height. Solve
+            // for its 3D fraction before perspective division, including dz.
+            // The Fvector overload already divides by w. Use homogeneous inputs.
+            Fvector4 head, tail, point;
+            point.set(pos_head.x, pos_head.y, pos_head.z, 1.f);
+            clip.transform(head, point);
+            point.set(pos_trail.x, pos_trail.y, pos_trail.z, 1.f);
+            clip.transform(tail, point);
+            if (head.w <= 0.01f)
+                continue;
+            const float dx = (tail.x - head.x * (tail.w / head.w)) * aspect;
+            const float dy = tail.y - head.y * (tail.w / head.w);
+            const float extent = _sqrt(dx * dx + dy * dy);
+            constexpr float limit = 2.f / 25.f; // NDC
+            if (extent > limit * tail.w)
+            {
+                const float fraction = limit * head.w / (extent + limit * (head.w - tail.w));
+                pos_trail.mad(pos_head, one.D, -length * fraction);
+            }
 
             // Culling
             Fvector sC, lineD;
             float sR;
             sC.sub(pos_head, pos_trail);
-            lineD.normalize(sC);
+            lineD.set(one.D);
             sC.mul(.5f);
             sR = sC.magnitude();
             sC.add(pos_trail);
@@ -399,7 +435,8 @@ public:
             const float dist = camDir.magnitude();
             camDir.div(_max(dist, 0.01f));
             lineTop.crossproduct(camDir, lineD);
-            const float w = _max(_drop_width, dist * minWidthPerMeter);
+            // Limit physical diameter to 4 mm before the screen-space minimum.
+            const float w = _max(_min(_drop_width, 0.002f), dist * minWidthPerMeter);
             const u32 s = one.uv_set;
             P0.mad(pos_trail, lineTop, -w);
             P1.mad(pos_trail, lineTop, w);
@@ -672,7 +709,7 @@ void Pass_Rain(FrameContext& ctx)
         VkPipelineLayout layout = ParticlePass::GetLayout();
 
         // Colour LOAD + depth LOAD (test, no write) — the shared overlay contract.
-        VK::BeginOverlayRendering(ctx.cmd, ctx, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+        VK::BeginOverlayRendering(ctx.cmd, ctx, VK_ATTACHMENT_STORE_OP_NONE);
 
         // ⚠ VERTEX|FRAGMENT, not VERTEX alone. The particle layout declares its range over
     // BOTH stages, and a push must name EVERY stage of every range it overlaps — a
@@ -703,6 +740,7 @@ void Pass_Rain(FrameContext& ctx)
                                              : ParticlePass::GetPipeline(ch.mode);
             if (want == VK_NULL_HANDLE)
                 continue;
+            if (want != lastPipe && !ParticlePass::BindOverlayInputs(ctx.cmd, want, *ctx.viewProj)) continue;
             if (want != lastPipe) { vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want); lastPipe = want; }
             vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
             vkCmdDraw(ctx.cmd, ch.count, 1, ch.first, 0);

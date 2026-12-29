@@ -89,6 +89,24 @@ namespace {
     u32           s_generation = 0;
     bool          s_first  = true;     // first transition is from UNDEFINED
 
+    // Gather reads the same field from compute before the overlay LOAD.
+    constexpr auto kReaders = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    void BeginFieldWrite(VkCommandBuffer cmd, VkImageLayout oldLayout)
+    {
+        ImageBarrier(cmd, s_img, oldLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_NONE : kReaders,
+            oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
+
+    void EndFieldWrite(VkCommandBuffer cmd)
+    {
+        ImageBarrier(cmd, s_img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            kReaders, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+
     // View-proj history. Both MV passes this frame (static fullscreen + dynamic
     // overlay) must use the SAME previous-frame matrix, so we roll it ONCE per
     // RV().frameIndex (the static Execute used to cache at its tail, which the later
@@ -217,7 +235,8 @@ namespace {
     }
 }
 
-bool        Enabled()       { return s_inited && !s_failed && (ps_r_motion_vectors != 0 || VK::RRGuide::Wanted()) && s_img != VK_NULL_HANDLE; }
+bool        Wanted()        { return s_inited && !s_failed && (ps_r_motion_vectors != 0 || VK::RRGuide::Wanted()); }
+bool        Enabled()       { return Wanted() && s_img != VK_NULL_HANDLE; }
 void SetFrameVP(const Fmatrix& worldVP, const Fmatrix& hudVP, float jitterNdcX, float jitterNdcY)
 {
     s_frameWorldVP = worldVP;
@@ -329,7 +348,7 @@ bool Init()
 
 void Execute(VkCommandBuffer cmd, VkExtent2D extent)
 {
-    if (!s_inited || s_failed || (!ps_r_motion_vectors && !VK::RRGuide::Wanted())) return;
+    if (!Wanted()) return;
     EnsureSize(extent);
     if (s_img == VK_NULL_HANDLE) return;
 
@@ -346,10 +365,10 @@ void Execute(VkCommandBuffer cmd, VkExtent2D extent)
     const MVPush push = BuildPush(extent);
 
     const VkImageLayout oldL = s_first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    ImageBarrier(cmd, s_img, oldL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    BeginFieldWrite(cmd, oldL);
     s_first = false;
     Fullscreen::DrawSimple(cmd, s_view, extent, s_pipeMV, s_mvLayout, s_setMV[slot], &push, sizeof(push));
-    ImageBarrier(cmd, s_img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    EndFieldWrite(cmd);
 }
 
 // ===========================================================================
@@ -367,7 +386,7 @@ VkClearColorValue PrepassClearValue()
 
 VkImageView BeginPrepassTarget(VkCommandBuffer cmd, VkExtent2D extent)
 {
-    if (!s_inited || s_failed || (!ps_r_motion_vectors && !VK::RRGuide::Wanted()) || ps_r_mv_prepass == 0) return VK_NULL_HANDLE;
+    if (!Wanted() || ps_r_mv_prepass == 0) return VK_NULL_HANDLE;
     // Build the resolve BEFORE handing the attachment out: writing a field nothing
     // can read back would only cost bandwidth and leave the overlay path skipped.
     if (!EnsureResolvePipeline()) return VK_NULL_HANDLE;
@@ -411,10 +430,10 @@ void ResolveEarly(VkCommandBuffer cmd, VkExtent2D extent)
     const MVPush push = BuildPush(extent);
 
     const VkImageLayout oldL = s_first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    ImageBarrier(cmd, s_img, oldL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    BeginFieldWrite(cmd, oldL);
     s_first = false;
     Fullscreen::DrawSimple(cmd, s_view, extent, s_pipePre, s_preLayout, s_setPre[slot], &push, sizeof(push));
-    ImageBarrier(cmd, s_img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    EndFieldWrite(cmd);
 
     s_preResolvedFrame = RV().frameIndex;
 }
@@ -453,7 +472,7 @@ void ExecuteDynamic(VkCommandBuffer cmd, const FrameContext& ctx)
 
     // 2) Skinned NPC animation overlay — depth-test (LEQUAL, no write) against the
     //    same complete depth so only visible NPC pixels overwrite the camera field.
-    ImageBarrier(cmd, s_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    BeginFieldWrite(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     // Colour LOAD keeps the static camera field; depth is the complete opaque
     // depth (post-LODs), LOADed for the test only — the pipeline has no write.
@@ -462,7 +481,7 @@ void ExecuteDynamic(VkCommandBuffer cmd, const FrameContext& ctx)
     // (LEQUAL passes on equal).
     RenderingBuilder(s_extent)
         .Color(s_view)
-        .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE)
+        .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_NONE)
         .BeginFlipped(cmd);
 
     // Skinned depth must match the colour pass even at subpixel offsets.
@@ -508,7 +527,7 @@ void ExecuteDynamic(VkCommandBuffer cmd, const FrameContext& ctx)
     }
 
     vkCmdEndRendering(cmd);
-    ImageBarrier(cmd, s_img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    EndFieldWrite(cmd);
 }
 
 const Fmatrix& CurVP()  { return s_curVP;  }

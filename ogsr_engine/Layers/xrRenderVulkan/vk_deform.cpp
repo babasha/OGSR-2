@@ -43,7 +43,7 @@ namespace {
     constexpr float kZFar  = 350.f;
     Fmatrix       s_vp;   // uploaded to EnvLight deform_vp; unused by the toroidal sample path (kept for the UBO field)
 
-    struct Buf { VkImage img = VK_NULL_HANDLE; VmaAllocation alloc = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
+    using Buf = VK::ImageBuf;
     Buf s_state;   // the single persistent press field — TOROIDAL, updated IN PLACE (no scratch/copy)
 
     VkSampler             s_sampler    = VK_NULL_HANDLE;
@@ -71,7 +71,7 @@ namespace {
         Fmatrix rainVP;               // world -> rain ndc (terrain-height gate)
         float   p0[4];                // kSize, decay (dt/life), kWorld (m), stampCount
         float   p1[4];                // xy = movement dir (world XZ), z = berm max (frac), w = ground gate (m)
-        float   p2[4];                // x = rain eyeY, y = rain zRange, z = rough, w = unused
+        float   p2[4];                // x = rain eyeY, y = rain zRange, z = rough, w = reset field
         float   p3[4];                // xy = cam window min (camXZ-kHalf), zw = prev cam window min
     };
 
@@ -92,12 +92,6 @@ namespace {
             return false;
         out.view = VK::CreateImageView(out.img, VK_FORMAT_R16_SFLOAT);
         return out.view != VK_NULL_HANDLE;
-    }
-
-    void destroyBuf(Buf& b)
-    {
-        if (b.view) { vkDestroyImageView(VulkanHW.m_Device, b.view, nullptr); b.view = VK_NULL_HANDLE; }
-        if (b.img)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, b.img, b.alloc); b.img = VK_NULL_HANDLE; }
     }
 
     void computeVP()
@@ -208,7 +202,7 @@ void Dispatch(VkCommandBuffer cmd, const Stamp* stamps, u32 count)
     computeVP();
 
     const float life = (ps_r_snow_deform_time > 0.1f) ? ps_r_snow_deform_time : 0.1f;
-    const u32   n    = (count < kMaxStamps) ? count : kMaxStamps;
+    u32 n = (count < kMaxStamps) ? count : kMaxStamps;
 
     // ---- CACHE GATE: skip the full-field compute when the field cannot change. ------
     // A fresh stamp keeps the field non-empty for up to `life` seconds; after that every
@@ -250,15 +244,22 @@ void Dispatch(VkCommandBuffer cmd, const Stamp* stamps, u32 count)
     // Fill this in-flight slot's stamp region (per-slot -> no CPU/GPU overwrite race).
     const u32 slot = CommandManager.GetCurrentFrame() % kFramesInFlight;
     StampsUBO* su = reinterpret_cast<StampsUBO*>(s_stampMapped + slot * kStampStride);
-    for (u32 i = 0; i < n; ++i) {
-        su->sPos[i][0] = stamps[i].pos.x;
-        su->sPos[i][1] = stamps[i].pos.y;     // world Y for the ground gate
-        su->sPos[i][2] = stamps[i].pos.z;
-        su->sPos[i][3] = stamps[i].radius;
-        su->sPar[i][0] = stamps[i].pressDepth;
-        su->sPar[i][1] = stamps[i].dirX;      // boot facing (0,0 = round item contact)
-        su->sPar[i][2] = stamps[i].dirZ;
-        su->sPar[i][3] = 0.f;
+    const u32 inputCount = n;
+    n = 0;
+    for (u32 i = 0; i < inputCount; ++i) {
+        // Same conservative support as deform_stamp, padded by one texel at the wrap.
+        const float reach = kHalf + 2.8f * _max(stamps[i].radius, 0.05f) + 2.f * kHalf / kSize;
+        if (fabsf(stamps[i].pos.x - camX) > reach || fabsf(stamps[i].pos.z - camZ) > reach)
+            continue;
+        const u32 dst = n++;
+        su->sPos[dst][0] = stamps[i].pos.x;
+        su->sPos[dst][1] = stamps[i].pos.y;
+        su->sPos[dst][2] = stamps[i].pos.z;
+        su->sPos[dst][3] = stamps[i].radius;
+        su->sPar[dst][0] = stamps[i].pressDepth;
+        su->sPar[dst][1] = stamps[i].dirX;
+        su->sPar[dst][2] = stamps[i].dirZ;
+        su->sPar[dst][3] = 0.f;
     }
 
     // Movement direction (world XZ) from the camera delta -> the berm is plowed forward.
@@ -281,7 +282,7 @@ void Dispatch(VkCommandBuffer cmd, const Stamp* stamps, u32 count)
     pc.p2[0] = ShadowMap::RainEyeY();
     pc.p2[1] = kZFar - kZNear;   // rain ortho zRange (349)
     pc.p2[2] = ps_r_snow_rough;  // trail/print imperfection
-    pc.p2[3] = 0.f;
+    pc.p2[3] = s_first ? 1.f : 0.f;   // no previous contents after UNDEFINED
     // Camera windows (this frame + last) for the toroidal scroll-clear: texels whose world
     // identity flips between the two windows are cleared. On the first frame or a resume
     // from the cache-gate the field is flat, so using this frame's window (no flips) is
@@ -317,7 +318,7 @@ void Destroy()
     if (s_setLayout)  { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_setLayout, nullptr); s_setLayout = VK_NULL_HANDLE; }
     if (s_sampler)    { vkDestroySampler(VulkanHW.m_Device, s_sampler, nullptr); s_sampler = VK_NULL_HANDLE; }
     if (s_stampBuf)   { VK::Vram::DestroyBuffer(VulkanHW.m_Allocator, s_stampBuf, s_stampAlloc); s_stampBuf = VK_NULL_HANDLE; s_stampMapped = nullptr; }
-    destroyBuf(s_state);
+    VK::DestroyImageBuf(s_state);
     s_set = VK_NULL_HANDLE;
     s_inited = false; s_failed = false; s_first = true;
 }

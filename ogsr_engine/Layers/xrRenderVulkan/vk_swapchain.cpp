@@ -6,6 +6,7 @@
 // form must keep this notice and credit the author in-game (credits or splash).
 
 #include "stdafx.h"
+#include "vk_framegraph.h"
 #include "../../xrCore/load_prof.h" // [rt prof]: named parts of a slow render-thread job
 #include "vk_swapchain.h"
 #include "HW_Vulkan.h"
@@ -508,7 +509,8 @@ void CVulkanSwapchain::CreateDepthResources()
     imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     // SAMPLED_BIT lets the grass HZB-build compute pass sample this depth buffer
     // (max-reduce into the Hi-Z pyramid). Harmless for attachment usage.
-    imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    // TRANSFER_SRC: the glass copies it for its refraction (vk_hd_pane.inl).
+    imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -519,6 +521,7 @@ void CVulkanSwapchain::CreateDepthResources()
 
     VK_CHECK(VK::Vram::CreateImage(VulkanHW.m_Allocator, &imageInfo, &allocInfo,
                             &m_DepthImage, &m_DepthAllocation, nullptr));
+    VK::ForgetKeptSceneDepth();   // a new image holds no frame
 
     // Создаём image view для depth
     VkImageViewCreateInfo viewInfo = {};
@@ -535,6 +538,7 @@ void CVulkanSwapchain::CreateDepthResources()
     viewInfo.subresourceRange.layerCount = 1;
 
     VK_CHECK(vkCreateImageView(VulkanHW.m_Device, &viewInfo, nullptr, &m_DepthView));
+    ++m_DepthGeneration; // A reset can reuse both the extent and the image handle.
     m_DepthImageView = m_DepthView;  // Sync alias
 
     Msg("[Vulkan] Depth buffer created: %dx%d, format %d",

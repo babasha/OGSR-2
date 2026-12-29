@@ -6,6 +6,10 @@
 // one, all at the same VSM_VIRTUAL_RES. The finest level containing a point wins.
 #ifndef VSM_COMMON_GLSL
 #define VSM_COMMON_GLSL
+// Grass clumps stop casting into the sun atlas between these camera distances
+// (vsm_grass_bin.comp); receivers take a canopy term from half the near one on (detail.frag).
+#define VSM_GRASS_FADE_NEAR 12.0
+#define VSM_GRASS_FADE_FAR  20.0
 
 const int  VSM_LEVELS        = 6;
 const int  VSM_VIRTUAL_RES   = 4096;

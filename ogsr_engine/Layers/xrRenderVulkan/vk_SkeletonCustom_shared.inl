@@ -29,6 +29,8 @@ static void vk_child_AfterLoad(dxRender_Visual* V, CKinematics* parent, u16 idx)
 }
 static void vk_child_SetParent(dxRender_Visual* V, CKinematics* parent)
 {
+    // CKinematics clones through the shared FHierrarhyVisual, not vkFHierrarhyVisual.
+    if (V) V->lightParent = parent;
     if (auto* st = dynamic_cast<vkSkeletonX_ST*>(V)) { st->SetParent(parent); return; }
     if (auto* pm = dynamic_cast<vkSkeletonX_PM*>(V)) { pm->SetParent(parent); return; }
 }
@@ -101,7 +103,7 @@ inline Fvector vkWM_Skin(CKinematics* P, const Fvector& pos, const u16 b[4], con
 // vkWM_NewEpoch() starts an operation: the pose may differ between operations, so
 // nothing survives one. Slots are keyed by the leaf's CPU data; a stale slot (a freed
 // leaf's address reused) is harmless -- its stamps belong to an older epoch.
-struct WMSkinSlot { xr_vector<Fvector> pos; xr_vector<u32> stamp; xr_vector<u32> faceStamp; };
+struct WMSkinSlot { xr_vector<Fvector> pos, nrm; xr_vector<u32> stamp, nrmStamp; xr_vector<u32> faceStamp; };
 thread_local std::unordered_map<const vkSkinCPUData*, WMSkinSlot> t_wmSkin;
 thread_local u32 t_wmEpoch = 1;
 
@@ -121,6 +123,8 @@ inline WMSkinSlot& vkWM_Slot(const vkSkinCPUData& d)
     {
         s.stamp.assign(d.vertCount, 0);
         s.pos.resize(d.vertCount);
+        s.nrmStamp.assign(d.vertCount, 0);
+        s.nrm.resize(d.vertCount);
     }
     return s;
 }
@@ -162,9 +166,12 @@ BOOL vkWM_PickT(const vkSkinCPUData& d, CKinematics* P, IKinematics::pick_result
     return FALSE;
 }
 
+// A mark in the making: its faces and where their corners are now.
+struct WMCand { CSkeletonWallmark::Corner C[3]; Fvector p[3], n[3]; };
+thread_local xr_vector<WMCand> t_wmCand;
+
 template <typename TV>
-void vkWM_FillT(const vkSkinCPUData& d, CKinematics* P, const Fmatrix& view,
-                CSkeletonWallmark& wm, const Fvector& normal, float size, u16 bone)
+void vkWM_FillT(const vkSkinCPUData& d, CKinematics* P, const Fvector& at, float size, u16 bone)
 {
     const auto& boneFaces = d.boneFaces();
     if (bone >= boneFaces.size()) return;
@@ -182,31 +189,78 @@ void vkWM_FillT(const vkSkinCPUData& d, CKinematics* P, const Fmatrix& view,
         Fvector p[3];
         for (u32 k = 0; k < 3; ++k)
             p[k] = vkWM_SkinCached(slot, verts, P, d.indices[idx + k]);
-        Fvector test_normal;
-        test_normal.mknormal(p[0], p[1], p[2]);
-        if (test_normal.dotproduct(normal) < EPS)
+        if (!CDB::TestSphereTri(at, size, p))
             continue;
-        if (CDB::TestSphereTri(wm.ContactPoint(), size, p))
-        {
-            // the face's record only for the faces the decal takes
-            CSkeletonWallmark::WMFace F;
-            for (u32 k = 0; k < 3; ++k) {
-                const TV& v = verts[d.indices[idx + k]];
-                u16 b[4]; float w[3];
-                vkWM_Extract(v, b, w);
-                for (int j = 0; j < 4; ++j) F.bone_id[k][j] = b[j];
-                for (int j = 0; j < 3; ++j) F.weight[k][j] = w[j];
-                F.vert[k].set(v.P);
+        WMCand& c = t_wmCand.emplace_back();
+        for (u32 k = 0; k < 3; ++k) {
+            const u32 vi = d.indices[idx + k];
+            const TV& v = verts[vi];
+            u16 b[4]; float w[3];
+            vkWM_Extract(v, b, w);
+            for (int j = 0; j < 4; ++j) c.C[k].bone_id[j] = b[j];
+            for (int j = 0; j < 3; ++j) c.C[k].weight[j] = w[j];
+            c.C[k].vert.set(v.P);
+            c.p[k] = p[k];
+            if (slot.nrmStamp[vi] != t_wmEpoch) {
+                Fvector tip; tip.mad(v.P, v.N, 0.01f);
+                slot.nrm[vi].sub(vkWM_Skin(P, tip, b, w), p[k]).normalize_safe();
+                slot.nrmStamp[vi] = t_wmEpoch;
             }
-            Fvector UV;
-            for (u32 k = 0; k < 3; ++k) {
-                view.transform_tiny(UV, p[k]);
-                F.uv[k].x = (1 + UV.x) * .5f;
-                F.uv[k].y = (1 - UV.y) * .5f;
-            }
-            wm.m_Faces.push_back(F);
+            c.n[k] = slot.nrm[vi];
         }
     }
+}
+
+// The mark is thrown along the hit, and it thins out where the surface turns away from it or drops back.
+// Decided at the corners, and once for all corners in one place: a face taken or left as a whole would cut
+// the mark along the triangle, and a seam of the model (two corners, two normals) would show as an edge.
+void vkWM_Finish(CSkeletonWallmark& wm, const Fmatrix& view, const Fvector& normal, float size)
+{
+    struct Key { s32 x, y, z; bool operator==(const Key& o) const { return x == o.x && y == o.y && z == o.z; } };
+    struct Hash { size_t operator()(const Key& k) const { return size_t(u32(k.x) * 73856093u ^ u32(k.y) * 19349663u ^ u32(k.z) * 83492791u); } };
+    struct Place { Fvector n; u32 corner; };
+    static thread_local std::unordered_map<Key, Place, Hash> places;
+    places.clear();
+    const auto key = [](const Fvector& p) { return Key{ iFloor(p.x * 5000.f + 0.5f), iFloor(p.y * 5000.f + 0.5f), iFloor(p.z * 5000.f + 0.5f) }; };
+    for (const WMCand& c : t_wmCand)
+        for (u32 k = 0; k < 3; ++k)
+            places.try_emplace(key(c.p[k]), Place{ { 0.f, 0.f, 0.f }, u32(-1) }).first->second.n.add(c.n[k]);
+    const auto ramp = [](float a, float b, float x) { x = clampr((x - a) / (b - a), 0.f, 1.f); return x * x * (3.f - 2.f * x); };
+    const auto same = [](const CSkeletonWallmark::Corner& a, const CSkeletonWallmark::Corner& b) {
+        return !std::memcmp(&a.vert, &b.vert, sizeof(a.vert)) && !std::memcmp(a.bone_id, b.bone_id, sizeof(a.bone_id)) && !std::memcmp(a.weight, b.weight, sizeof(a.weight));
+    };
+    for (WMCand& c : t_wmCand)
+    {
+        Place* at[3];
+        float most = 0.f;
+        Fvector2 lo{ flt_max, flt_max }, hi{ -flt_max, -flt_max };
+        for (u32 k = 0; k < 3; ++k) {
+            CSkeletonWallmark::Corner& o = c.C[k];
+            at[k] = &places.find(key(c.p[k]))->second;
+            Fvector n = at[k]->n, UV;
+            n.normalize_safe();
+            view.transform_tiny(UV, c.p[k]);
+            o.uv.set((1 + UV.x) * .5f, (1 - UV.y) * .5f);
+            o.reach = ramp(0.f, 0.5f, n.dotproduct(normal)) * (1.f - ramp(0.6f, 1.3f, _abs(UV.z)));
+            most = _max(most, o.reach);
+            lo.set(_min(lo.x, o.uv.x), _min(lo.y, o.uv.y)); hi.set(_max(hi.x, o.uv.x), _max(hi.y, o.uv.y));
+        }
+        CSkeletonWallmark::Tri t;
+        Fvector n; n.mknormal(c.p[0], c.p[1], c.p[2]);
+        t.soft  = most > 0.f && hi.x > 0.f && hi.y > 0.f && lo.x < 1.f && lo.y < 1.f;   // the picture gets here
+        t.faced = n.dotproduct(normal) >= EPS && CDB::TestSphereTri(wm.ContactPoint(), size, c.p);
+        if (!t.soft && !t.faced) continue;
+        for (u32 k = 0; k < 3; ++k) {
+            u32& known = at[k]->corner;
+            if (known == u32(-1) || !same(wm.m_Corners[known], c.C[k])) {
+                known = u32(wm.m_Corners.size());
+                wm.m_Corners.push_back(c.C[k]);
+            }
+            t.corner[k] = known;
+        }
+        wm.m_Tris.push_back(t);
+    }
+    t_wmCand.clear();
 }
 
 BOOL vkWM_PickChild(dxRender_Visual* child, CKinematics* P, IKinematics::pick_result& r,
@@ -223,16 +277,15 @@ BOOL vkWM_PickChild(dxRender_Visual* child, CKinematics* P, IKinematics::pick_re
     return FALSE;
 }
 
-void vkWM_FillChild(dxRender_Visual* child, CKinematics* P, const Fmatrix& view,
-                    CSkeletonWallmark& wm, const Fvector& normal, float size, u16 bone)
+void vkWM_FillChild(dxRender_Visual* child, CKinematics* P, const Fvector& at, float size, u16 bone)
 {
     const vkSkinCPUData* d = vk_child_wmData(child);
     if (!d || d->indices.empty()) return;
     switch (d->links) {
-    case 1: vkWM_FillT<vertBoned1W>(*d, P, view, wm, normal, size, bone); break;
-    case 2: vkWM_FillT<vertBoned2W>(*d, P, view, wm, normal, size, bone); break;
-    case 3: vkWM_FillT<vertBoned3W>(*d, P, view, wm, normal, size, bone); break;
-    case 4: vkWM_FillT<vertBoned4W>(*d, P, view, wm, normal, size, bone); break;
+    case 1: vkWM_FillT<vertBoned1W>(*d, P, at, size, bone); break;
+    case 2: vkWM_FillT<vertBoned2W>(*d, P, at, size, bone); break;
+    case 3: vkWM_FillT<vertBoned3W>(*d, P, at, size, bone); break;
+    case 4: vkWM_FillT<vertBoned4W>(*d, P, at, size, bone); break;
     }
 }
 
@@ -354,6 +407,8 @@ void CKinematics::Load(const char* N, IReader* data, const u32 dwFlags)
     // Msg				("skeleton: %s",N);
     LoadProf::Scope _lpKin("kin.bones");
     inherited::Load(N, data, dwFlags);
+    // Kinematics uses the shared FHierrarhyVisual loader, not the static Vulkan one.
+    LocateApertures(children);
 
     pUserData = nullptr;
     m_lod = nullptr;
@@ -947,7 +1002,8 @@ void CKinematics::wallmark_calculate_details::add_wallmark_internal(CKinematics*
 
     // collect collide boxes
     Fsphere test_sphere;
-    test_sphere.set(cp, size);
+    const float corner = size * 1.28f;   // the corner of the picture, 0.9 * sqrt(2) from its middle
+    test_sphere.set(cp, corner);
     U16Vec test_bones;
     test_bones.reserve(parent->LL_BoneCount());
     for (u16 k = 0; k < parent->LL_BoneCount(); k++)
@@ -981,7 +1037,8 @@ void CKinematics::wallmark_calculate_details::add_wallmark_internal(CKinematics*
     LoadProf::Scope _lp_fill("wm.fill");
     for (u32 i = 0; i < parent->children.size(); i++)
         for (u16& test_bone : test_bones)
-            vkWM_FillChild(parent->children[i], parent, mView, *wm, normal, size, test_bone);
+            vkWM_FillChild(parent->children[i], parent, cp, corner, test_bone);
+    vkWM_Finish(*wm, mView, normal, size);
 
     {
         parent->wallmarks_lock.lock();
@@ -1104,92 +1161,47 @@ void CKinematics::RenderWallmark(intrusive_ptr<CSkeletonWallmark> wm, FVF::LIT*&
     ZoneScoped;
 
     // skin vertices
-    for (u32 f_idx = 0; f_idx < wm->m_Faces.size(); f_idx++)
+    static thread_local xr_vector<Fvector> at;
+    at.resize(wm->m_Corners.size());
+    for (size_t i = 0; i < at.size(); ++i)
     {
-        const CSkeletonWallmark::WMFace F = wm->m_Faces[f_idx];
-        const float w = (Device.fTimeGlobal - wm->TimeStart()) / ps_r__WallmarkTTL;
-        for (u32 k = 0; k < 3; k++)
+        const CSkeletonWallmark::Corner& o = wm->m_Corners[i];
+        wm->XFORM()->transform_tiny(at[i], vkWM_Skin(this, o.vert, o.bone_id, o.weight));
+        // vk: lift the decal towards the CAMERA — its triangles are exactly
+        // coplanar with the body mesh (z-fight flicker otherwise). Statics
+        // solve this with a build-time normal push; a skinned surface
+        // deforms every frame, so push at skinning time instead (R4 shifts
+        // the projection matrix — Device.mProject is unusable on VK).
+        Fvector toCam;
+        toCam.sub(Device.vCameraPosition, at[i]);
+        const float len = toCam.magnitude();
+        if (len > EPS)
+            at[i].mad(at[i], toCam.div(len), 0.012f);
+    }
+    // vk: straight alpha blend (our PBM_BLEND pipeline) — R4 wrote the
+    // AGE into alpha for an inverse-alpha blender; we write the
+    // remaining-life fade directly. Capped at ~0.7 so the cloth/armor
+    // texture reads through the blood — "soaked in", not a sticker.
+    const float w = (Device.fTimeGlobal - wm->TimeStart()) / ps_r__WallmarkTTL;
+    const int aC = clampr(iFloor((1.f - w) * 178.f), 0, 255);
+    for (const CSkeletonWallmark::Tri& t : wm->m_Tris)
+    {
+        if (ps_r_blood ? !t.soft : !t.faced)
+            continue;
+        if (ps_r_blood)
         {
-            Fvector P;
-            if (F.bone_id[k][0] == F.bone_id[k][1])
-            {
-                // 1-link
-                Fmatrix& xform0 = LL_GetBoneInstance(F.bone_id[k][0]).mRenderTransform;
-                xform0.transform_tiny(P, F.vert[k]);
-            }
-            else if (F.bone_id[k][1] == F.bone_id[k][2])
-            {
-                // 2-link
-                Fvector P0, P1;
-                Fmatrix& xform0 = LL_GetBoneInstance(F.bone_id[k][0]).mRenderTransform;
-                Fmatrix& xform1 = LL_GetBoneInstance(F.bone_id[k][1]).mRenderTransform;
-                xform0.transform_tiny(P0, F.vert[k]);
-                xform1.transform_tiny(P1, F.vert[k]);
-                P.lerp(P0, P1, F.weight[k][0]);
-            }
-            else if (F.bone_id[k][2] == F.bone_id[k][3])
-            {
-                // 3-link
-                Fvector P0, P1, P2;
-                Fmatrix& xform0 = LL_GetBoneInstance(F.bone_id[k][0]).mRenderTransform;
-                Fmatrix& xform1 = LL_GetBoneInstance(F.bone_id[k][1]).mRenderTransform;
-                Fmatrix& xform2 = LL_GetBoneInstance(F.bone_id[k][2]).mRenderTransform;
-                xform0.transform_tiny(P0, F.vert[k]);
-                xform1.transform_tiny(P1, F.vert[k]);
-                xform2.transform_tiny(P2, F.vert[k]);
-                const float w0 = F.weight[k][0];
-                const float w1 = F.weight[k][1];
-                P0.mul(w0);
-                P1.mul(w1);
-                P2.mul(1 - w0 - w1);
-                P = P0;
-                P.add(P1);
-                P.add(P2);
-            }
-            else
-            {
-                // 4-link
-                Fvector PB[4];
-                for (int i = 0; i < 4; ++i)
-                {
-                    Fmatrix& xform = LL_GetBoneInstance(F.bone_id[k][i]).mRenderTransform;
-                    xform.transform_tiny(PB[i], F.vert[k]);
-                }
-
-                float s = 0.f;
-                for (int i = 0; i < 3; ++i)
-                {
-                    PB[i].mul(F.weight[k][i]);
-                    s += F.weight[k][i];
-                }
-                PB[3].mul(1 - s);
-
-                P = PB[0];
-                for (int i = 1; i < 4; ++i)
-                    P.add(PB[i]);
-            }
-            wm->XFORM()->transform_tiny(V->p, P);
-            // vk: lift the decal towards the CAMERA — its triangles are exactly
-            // coplanar with the body mesh (z-fight flicker otherwise). Statics
-            // solve this with a build-time normal push; a skinned surface
-            // deforms every frame, so push at skinning time instead (R4 shifts
-            // the projection matrix — Device.mProject is unusable on VK).
-            {
-                Fvector toCam;
-                toCam.sub(Device.vCameraPosition, V->p);
-                const float len = toCam.magnitude();
-                if (len > EPS)
-                    V->p.mad(V->p, toCam.div(len), 0.012f);
-            }
-            V->t.set(F.uv[k]);
-            // vk: straight alpha blend (our PBM_BLEND pipeline) — R4 wrote the
-            // AGE into alpha for an inverse-alpha blender; we write the
-            // remaining-life fade directly. Capped at ~0.7 so the cloth/armor
-            // texture reads through the blood — "soaked in", not a sticker.
-            int aC = iFloor((1.f - w) * 178.f);
-            clamp(aC, 0, 255);
-            V->color = color_rgba(255, 255, 255, aC);
-            V++;
+            // The body is drawn without its inside faces, and a mark on one would hang in the air.
+            Fvector n, eye;
+            n.mknormal(at[t.corner[0]], at[t.corner[1]], at[t.corner[2]]);
+            eye.sub(Device.vCameraPosition, at[t.corner[0]]);
+            if (n.dotproduct(eye) <= 0.f)
+                continue;
+        }
+        for (const u32 k : t.corner)
+        {
+            const CSkeletonWallmark::Corner& o = wm->m_Corners[k];
+            // r = the reach, vk_wallmarks.cpp takes it out again
+            (V++)->set(at[k], color_rgba(ps_r_blood ? iFloor(o.reach * 255.f) : 255, 255, 255, aC), o.uv.x, o.uv.y);
         }
     }
     wm->XFORM()->transform_tiny(wm->m_Bounds.P, wm->m_LocalBounds.P);

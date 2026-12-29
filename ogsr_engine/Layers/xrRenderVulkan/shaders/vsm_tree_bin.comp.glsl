@@ -26,6 +26,9 @@ layout(set = 0, binding = 3) buffer CasterPages { uint casterPages[]; };        
 layout(set = 0, binding = 4) buffer Indirect    { uint indirect[]; };            // 5 u32 per tree (per-mode buffer); firstInstance = arena base
 layout(set = 0, binding = 5) buffer Stats       { uint stats[]; };               // [0]=draws [1]=instances [2]=maxPages [3]=dynInst [4]=hzbCulled [5]=rmaskCulled [6]=ARENA CURSOR [7]=arena drops
 layout(set = 0, binding = 6) readonly buffer SlotDirty { uint slotDirty[]; };     // STATIC dirty set (mode 0 only)
+
+#include "vsm_dirty.glsl"   // touchesDirty
+
 layout(set = 0, binding = 7) buffer DynUsed     { uint dynUsed[]; };             // mode 1: dyn slot -> has-caster flag (resolve gate). mode 0: bound to the residency's clear-draw command, so dynUsed[1] = the frame's static DIRTY PAGE COUNT
 layout(set = 0, binding = 8) readonly buffer NearFlags { uint nearFlags[]; };     // tree -> 1 if in the NEAR (dynamic wind) set
 layout(set = 0, binding = 9) readonly buffer PageMax   { float pageMax[]; };       // shadow-HZB: per STATIC slot, max prior depth (1.0 = no occlusion)
@@ -89,7 +92,7 @@ void groupMain()
     const uint c = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
     const uint t = gl_LocalInvocationIndex;
     if (c >= pc.casterCount) return;                     // uniform per group
-    const bool pass = (nearFlags[c] & 1u) != 0u;
+    const bool pass = (nearFlags[c] & 9u) == 1u; // bit 3 belongs to the sun BLAS
     TreeMeta m = meta[c];
     if (!pass) {                                         // far tree: inst = 0, abase = 0 (as before)
         if (t == 0u) {
@@ -114,6 +117,7 @@ void groupMain()
             s_rng[L]  = ivec4(0);
             s_lohi[L] = vec4(0.0);
             VSM_PAGE_RANGE(L, lp, R, lo, hi, p0, p1);
+            if (pc.mode == 0u && !touchesDirty(L, p0, p1)) continue;
             s_rng[L]  = ivec4(p0, p1 - p0 + ivec2(1));
             s_lohi[L] = vec4(lo, hi);
             acc += uint(s_rng[L].z * s_rng[L].w);
@@ -194,7 +198,7 @@ void main()
     // Near/far split: each tree casts into exactly ONE atlas per frame. Test BIT 0 only —
     // the upper bits carry the crown-hull tiers (bit1 = near-hull, bit2 = far-hull, see
     // vsm_hull_cmd.comp) and must not flip a far tree into the dynamic pass.
-    bool pass = (pc.mode == 1u) ? ((nearFlags[c] & 1u) != 0u) : ((nearFlags[c] & 1u) == 0u);
+    bool pass = (nearFlags[c] & 9u) == pc.mode;
     // mode 0, no dirty static page this frame: acceptPage() rejects every (tree, page) pair
     // (slotDirty is all zero), so cnt would be 0 for every tree after a six-level page walk
     // each. dirty == 0 is the steady state of a parked or slowly moving camera. Skip the
@@ -210,6 +214,7 @@ void main()
     if (pass)
     for (int L = 0; L < VSM_LEVELS; ++L) {
         VSM_PAGE_RANGE(L, lp, R, lo, hi, p0, p1);
+        if (pc.mode == 0u && !touchesDirty(L, p0, p1)) continue;
         for (int py = p0.y; py <= p1.y; ++py)
         for (int px = p0.x; px <= p1.x; ++px)
             if (acceptPage(L, ivec2(px, py), lo, hi, nearestD, true) != VSM_UNMAPPED) ++cnt;
@@ -228,6 +233,7 @@ void main()
             uint w = 0u;
             for (int L = 0; L < VSM_LEVELS; ++L) {
                 VSM_PAGE_RANGE(L, lp, R, lo, hi, p0, p1);
+                if (pc.mode == 0u && !touchesDirty(L, p0, p1)) continue;
                 for (int py = p0.y; py <= p1.y; ++py)
                 for (int px = p0.x; px <= p1.x; ++px) {
                     uint slot = acceptPage(L, ivec2(px, py), lo, hi, nearestD, false);

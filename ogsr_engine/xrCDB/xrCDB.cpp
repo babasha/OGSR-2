@@ -204,7 +204,8 @@ bool MODEL::cache_save(const char* path, u64 key)
         ok = write_all(f, scratch.data(), n * sizeof(AABBNoLeafNode));
     }
 
-    fclose(f);
+    if (fclose(f) != 0)
+        ok = false;
     if (!ok)
     {
         remove(XR_OSPATH(tmp));

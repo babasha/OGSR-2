@@ -58,6 +58,7 @@ namespace VK { namespace WorldGPU {
 // the end of the render load phase (dynamic spawns add visuals after that, so
 // nothing may read a stale list later).
 const xr_vector<vkFVisual*>& LeafVisuals();
+void DrawnSlice(vkFVisual* fv, u32& first, u32& count);   // the finest index range actually drawn
 void ReleaseLeafVisuals();
 
 // One cullable ENTRY: either a whole mesh (material fragment) or one cluster
@@ -236,6 +237,13 @@ void DrawDebug(VkCommandBuffer cmd, const Fmatrix& viewProj, int mode, DrawSet s
 // (VSM pages, cascade static maps) never changes from camera motion.
 
 // Raw data exports (the VSM bin builds its own descriptor sets over these).
+// Bindless groups share pipeline state only. Entry materials use these
+// dense indices, in the same order as the raster descriptor table.
+VkBuffer EntryMaterialBuffer();
+VkDescriptorSet CurrentBindless();
+u32 BindlessMaterialCount();
+const WorldMaterial* BindlessMaterial(u32 index);
+bool GroupUsesEntryMaterials(u32 group);
 VkBuffer MetaBuffer();        // GpuMeshMeta[] SSBO (80 B entries)
 VkBuffer GroupBaseBuffer();   // per-group cmd-region base (= entryOffset)
 u32      EntryCount();        // total cullable entries (dispatch size)

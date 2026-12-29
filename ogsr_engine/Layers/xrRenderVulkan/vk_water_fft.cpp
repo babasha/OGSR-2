@@ -357,7 +357,7 @@ void Destroy()
     if (s_sampler)   { vkDestroySampler(dev, s_sampler, nullptr);            s_sampler = VK_NULL_HANDLE; }
     auto killImg = [&](VkImage& img, VmaAllocation& a, VkImageView& v) {
         if (v)   { vkDestroyImageView(dev, v, nullptr); v = VK_NULL_HANDLE; }
-        if (img) { vmaDestroyImage(VulkanHW.m_Allocator, img, a); img = VK_NULL_HANDLE; a = VK_NULL_HANDLE; }
+        if (img) { VK::Vram::DestroyImage(VulkanHW.m_Allocator, img, a); img = VK_NULL_HANDLE; a = VK_NULL_HANDLE; }
     };
     killImg(s_h0, s_h0A, s_h0V);
     killImg(s_spec, s_specA, s_specV);

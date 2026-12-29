@@ -5,6 +5,7 @@
 // Per-instance (binding 1): 3 transform rows + color (sun, giPacked, tuft coverage, hemi)
 
 layout(location = 0) in vec3  aPos;
+#include "detail_leaf.glsl"
 layout(location = 1) in vec2  aUV;
 layout(location = 2) in float aHeight;
 layout(location = 3) in vec4  aInstRow0;
@@ -54,6 +55,43 @@ layout(location = 4) out vec3  vWPos;         // world-space position (shadow lo
 // the GRASS_GI_INST fragment twin; the per-pixel twin simply leaves the output
 // unread, which the interface rules allow — ONE vertex shader serves both.
 layout(location = 5) flat out uint  vGI9;
+layout(location = 7) out vec4 vLeaf;
+layout(location = 9) flat out vec3 vRoot;
+layout(location = 8) out vec3 vLeafContact;
+layout(std430,set=0,binding=2) readonly buffer GrassTransport { uint w[]; } gt;
+
+// The bake is indexed by the unbent root, never by a compacted instance ID.
+// The table lives after the normal generator metadata in the same SSBO.
+void applyTransport(mat4x3 inst) {
+    uint start=uint(pc.vConsts.w);
+    uint size=uint(gt.w.length());
+    if(start+8u>=size || gt.w[start]!=0x31545247u)return;
+    uvec2 cell=uvec2(ivec2(round(inst[3].xz*32.)))&65535u;
+    uint key=cell.x|(cell.y<<16);
+    uint count=gt.w[start+3u],lo=0u,hi=count;
+    uint rows=start+8u,first=rows+4u*count;
+    if(count>4096u || first>=size)return;
+    while(lo<hi){
+        uint mid=(lo+hi)>>1;
+        if(gt.w[rows+4u*mid]<key)lo=mid+1u;
+        else hi=mid;
+    }
+    uint row=rows+4u*lo;
+    if(lo>=count || gt.w[row]!=key)return;
+    if(length(unpackHalf2x16(gt.w[row+3u])-inst[0].xz)>.002)return;
+    uint offset=gt.w[row+1u],index=uint(gl_VertexIndex);
+    if(index>=gt.w[row+2u] || offset>=size-first || index>=size-first-offset)return;
+    vec4 sample4=unpackUnorm4x8(gt.w[first+offset+index]);
+    vec2 visibility=pc.vConsts.z<1.5 ? sample4.xy : sample4.zw;
+    float weight=1.-smoothstep(8.,12.,distance(inst[3],L.eye_pos.xyz));
+    // The indirect sky integral is independent of time. Hand direct light
+    // back to the live five-cone approximation away from the baked sun.
+    vec3 direction=uintBitsToFloat(uvec3(gt.w[start+4u],gt.w[start+5u],gt.w[start+6u]));
+    float direct=weight*smoothstep(.995,.9999,dot(direction,-L.sun_dir.xyz));
+    vLeaf.w=sign(vLeaf.w)*mix(abs(vLeaf.w),max(visibility.x,1./512.),weight);
+    vLeafContact.x=mix(vLeafContact.x,visibility.y,direct);
+    vLeafContact.z=direct;
+}
 layout(location = 6) flat out float vCoverage;
 #endif
 
@@ -66,10 +104,10 @@ void main()
         vec3(aInstRow0.w, aInstRow1.w, aInstRow2.w));
 
     vec3 base = inst * vec4(aPos, 1.0);
-    vec3 worldPos = grassPose(base, aHeight, aPos.y * aInstRow1.y, pc.wind_params, pc.wsetup_grass,
+    vec3 worldPos = grassPose(base, aHeight, (isLeaf(aUV) ? .38 : 1.) * aPos.y * aInstRow1.y, pc.wind_params, pc.wsetup_grass,
                              pc.wind_anim, pc.wind_params.w, 0);
     gl_Position = pc.mViewProj * vec4(worldPos, 1.0);
-    vUV         = aUV;
+    vUV         = leafUV(aUV);
 
     // Baked per-slot scalars for the fragment: hemi occlusion is lit there with
     // the SAME sky-cube ambient the world ground uses (skyAmbientUp), so grass
@@ -91,11 +129,30 @@ void main()
         vLight *= 1.0 - fog;
     }
 #else
+    vLeaf = leafFrame(aUV,mat3(inst));
+    vLeafContact = vec3(-1.,1.,0.);
+    if(all(lessThanEqual(aUV,vec2(-16777216.)))) {
+        vec3 reflected=reflect(normalize(worldPos-L.eye_pos.xyz),vLeaf.xyz);
+        vLeafContact.x=leafContact(aUV,mat3(inst),-L.sun_dir.xyz);
+        vLeafContact.y=leafContact(aUV,mat3(inst),reflected);
+    }
     vHemi   = aInstColor.a;
     vSunOcc = aInstColor.r;
+    vRoot = inst[3].xyz;
     vWPos   = worldPos;
     vHeight = aHeight;
     vCoverage = aInstColor.b;
+    if(vCoverage<0.) {
+        uint packed=uint(-vCoverage)-1u;
+        vCoverage=float(packed>>16)/255.;
+        vec4 sky=vec4((uvec4(packed)>>uvec4(0,4,8,12))&15u)/15.;
+        float layer=clamp((base.y-inst[3].y)*5.,0.,3.);
+        int i=min(2,int(layer));
+        float openSky=mix(sky[i],sky[i+1],layer-float(i));
+        // Preserve the broad-leaf sign even for a fully sheltered root.
+        vLeaf.w*=mix(max(openSky,1./32.),1.,smoothstep(8.,12.,length(base-L.eye_pos.xyz)));
+    }
+    if(pc.vConsts.z>.5 && vLeafContact.x>=0. && vCoverage>=0.)applyTransport(inst);
     vGI9    = aGIField;
 #endif
 }

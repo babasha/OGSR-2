@@ -1719,8 +1719,21 @@ void CRenderDevice::message_loop()
     }
 }
 
+// XROS_BACKGROUND=1: an automated run on a machine somebody is working on. The
+// window stays outside the desktop and never takes the focus, the engine keeps
+// drawing as if it had it, and mouse and keyboard remain with the user. Commands
+// come through XROS_CLIENT_CONSOLE.
+bool BackgroundRun()
+{
+    static const bool on = []() { const char* e = std::getenv("XROS_BACKGROUND"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 void CRenderDevice::ShowMainWindow() const
 {
+    if (BackgroundRun())
+        return; // the renderer has already placed and shown it
+
     ShowWindow(m_hWnd, SW_SHOWNORMAL);
     SetForegroundWindow(m_hWnd);
 
@@ -1766,6 +1779,11 @@ void CRenderDevice::Run()
     HideSplash();
 
     ShowMainWindow();
+    if (BackgroundRun())
+    {
+        Msg("* [XROS_BACKGROUND] no focus, no input, window outside the desktop");
+        OnWM_Activate(WA_ACTIVE, 0); // no WM_ACTIVATE will ever come
+    }
 
     pInput->clip_cursor(true);
 
@@ -1881,7 +1899,7 @@ void CRenderDevice::OnWM_Activate(WPARAM wParam, LPARAM lParam)
 {
     const u16 fActive = LOWORD(wParam);
     const BOOL fMinimized = (BOOL)HIWORD(wParam);
-    const BOOL bWndActive = (fActive != WA_INACTIVE) && !fMinimized ? TRUE : FALSE;
+    const BOOL bWndActive = BackgroundRun() || ((fActive != WA_INACTIVE) && !fMinimized) ? TRUE : FALSE;
 
     const BOOL isGameActive = (!g_loading_events.empty() || (psDeviceFlags.is(rsAlwaysActive)) || bWndActive) ? TRUE : FALSE;
 

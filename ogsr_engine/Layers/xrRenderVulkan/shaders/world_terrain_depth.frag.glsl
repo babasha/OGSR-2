@@ -49,6 +49,7 @@ void main()
     float pomShadow, pomAO, detH;
     vec2 pUVs[4];
     vec4 pomHits;
+    streetSample(vWorldPos,geomN);
     terrainPOM4(vDetailUV, mask, geomN, vWorldPos, pUVs, pomHits, pomShadow, pomAO, detH, false);
 
     gl_FragDepth = max(gl_FragCoord.z, terrainZoffDepth(pc.mvp, vWorldPos, geomN, detH, gl_FragCoord.z));

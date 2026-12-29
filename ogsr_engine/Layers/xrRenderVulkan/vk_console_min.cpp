@@ -11,11 +11,13 @@
 // CCC_VideoMemoryStats, ...) that reach into RImplementation / HW.stats_manager
 // are stripped — Settings menu only needs the value/token registrations.
 #include "stdafx.h"
+#define VK_SAVE_SUN_RAYS
 
 #include "../xrRender/xrRender_console.h"
 #include "vk_profiler.h"   // VK::Prof::RequestMark — the `vk_perf` MARK command
 #include "vk_texture_stream.h"   // VK::TextureStreamer — video_memory_stats
 #include "vk_vram_stats.h"       // VK::Vram::DumpVmaJson — r_vram_dump
+#include "vk_bad_value.h"        // VK::BadValue — GPU NaN / Inf / firefly detector
 #include "vk_water_ripple.h"     // VK::WaterRipple::Splat — the r_wtr_drop probe
 #include "vk_UIPipeline.h"       // VulkanUI::TraceUIPass — the `ui_pass_trace` command
 #include "vk_pass_registry.h"  // VK::DumpPassDeps — the `vk_pass_deps` command
@@ -27,6 +29,8 @@ enum {
     NVSDK_NGX_DLSS_Hint_Render_Preset_F       = 6,
     NVSDK_NGX_DLSS_Hint_Render_Preset_J       = 10,
     NVSDK_NGX_DLSS_Hint_Render_Preset_K       = 11,
+    NVSDK_NGX_DLSS_Hint_Render_Preset_L       = 12,
+    NVSDK_NGX_DLSS_Hint_Render_Preset_M       = 13,
 };
 // RR uses a separate preset family from SR. Preset F requires the
 // DLSS 310.9.1 or newer runtime. Older runtimes can fall back to default.
@@ -58,7 +62,10 @@ u32 ps_preset = 5;   // Switch по умолчанию: дальше работ�
 // 📏Замер Potato: default 15.70 / minimum 7.89 / potato 5.51 мс, GPU 1.06 мс против CPU 4.00.
 // ⚠Токен идёт ПЕРВЫМ: список читается сверху вниз как «от дешёвого к дорогому».
 // "Potato" в конце — синоним для старых user.ltx (сохраняется уже как Switch: имя берётся по первому совпадению).
-constexpr xr_token qpreset_token[] = {{"Switch", 5}, {"Minimum", 0}, {"Low", 1}, {"Default", 2}, {"High", 3}, {"Extreme", 4}, {"Potato", 5}, {nullptr, 0}};
+constexpr xr_token qpreset_token[] = {{"Switch", 5}, {"Minimum", 0}, {"Low", 1}, {"Default", 2}, {"High", 3}, {"Extreme", 4}, {"RT", 6}, {"RT High", 7}, {"Potato", 5}, {nullptr, 0}};
+// RT High: EXTREME plus the VDDGI set every GI measurement ran with, on DLAA
+// (rspec_vk_rt_high.ltx, docs/VDDGI-rt-preset.md). RT: the same features for
+// weaker cards, DLSS Balanced and the lighter Ray Reconstruction model.
 
 u32 ps_r_ao_quality = 0;
 constexpr xr_token qssao_token[] = {{"st_opt_off", 0},
@@ -212,7 +219,7 @@ float ps_r_rtgi_debug_dist = 200.f; // primary-ray range (m); the bubble clamps 
 //
 // Thirteen defaults moved together — r_rt_src, r_ddgi, r_ddgi_light, r_ddgi_spacing,
 // r_ddgi_cascades, r_gather, r_gather_light, r_gi_flat, r_wrc, r_wrc_skyvis,
-// r_wrc_skyvis_bounce, r_wrc_shade_max, r_rt_albedo (and, since step 6, r_gi_froxel —
+// r_wrc_bounce, r_wrc_shade_max, r_rt_albedo (and, since step 6, r_gi_froxel —
 // which follows them because it is the same field, resampled, not a new opinion about
 // it). They are ONE configuration, not thirteen opinions: each was measured against
 // the others over the session recorded
@@ -244,6 +251,8 @@ int   ps_r_ddgi_dim_xz      = 16;     // probes along X and Z, PER CASCADE
 int   ps_r_ddgi_dim_y       = 8;      // probes along Y, per cascade
 // 64, not 32: with a cascade costing 1/8 of the old full update there is room to buy
 // back the noise, which is what lets the hysteresis drop and the field react faster.
+int   ps_r_ddgi_guiding = 0; // 1 radiance, 2 camera openings, 3 level openings
+int   ps_r_ddgi_adaptive_rays = 0; // compact queue: trade rotated rays by probe variance
 int   ps_r_ddgi_rays        = 64;     // rays per probe per update
 // ⚠3 m, not 2, and the difference is visible: at 2 m the probe planes land close
 // enough to the terrain that many probes end up just UNDER it, where they trace
@@ -430,6 +439,12 @@ int   ps_r_ddgi_fixed_rays  = 32;
 // every N frames); 1 = cascade 0 — the one the player stands in and sees most of —
 // on every other frame, the outer ones sharing the rest.
 int   ps_r_ddgi_sched       = 1;
+int   ps_r_ddgi_events      = 0; // 1 light changes, 2 also throttle quiet background probes
+int   ps_r_ddgi_virtual     = 0; // 1 nearest ordinary, 2 all ordinary except outermost + light masks
+int   ps_r_ddgi_adaptive    = 0; // 0 off, 1 indoor, 2 force indoor, 3 indoor + wall/opening patch
+int   ps_r_ddgi_dark_stability = 0; // suppress false history resets in dark, high-variance probes
+int   ps_r_ddgi_budget      = 0; // soft probe cap per cascade visit, 0 = original demand policy
+int   ps_r_ddgi_sched_stats = 0; // log one GPU queue sample per 60 visits of each cascade
 // Its long-range partner (r_gather_field_clamp): past the finest cascades the
 // field is street-lit at ANY confidence, so where the gather prints the
 // fallback straight to the pixel it is capped by the BAKED HEMI — the offline
@@ -590,18 +605,21 @@ int   ps_r_gather          = 1;       // master gate (0 = the probe lookup, unto
 // The user's own verdict at three rays, before any of this: "всё чистенько".
 int   ps_r_gather_rays     = 3;       // rays per gather pixel (see the sweep above)
 float ps_r_gather_len      = 24.f;    // how far a gather ray reaches (m)
+int   ps_r_gather_portals  = 0;       // experimental daylight sampling in guiding mode 3; also affects eaves
 float ps_r_gather_dist     = 60.f;    // no gather past this view distance — beyond it the probe lookup
 float ps_r_gather_bias     = 0.05f;   // ray-origin offset along N (m)
-int   ps_r_gather_scale    = 2;       // 1 = half res, 2 = quarter, ... (the resolution knob idTech 8 calls "quality")
+int   ps_r_gather_scale    = 2;       // 0 = adaptive quarter/half, 1 = half, 2 = quarter
 // QUARTER RES SINCE 24-08, MEASURED A/B/A IN ONE FROZEN RUN on pripyat_full:
 // 34.5 -> 38.5 fps going to 2 and back down on the return leg, for a mean |delta|
 // of 4/255 in the frame - and most of THAT is the denoiser's own frame-to-frame
 // noise, not the resolution. One ray per pixel was never the sharp term; the
 // bilateral upsample (r_gather_upsample) and the 0.92 history are what carry the
 // detail, and both work as well off a quarter-res source.
-// Extreme opts into the centered L1 filter in gather_resolve.comp.glsl.
-// Other presets keep SH disabled. The measurements below describe the old
-// uncentered estimator and remain useful for in-game comparisons.
+// RT and Extreme use the centered L1 filter in gather_resolve.comp.glsl, other
+// presets keep SH disabled. Against path tracing on 12 views (15 Dec 2026) it
+// returns 0.89 of the true relief with correlation 0.88, and two bands fed by the
+// path tracer itself do no better (docs/VDDGI-relief.md). The measurements below
+// describe the old uncentered estimator.
 // ============================== HISTORY 2026-08-23 ================================
 // THE 2-BAND SH (r_gather_sh / r_gather_sh_k / r_gather_sh_temporal) — PARKED by the
 // user the day it landed: "визуально мне больше нравится r_gather_sh_k 0", i.e. the
@@ -648,6 +666,7 @@ int   ps_r_gather_scale    = 2;       // 1 = half res, 2 = quarter, ... (the res
 // ⚠It TRIPLES the pass's RGBA16F footprint (three tiles x raw + ping-pong) and adds
 // 3 taps per denoiser sample and 12 per shaded pixel, so it is off by default and
 // flipping it REBUILDS the targets, exactly like r_gather_scale.
+int   ps_r_sample_lamps = 0;
 int   ps_r_gather_sh       = 0;
 // How strongly the directional term counts. 1 = the calibrated value (the
 // reconstruction is exact for a linear field there); above it the term is
@@ -655,6 +674,23 @@ int   ps_r_gather_sh       = 0;
 // because the receiver's positivity limiter starts to bite. 0 = L0 alone, i.e. the
 // same image r_gather_sh 0 produces, but still paying for the buffers.
 float ps_r_gather_sh_k     = 1.0f;
+// r_gather_near_sun: a Gather ray that lands closer than this (m) takes the
+// reflected sun at its own hit point instead of the cache cell's average.
+// The cell spreads a narrow sunlit strip over 12.5-25 cm, which a receiver a
+// few centimetres away sees under a large solid angle. The cell keeps its
+// sky and bounce terms. 0 = off, the cell answers whole.
+float ps_r_gather_near_sun = 0.5f;
+// r_gi_escape: a daylight ray that runs out of reach (r_gather_len, r_wrc_skyvis_len,
+// both 24 m in the RT preset) without a hit used to count as sky. Along a rail
+// tunnel, down a stairwell or out of a window at the wall across the street that
+// is wrong: Agroprom and Garbage tunnels read 20-80x too bright, Bar rooms 10-30%.
+// Such a miss now continues to this distance, and a far hit takes the ordinary
+// hit path. Only a ray that gets out is sky. Balance mode only; 0 = off (the A/B).
+// Costs ~0.4 ms of Gather trace outdoors, nothing indoors (docs/VDDGI-rt-preset.md).
+// r_gi_escape_mask picks the users: 1 = world cache, 2 = Gather, 4 = the
+// r_gi_reference path tracer, which has to follow the same rule to be a reference.
+float ps_r_gi_escape = 0.f;
+int   ps_r_gi_escape_mask = 7;
 // r_ao_gi (06-09, the RTAO "too much black" audit, item 4): the ambient was
 // AO x (DDGI/gather) x POM AO x baked hemi — the traced term already carries its
 // own visibility, so the corner under a per-pixel gather counted its occlusion
@@ -743,6 +779,12 @@ int   ps_r_gather_debug    = 0;       // 1 = resolved, 2 = raw (pre-denoise), 3 
 // (theirs: screen → hashed world cache → volumes; ours has no middle link yet).
 // A miss costs nothing: the probe answer was going to be used anyway.
 
+// r_gather_scache: the screen cache below on/off. The previous frame carries
+// every lamp the raster drew, so with it on the gather bounces lamp light even
+// when r_ddgi_lights 0 keeps lamps out of the probes. A sealed Bar cellar read
+// 6e-4 against a lamp-free path-traced reference of exactly 0, and exactly 0
+// with the cache off. Compare lamp-lit places against r_gi_reference with 0.
+int   ps_r_gather_scache     = 1;
 float ps_r_gather_scache_tol = 0.04f;  // its depth test, RELATIVE to distance: 4% at 25 m = 1 m
 // ⭐⭐⭐THE SCREEN CACHE BYPASSES THE REFLECTANCE COMPENSATION, AND INDOORS THAT
 // WAS THE MISSING LIGHT (found 27-08 with the r_gi_probe pixel debugger, in
@@ -776,14 +818,6 @@ float ps_r_gi_froxel     = 1.0f;   // how much of a medium's ambient the field o
 // flat. At 1 a froxel next to a window scatters more when you look toward the
 // window, which is the whole reason for keeping a second band at all.
 float ps_r_gi_froxel_dir = 1.0f;
-// ⚠ THE GAIN EXISTS BECAUSE THE TWO SIDES ARE NOT THE SAME QUANTITY, and pretending
-// otherwise would make the blend an exposure knob wearing a GI costume. The probes
-// integrate the SH9 sky at the surface receivers' scale; the fog's flat fill is the
-// weather descriptor's ambient colour times r_vol_ambient. Those agree only by
-// coincidence. The self-audit prints BOTH numbers on one line — the field's mean
-// radiance and the flat fill it displaced — so this is set from a measurement and
-// not from taste.
-float ps_r_gi_froxel_gain = 1.0f;
 int   ps_r_gi_froxel_stats = 0;    // opt in to GPU counters and periodic audit logging
 
 // ⭐⭐CACHE #2: THE WORLD RADIANCE CACHE — the middle link of idTech 8's chain and
@@ -861,7 +895,7 @@ float ps_r_wrc_skyvis_len = 12.f;  // ⚠ MEDIUM range: past the BVH bubble a mi
 // the field's trilinear smoothness and zero per-cell noise. The 22-08
 // compounding was the field ADDED on top of an integrated hemisphere — mode 2
 // REMOVES the field instead, and the 0.9 albedo cap (rt_shade.glsl) plus
-// r_wrc_skyvis_bounce keep the cell<->cell loop gain below unity. ⚠ The known
+// r_wrc_bounce keep the cell<->cell loop gain below unity. ⚠ The known
 // risk re-admitted here is the old per-cell dice (8 rays x EMA ~38 effective
 // samples) for COVERED cells only — if the world-anchored bright/dark cell
 // pattern returns indoors, raise r_wrc_skyvis before touching anything else.
@@ -924,6 +958,13 @@ float ps_r_wrc_field_clamp = 2.f;   // ceiling = k x measured injection; 0 = off
 // quantile — the honest side for an enclosure. Steady inputs (sun, open sky,
 // the field read) only feel a slower ramp on GENUINE brightening. 1 = symmetric.
 float ps_r_wrc_ema_up      = 0.25f;
+int   ps_r_wrc_response    = 1;
+float ps_r_wrc_window_focus = 2.f;
+// r_gather_origin: extra push of the Gather ray origin towards the camera (m,
+// plus 0.5% of depth), out of floor/wall creases. 0 = off. The reference too.
+float ps_r_gather_origin = 0.f;
+float ps_r_wrc_bounce      = 1.f; // fraction of reflected radiance returned by neighbouring cache cells
+float ps_r_wrc_window      = 0.f; // experimental diffuse sky through level openings
 // Bloom add strength in the tonemap composite (was a constexpr 0.8 with no
 // console reach — "is this glow the bloom?" could not be asked in-game; 28-08 a
 // white blob in a distant dark window needed exactly that question). 0 = off.
@@ -982,6 +1023,12 @@ int   ps_r_fsr_quality = 1;      // 0 native AA (1.0x), 1 quality (1.5x), 2 bala
 int   ps_r_fsr_avail   = 0;      // set by the backend probe
 float ps_r_fsr_sharp   = 0.4f;   // RCAS sharpening after the upscale, 0 = off
 int   ps_r_fsr_debug   = 0;      // FFX_FSR3UPSCALER_ENABLE_DEBUG_CHECKING (needs a context rebuild)
+int   ps_r_fsr4        = 0;      // with r_fsr 1: FSR 4 from AMD's DLL where it works (vk_fsr_dll.cpp)
+int   ps_r_fsr4_avail  = 0;      // set by the DLL probe
+// FSR 1 (EASU + RCAS), the spatial upscaler. Its quality modes are r_fsr_quality's.
+int   ps_r_fsr1        = 0;      // master gate
+int   ps_r_fsr1_avail  = 1;      // cleared if the FSR 1 pipelines cannot be built (vk_fsr1.cpp)
+float ps_r_fsr1_sharp  = 0.9f;   // RCAS after the upscale, 1 = full, 0 = off
 
 // ---- Ray Reconstruction (DLSS-D) -------------------------------------------
 // ⚠RR OVERRIDES Super Resolution — it is not an extra stage after it. With
@@ -1347,6 +1394,17 @@ int   ps_r_tree_r1_dyn       = 1;      // r_tree_r1_dyn: the R1 crown also takes
 int   ps_r_tree_r1_wet       = 0;
 int   ps_r_tree_sky_push     = 0;      // r_tree_sky_push: 1 = crown sky term from the push constant (tree_skypush.frag)
 int   ps_r_tree_crown_bake   = 1;      // r_tree_crown_bake: 1 = always bake the crowns, 0 = only when a reader exists at load
+int ps_r_hd_quality = 3, ps_r_hd_interiors = 1, ps_r_hd_detail = 2, ps_r_hd_range_pct = 100;
+int ps_r_hd_distance = 100; // metres to nearest sphere point at load, 0 = unlimited
+int ps_r_hd_hidden_groups = 0;
+int ps_r_hd_budget_mb = 500; // level-load admission, decimal MB
+int ps_r_hd_screen_lod = 1; // Optional ADD sidecars. Reload level after changing.
+int ps_r_hd_instances = 1; // 0: legacy HD, 1: grouped, 2: per instance. Sampled at level load.
+float ps_r_hd_indirect = 1.f; // bounded daytime interior diffuse gain
+int ps_r_hd_static = 1; // placement switch, sampled on level load
+int ps_r_hd_force_cform = 0; // diagnostic fallback, not saved
+int ps_r_hd_rt_instances = 1; // level load, diagnostics: omit only local BLAS from the RT scene
+int   ps_r_hd_lods           = 1;      // opt-in assets only, stock beyond the HD range
 int   ps_r_tree_swi          = 0;      // nfs21 r_tree_swi: progressive tree meshes pick their sliding window (R4 calcLOD)
 float ps_r_tree_swi_lod      = 1.0f;   // nfs21 r_tree_swi_lod: the r__geometry_lod the tree windows use (R4 g_fSCREEN)
 float ps_r_tree_sky_boost    = 1.0f;   // nfs19 r_tree_sky_boost: crown sky fill multiplier (tree_v3, TREE_SKY_PUSH)
@@ -1561,6 +1619,7 @@ int   ps_r_tree_shadow_gpu   = 1;      // r_tree_shadow_gpu
 // wind to STATIC pages — staggered round-robin refreshes froze each page at a different
 // wind phase = the "jelly" shadows. Costs: near trees re-raster into the dyn atlas per
 // frame (bounded by the distance). Default ON (VSM itself is the opt-in Ultra path).
+int   ps_r_sun_rays = 0;
 int   ps_r_vsm_tree_wind      = 1;
 // DYNAMIC-pass cadence (decoupled, Level 1): the sun/clipmap + the cheap STATIC atlas run
 // EVERY frame (wall/terrain/ground shadows track the sun smoothly, no strobe); only the
@@ -1726,13 +1785,7 @@ int   ps_r_vsm_hzb            = 0;
 // r_vsm_hzb_margin — depth slack for the HZB occluder (stale-sun safety). Only used when r_vsm_hzb=1 (OFF).
 float ps_r_vsm_hzb_margin     = 0.002f;
 
-// Vulkan lighting normalization knobs (live, no restart). Both used to be
-// literals scattered across the scene shaders (LDR-era compensation that
-// predates the HDR tonemap): sun ×1.25 in world/terrain/vlit/skinned/grass
-// and +0.05 ambient floors. They now apply ONCE on the CPU (vk_env_light UBO
-// fill + the grass/tree sun pushes), so shaders consume final values and the
-// look can be A/B'd in-game: r_sun_boost 1 + r_ambient_floor 0 = raw env values.
-float ps_r_sun_boost     = 1.25f;
+// Display-space ambient floor, decoded once by EnvLight.
 float ps_r_ambient_floor = 0.05f;
 
 // LINEAR COLOUR PIPELINE — 0 = the historical gamma-space pipeline (albedo sampled
@@ -1775,6 +1828,8 @@ float ps_r_glass_opacity = 0.55f;
 // Glass refraction ("uneven old pane" wobble): the late-glass panes re-draw into
 // the heat-haze distortion RT and the tonemap bends the scene behind them.
 // Strength multiplier; 0 = off. Live.
+int ps_r_hd_glass = 2; // 0 legacy, 1 screen, 2 ray queries when available
+int ps_r_hd_glass_reflect = 1;
 float ps_r_glass_refr    = 0.5f;   // user-tuned default (2026-07-02)
 
 // COMPUTE PRE-SKINNING (r_preskin). Skin every visible skeleton leaf ONCE per
@@ -1813,20 +1868,6 @@ float ps_r_clouds_speed     = 1.0f;
 // created it; in registry but not collected = cull; collected = shading side).
 int   ps_r_light_debug   = 0;
 
-// REAL volumetric light cones (vk_pass_lightcones): every volumetric-flagged
-// SPOT light gets an analytic raymarched beam built from its true pos/dir/
-// cone/range/colour — replaces the R4 `models\lightplanes` texture-sheet fakes.
-int   ps_r_light_cones        = 1;      // master
-float ps_r_light_cone_density = 1.2f;   // in-scatter strength (live)
-float ps_r_light_cone_len     = 2.5f;   // beam length = light range × this (live)
-float ps_r_light_cone_glare   = 2.0f;   // extra flare looking into the beam (live)
-float ps_r_light_cone_narrow  = 0.55f;  // visible beam = lit cone × this (bright core look)
-
-// Beam luminance in HDR scene units (2.2 ≈ sun-lit level). The honest media
-// model makes beams physically vanish against a daylit background — raise
-// this for the R4-style "always visible" look, lower for realism.
-float ps_r_light_cone_lum = 2.2f;
-
 // Beams synthesized from `models\lightplanes` fan geometry (car headlights,
 // searchlights, halogen lamps — carriers R4 gives NO dynamic light, the beam
 // is baked into the model). See vkSynthBeam / SynthCones.
@@ -1837,44 +1878,12 @@ int   ps_r_light_cone_synth = 1;
 // headlight. Live-tunable.
 float ps_r_light_cone_lift = 0.11f;   // user-tuned on the zaz headlight
 
-// Lamp-face radius multiplier for synthesized beams. The frustum base radius
-// comes from the fan's own width at the lamp — 1.0 = as authored; raise for
-// a fatter "whole headlight glows" look, 0 → point cone.
-float ps_r_light_cone_base = 0.2f;   // user-tuned on the zaz headlight
-
 // Synthesized beams are REAL lights: reach = fan length × this (a headlight
 // shines tens of metres, not the 5 m fan the artist modelled) — drives both
 // the spot light range and the visible beam length (depth still cuts it at
 // geometry). power = surface-light intensity (0 = visual beam only).
 float ps_r_light_cone_reach = 6.0f;   // user: 4.0 felt short for a headlight
 float ps_r_light_cone_power = 1.0f;
-
-// Synth beams draw only a short lamp-face glow: full within ~15 cm of the lamp,
-// then exp(-d/this) to fully transparent — the LONG beam shape comes from the
-// froxel fog / particles (like the flashlight and sun shafts), not from a
-// painted-on milk cone.
-float ps_r_light_cone_fade = 0.8f;
-
-// Per-step shadow-tap disc radius (texels) in the visible-beam raymarch — an
-// area-light penumbra. The spot map resolves grass blades at mm texels, so a
-// hard point tap paints razor "threads" through a grass field; the 24 march
-// steps integrate the jittered disc into a soft penumbra (no temporal needed).
-float ps_r_light_cone_soft = 6.0f;
-
-// Analytic visible cones for ordinary dynamic torches (CTorch — the player's
-// and NPCs' head-lamps). Default 0 = R4 behaviour: a torch is just a lit spot
-// whose volumetric shaft comes from the froxel fog (r_vol), NOT a hard searchlight
-// cone. The synthesized lamp/headlight beams (from lightplanes geometry) are a
-// SEPARATE path and are unaffected by this flag. 1 = also draw the analytic cone
-// for torches (old behaviour — NPC head-lamps read as projectors at night).
-int   ps_r_light_cone_torch = 0;
-
-// Bright lamp-face glow for a FLASHLIGHT aimed at the camera (R4 lens-flare analog).
-// The torch cone is off (not a searchlight), but an NPC pointing its head-lamp AT you
-// should show a bright "bulb" — otherwise the beam lights the scene while the lamp
-// reads as switched off. Facing-gated (0 when aimed away → your own torch never flares
-// in-face). 0 = off. Higher = brighter bulb. (5.0 was too hot — 2.0 reads as a lamp.)
-float ps_r_flashlight_glow = 2.0f;
 
 // Grass casters into the SPOT shadow map: blades cut a beam's light pool and
 // its visible volumetric cone (headlight/searchlight/flashlight through a
@@ -1977,6 +1986,8 @@ float ps_r_sun_beam_splash_thr = 0.12f;
 // 3=mask B (static-only), 4=channel pick weights, 5=GTAO-behind, 6=SSIL-behind,
 // 7=baked slot sun occlusion, 8=baked slot hemi, 9=full ambient, 10=dyn lights,
 // 11=shadow source split (grey=static shadow, RED=dyn/grass-atlas shadow).
+int   ps_r_grass_mesh = 0; // PC preview: 1 original knots, 2 curved subdivision
+int   ps_r_grass_transport = 0; // 0 local, 1 volume, 2 triangle reference
 int   ps_r_grass_debug = 0;
 
 // Point shadow POOL size: how many campfires/lamps get their own shadow cube
@@ -2065,6 +2076,7 @@ int   ps_r_vrs_force = 0;   // diag: force pipeline-rate NxN on the world pass (
 // complexity was being shaded (gpuStatics 10.8M FS inv vs ~3.5M visible,
 // r_fsinv_split, Кордон 23-07-2026). Live A/B.
 int   ps_r_z_prepass = 1;
+int   ps_r_two_sided = 0;   // 1 = draw the back faces of solid statics on screen, as before 23 Dec 2026
 // Screen-size (SSA) cull of plain whole meshes in the GPU world cull: skip a
 // mesh once its bounding sphere projects under N pixels of DIAMETER. The
 // r_fsinv_split hunt (23-07-2026, Кордон) showed distant small props (<256 tris
@@ -2143,6 +2155,8 @@ int   ps_r_sun_shadows = 1;
 // not resident yet.
 int   ps_r_vsm       = 1;
 int   ps_r_vsm_debug = 0;
+// Also request pages for last frame's pixels: grass and voxel crowns are not in the prepass depth.
+int   ps_r_vsm_grass_receive = 1;
 // VSM receiver depth-compare bias (normalized clipmap Z, range ~2000 m). Larger =
 // less acne but more light-leak (small/thin caster shadows fade). Live-tunable.
 int   ps_r_vsm_grass_static = 1;  // far-grass hybrid: L1/L2 (12..48 m) grass RIGID into the cached static atlas
@@ -2477,6 +2491,13 @@ int   ps_r_ibl             = 0;
 float ps_r_ibl_spec        = 1.0f;
 int   ps_r_ibl_debug       = 0;
 
+// Bare metal and glazed tiles mirror the light around them (surface_reflect.glsl).
+int   ps_r_surface_reflect = 1;
+// ...and with a ray, what really stands there: the room, people, the player (vk_surface_rays.h).
+int   ps_r_surface_rays       = 1;      // 1 = where r_rtao is on (the RT presets), 2 = everywhere: Default pays 0.37 ms by a tile wall
+float ps_r_surface_rays_len   = 30.f;   // reach, metres
+int   ps_r_surface_rays_debug = 0;      // 1 = only what the rays saw, 2 = as strong as it is mirrored
+
 // Diffuse sky irradiance via SH9 (vk_ibl + sky_sh_project.comp). The sky ambient
 // used to be ONE texel of the weather cube fetched along the surface normal at LOD
 // 0 — a point sample of a sharp skybox, not an irradiance integral. Three failures
@@ -2641,6 +2662,7 @@ int   ps_r_bones_mt = 0;
 int   ps_r_wm_async = 1;   // blood decals on NPCs built on a core-2 worker, not waited for (07-10); 0 = the second thread, joined
 // CPU particle sim of the visible systems on the TTAPI pool (CRender_Vulkan.cpp), like R4's
 // calculate_particles_async. 0 = serial on the main thread (the port as it was).
+int   ps_r_particles_soft = 1;   // smoke thins out before a wall and the eye instead of being cut
 int   ps_r_particles_mt = 2;   // 2 = on the core-2 worker WHILE the main thread collects the scene (07-10)
 // r_particles_core: the core of that worker. 📏11-10 (gc11, sampled fights x2): core 1 instead of 2 changed nothing --
 // the main thread drained 2.5% of its time either way, the fight fps the same. Kept for experiments.
@@ -2661,44 +2683,14 @@ int   ps_r_lods_gpu = 1;
 // through geometry + depth fog (the Metro base look). Default OFF. r_vol_height 0
 // = uniform fog; r_vol_debug shows the raw integrated in-scatter pattern.
 // ⚠ The five numbers below were RE-TUNED FROM SCRATCH on 2026-07-24, in-game, after
-// the fog finally received the sky hemisphere instead of the ambient floor (see
-// r_vol_ambient). Every value tuned before that was compensating for air that could
+// the fog finally received the sky hemisphere instead of the ambient floor. Every value tuned before that was compensating for air that could
 // not scatter sky light at all, so the old set is not a starting point — it is the
 // shape of the bug. Do not "restore" them.
 int   ps_r_vol           = 1;       // ON by default — shipped feature (god-rays + depth fog + indoor haze), ~1.5ms
-float ps_r_vol_density   = 0.005f;  // DUST layer extinction (V-1 layer 1): thin "volume in the air", NOT a fog bank — see r_vol_mist for that
+float ps_r_vol_density   = 0.002f;  // DUST layer extinction (V-1 layer 1): thin "volume in the air", NOT a fog bank — see r_vol_mist for that
 float ps_r_vol_height    = 0.40f;   // dust height falloff above the BAKED GROUND (0 = uniform)
 float ps_r_vol_g         = 0.88f;   // Henyey-Greenstein anisotropy (forward scatter) — user-verified: "makes the rays brighter near the ground"
-float ps_r_vol_intensity = 3.0f;    // in-scatter brightness multiplier (raised: fog must GLOW more than it dims to read as haze)
-float ps_r_vol_amb       = 0.60f;   // indoor ambient floor: fraction of sky ambient kept under a roof (0=pitch-dark interior, 1=no occlusion)
-// Fog AMBIENT (sky-fill) in-scatter tint scale. The fog's ambient term used to
-// inherit the SURFACE receiver floor (r_ambient_floor) — a flat white lift that
-// keeps lit geometry off pure black. In the fog that neutral floor integrates
-// along the sightline into a whitish haze that LIFTS the whole night scene (the
-// air self-glows even with the sun down). The fog now tracks the env's real
-// ambient (dark/blue at night) scaled by this instead: 1.0 = env ambient as-is,
-// lower = darker night air, 0 = no ambient fog (sun beam + local lights only).
-// Scale for the fog's SKY in-scatter. Rescaled with the source: the term used to be
-// the ambient FLOOR (~0.02 in a measured frame) and now carries the real hemisphere
-// (~0.42), i.e. ~20x more light, so the old scale would blow the fog out. Anything
-// tuned before that change (a saved 4.0, say) must be re-tuned around this default.
-float ps_r_vol_ambient   = 0.15f;
-// Indoor density boost, ×(1+this) under a roof, applied to the ambient term only.
-// It existed because the fog's sky term was the ~0.02 ambient floor: indoors that
-// was nothing at all, so the air needed a x7 crutch to show up. With the real
-// hemisphere feeding it the crutch over-fogs every room — re-tuned to 0 in-game.
-// Kept as a knob (weather with heavy interior haze may want it back).
-float ps_r_vol_indoor    = 0.0f;
-float ps_r_vol_sun       = 6.0f;    // sun-beam in-scatter boost: directional shaft brightness (pops the god-ray through the ambient haze)
-
-// Atmospheric scattering (r_atmo): physical Rayleigh (blue distance) + Mie (warm
-// sun halo) in-scatter in the froxel fog = aerial perspective. NEEDS r_vol on.
-// DEFAULT ON (2026-07-05): verified in-game ("вроде прикольно", nice lightning
-// interaction). Sun-relative → dawn/dusk warm. r_atmo_rayleigh/_mie tune it live.
-int   ps_r_atmo          = 1;
-float ps_r_atmo_rayleigh = 2.0f;    // blue-distance strength
-float ps_r_atmo_mie      = 0.6f;    // warm sun-halo strength
-float ps_r_atmo_mie_g    = 0.76f;   // Mie forward anisotropy
+float ps_r_vol_amb       = 0.60f;   // no GI field (r_gi_froxel 0): fraction of the flat sky fill kept under a roof
 
 // Auto-exposure TEMPORAL adaptation (eye adaptation): time constant in seconds for
 // the exposure to ease toward the metered target. 0 = instant (old snappy behaviour
@@ -2750,6 +2742,7 @@ int   ps_r_expo_interval = 1;  // build the scene mip chain + meter only every N
 // scales as (old swing)^(1-mix). Dial by eye in-game; the liked value gets
 // baked here. NoSave, same reason as the mode.
 float ps_r_expo_meter_mix = 0.3f;
+float ps_r_expo_slew = 0.f; // optional limit in stops / second
 int   ps_r_expo_debug    = 0;       // 1 = log the estimators + applied exposure ~once a second
 // ⭐THE METER KNOWS WHERE IT IS (06-09-2026, see CameraEnclosure in vk_pass_tonemap).
 // Five CPU rays up from the camera against the level cform say "roof"; under one
@@ -2762,22 +2755,6 @@ int   ps_r_expo_debug    = 0;       // 1 = log the estimators + applied exposure
 // NoSave both: tuning knobs, and a stuck one would poison the next A/B.
 float ps_r_expo_indoor_max  = 1.2f;   // modest headroom for dark interiors
 float ps_r_expo_indoor_dist = 6.0f;   // metres up that count as a roof (camera ~1.7 m + a 3 m storey + slack)
-float ps_r_vol_lights    = 2.5f;    // P2: local light (flashlight/lamp/campfire) in-scatter in fog — glow/cone strength; 0 = off
-// Forward-scatter anisotropy for LOCAL lights only (torches/lamps/campfires),
-// SEPARATE from the sun's r_vol_g (0.80). The sun's sharp forward peak is the
-// god-ray halo; reusing it for local lights made a torch shone AT the camera
-// spike into a blinding, HDR-desaturated (cold-white) glare — an NPC head-lamp
-// read as a searchlight, not the soft R4 shaft. 0.35 = gentle bias (R4-like).
-float ps_r_vol_lights_g  = 0.35f;
-// Fog in-scatter multiplier for HANDHELD/WORN torches only (CTorch head-lamp,
-// weapon light) — kept SEPARATE from fixtures (hanging lamps, searchlights,
-// campfires) which keep the ×3 lamp beam boost. In practice this is the NPC
-// head-lamp knob: the actor's own torch (volumetric_for_actor) and weapon lights
-// (volumetric_enabled) default OFF, so only AI head-lamps scatter in the fog. A
-// group of standing NPCs was flooding the air with light (scene read over-bright),
-// so the shaft is dialed well below a fixture's: 0.4 = restrained R4 haze. Raise
-// for a punchier beam; 0 = torches light surfaces but cast no fog shaft.
-float ps_r_torch_vol     = 0.4f;
 float ps_r_vol_smoke     = 1.0f;    // Stage-0: light smoke billboards with the froxel in-scatter (sun shaft/flashlight/campfire catch the smoke); 0 = off (old flat look)
 float ps_r_vol_smoke_clamp = 6.0f;  // Stage-0: upper bound on the per-froxel radiance added to smoke (keeps it from blowing to white next to a campfire/sun beam)
 float ps_r_vol_smoke_inject  = 1.0f; // Stage-1 VMS: inject smoke-particle density into the froxel grid → smoke becomes real participating media (lit/shadowed like fog); 0 = off
@@ -2799,7 +2776,7 @@ float ps_r_vol_soft      = 2.5f;    // cascade shadow PCF blur radius (texels): 
 // world shaders: colour = mix(colour, fog_color, dist·k)). It is a THIRD fog on top
 // of the froxel volume and the Rayleigh/Mie atmosphere, it is purely distance-based
 // (no height profile — it cannot be anchored to the ground, so it always "follows"
-// the camera), and it had no cvar at all: every r_vol_*/r_atmo experiment left it
+// the camera), and it had no cvar at all: every r_vol_* experiment left it
 // untouched. 1 = weather value, >1 pushes the haze back, 0 = off (A/B).
 // Default 4 since 25-08, paired with rs_vis_distance 8: the far plane now draws ~3.2 km,
 // and drawn world that arrives painted in fog colour is worth nothing. 4 lifts the haze
@@ -2836,16 +2813,6 @@ int   ps_r_vol_ground_debug = 0;
 // a THIN, HIGH-albedo, strongly forward-scattering medium.
 float ps_r_vol_albedo    = 1.0f;
 // ── V-1: shape. Where the fog stops being a flat pall and starts being lit air. ──
-// r_vol_ms — multiple-scattering octaves (Wrenninge). Single scatter saturates dense
-// fog at the source radiance, so shadowed air stays flat and reads as dirty grey:
-// the light that would really bounce several times inside the medium is simply
-// missing. Each octave halves the scattering weight and the phase eccentricity and
-// softens the shadow term, which is what fills shadowed fog with a soft glow.
-// Weights are normalised (shape, not gain). 1 = single scatter (old look).
-int   ps_r_vol_ms        = 3;
-// r_vol_g_back / r_vol_g_mix — the BACKWARD phase lobe. One HG lobe can only do the
-// forward halo, so the sun never dominated the ambient veil at other angles and the
-// fog looked directionless. Negative g = backward.
 float ps_r_vol_g_back    = -0.30f;
 float ps_r_vol_g_mix     = 0.25f;
 // ── V-1: TWO MEDIA LAYERS (r_vol_mist*) ────────────────────────────────────────
@@ -2959,16 +2926,8 @@ float ps_r_vol_canopy_h = 1.0f;
 // other stood still — two systems disagreeing in the same frame, and no knob could
 // reconcile them because they had no shared input. These fields were already in the
 // descriptor, unread:
-//   r_vol_w_flat    clouds_color.w → blends the PHASE toward isotropic. This is the
-//                   one that actually reads as overcast: dimming is eaten by
-//                   auto-exposure (the r_vol_sun 12 lesson), flattening the lobe is a
-//                   change in SHAPE — the shafts dissolve into an even glow.
-//   r_vol_w_clouds  …plus a modest damp of the sun term, r_vol_w_sky lifts the sky
-//                   term to match. ⚠ The weather's own sun_color already dims in
-//                   overcast profiles, so both stack with it — keep them modest.
-//   r_vol_w_fog_dust  fog_density scales the DUST layer. ⚠ Read this before touching
-//                   the two knobs above: fog_density is NOT "how much ground fog", it
-//                   is where the forward haze STARTS (fog_near = (1-density)*0.85*
+//   r_vol_w_fog_dust  fog_density scales the DUST layer. ⚠ fog_density is NOT
+//                   "how much ground fog", it is where the forward haze STARTS (fog_near = (1-density)*0.85*
 //                   fog_distance). Its honest counterpart is the thin tall layer,
 //                   which is itself the distance haze — and matching those two is the
 //                   whole reason V-2 exists.
@@ -2988,9 +2947,6 @@ float ps_r_vol_canopy_h = 1.0f;
 // changes are ramps, not steps. r_vol_weather 2 logs the inputs once a second, which
 // is the fast way to see whether THIS weather even carries them.
 int   ps_r_vol_weather    = 1;
-float ps_r_vol_w_clouds   = 0.5f;
-float ps_r_vol_w_sky      = 0.5f;
-float ps_r_vol_w_flat     = 0.7f;
 float ps_r_vol_w_fog      = 0.0f;
 float ps_r_vol_w_fog_dust = 0.5f;
 float ps_r_vol_w_rain     = 0.15f;
@@ -3001,9 +2957,7 @@ float ps_r_vol_w_wet_force = -1.0f;
 // r_vol_term — isolate ONE in-scatter source in the froxel fog: 1 sun beam, 2 sky
 // ambient, 3 local lights, 4 atmosphere (Rayleigh/Mie), 5 smoke media, 0 = normal.
 // The fog is a sum of five sources and tuning it blind means pushing on whichever
-// one happens to be quiet: r_vol_sun x4 and two phase-model upgrades all landed on
-// the SUN term and were invisible away from the sun, which says something else is
-// painting the picture. This answers which, in one look.
+// one happens to be quiet. This answers which paints the picture, in one look.
 int   ps_r_vol_term      = 0;
 // r_vol_upsample — reconstruction filter for the froxel volume in the composite.
 // The grid is 256×144, i.e. ~7-8 screen pixels per froxel; the old composite took ONE
@@ -3083,6 +3037,13 @@ int   ps_r_ao_flat    = 0;
 // r_ddgi_light 0, the DDGI probe field with it up — 11 against 6 is the GI A/B).
 // 0 = off.
 int   ps_r_shade_debug = 0;
+int   ps_r_gi_balance = 0; // opt-in daylight transport, docs/VDDGI-balance.md
+int   ps_r_gi_sequence = 0; // 1: record, 2: controlled Resolve blackout
+int   ps_r_gi_stages = 0; // capture scalar Resolve stages with the next daylight reference
+Fvector ps_r_gi_patch_min{}, ps_r_gi_patch_max{};
+int   ps_r_gi_patch = 0;
+int   ps_r_gi_reference = 0; // one-shot linear daylight comparison
+int   ps_r_gi_debug = 0; // transient lighting isolation, see docs/VDDGI-debug.md
 // Per-orientation POM strength. Walls/fences (horizontal normal) always full;
 // floors (normal up) scale toward r_pom_floor; ceilings (normal down) toward
 // r_pom_ceil. Defaults: floor 0.75, ceiling 0.25 (overhead POM reads strong).
@@ -3597,6 +3558,8 @@ float ps_r_tess_pn     = 0.0f;
 extern int psSkeletonUpdate;
 
 float ps_r__WallmarkTTL = 60.f;
+int   ps_r_blood_runs = 1;   // 1 = blood on a wall runs down in thin tracks (needs r_blood)
+int   ps_r_blood = 1;   // 1 = blood is a lit layer that dries (blood_film.frag), 0 = the flat decal and unlit splashes
 
 float ps_r__GLOD_ssa_start = 256.f;
 float ps_r__GLOD_ssa_end = 64.f;
@@ -3832,23 +3795,60 @@ float ps_particle_update_coeff = 0.3f;
 extern float ps_r_sunshafts_intensity;
 
 // The Switch preset (rspec_vk_switch.ltx) sets levers no other preset mentions (R1 grass/crowns, lite cascades, NPC
-// occlusion...). Picking Switch and then High would leave them on, so the stock value of every command named in that
-// file is captured once, before user.ltx runs (`_preset_defaults` from execUserScript, or lazily on the first
-// `_preset`), and every non-Switch preset replays those values before loading its own file.
+// occlusion...), and so does RT (linear colour, sun and exposure balance). Picking one of them and then High would leave
+// those on, so the stock value of every command named in the two files is captured once, before user.ltx runs
+// (`_preset_defaults` from execUserScript, or lazily on the first `_preset`), and every preset replays those values
+// before loading its own file.
 static xr_vector<std::pair<xr_string, xr_string>> s_presetDefaults;
 static bool s_presetDefaultsCaptured = false;
 
-static void CapturePresetDefaults()
+// Preset file versioning (19-12-2026). user.ltx saves every lever AFTER `_preset` (the map is sorted), so at start the
+// saved values beat the preset file: a fixed rspec_vk_*.ltx never reached an existing profile (Switch kept RT
+// reflections -> DLAA Ray Reconstruction, ~7 ms a frame). `_preset_crc` remembers the CRC of the preset file the
+// profile last applied; `_preset_sync`, run after user.ltx, re-applies the preset once when that file has changed.
+// Manual tweaks on top of a preset survive as long as the preset file stays the same.
+int ps_preset_crc = 0;
+static bool s_loadingUserScript = false;   // between `_preset_defaults` and `_preset_sync`
+static bool s_presetInUserScript = false;  // user.ltx named a preset (a fresh profile keeps its stock values)
+
+static LPCSTR PresetLeaf(u32 v)
 {
-    if (s_presetDefaultsCaptured)
-        return;
-    s_presetDefaultsCaptured = true;
+    switch (v)
+    {
+    case 0: return "rspec_vk_minimum.ltx";
+    case 1: return "rspec_vk_low.ltx";
+    case 2: return "rspec_vk_default.ltx";
+    case 3: return "rspec_vk_high.ltx";
+    case 4: return "rspec_vk_extreme.ltx";
+    case 5: return "rspec_vk_switch.ltx";
+    case 6: return "rspec_vk_rt.ltx";
+    case 7: return "rspec_vk_rt_high.ltx";
+    default: return nullptr;
+    }
+}
+
+static int PresetFileCrc(LPCSTR leaf)
+{
+    if (!leaf)
+        return 0;
     string_path cfg;
-    FS.update_path(cfg, fsgame::game_configs, "rspec_vk_switch.ltx");
+    FS.update_path(cfg, fsgame::game_configs, leaf);
+    IReader* F = FS.r_open(cfg);
+    if (!F)
+        return 0;
+    const u32 crc = crc32(F->pointer(), F->length());
+    FS.r_close(F);
+    return (int)crc;
+}
+
+static void CapturePresetFile(LPCSTR leaf)
+{
+    string_path cfg;
+    FS.update_path(cfg, fsgame::game_configs, leaf);
     IReader* F = FS.r_open(cfg);
     if (!F)
     {
-        Msg("! [VK preset] cannot read '%s' -- switching away from the Switch preset will not restore its levers", cfg);
+        Msg("! [VK preset] cannot read '%s' -- switching away from this preset will not restore its levers", cfg);
         return;
     }
     string1024 line;
@@ -3873,20 +3873,39 @@ static void CapturePresetDefaults()
         s_presetDefaults.emplace_back(name, st);
     }
     FS.r_close(F);
-    Msg("~ [VK preset] captured stock values of %u Switch-preset commands", (u32)s_presetDefaults.size());
+}
+
+static void CapturePresetDefaults()
+{
+    if (s_presetDefaultsCaptured)
+        return;
+    s_presetDefaultsCaptured = true;
+    CapturePresetFile("rspec_vk_switch.ltx");
+    CapturePresetFile("rspec_vk_rt.ltx");
+    CapturePresetFile("rspec_vk_rt_high.ltx");
+    Msg("~ [VK preset] captured stock values of %u Switch and RT preset commands", (u32)s_presetDefaults.size());
 }
 
 class CCC_PresetDefaults : public IConsole_Command
 {
 public:
     CCC_PresetDefaults(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = true; }
-    virtual void Execute(LPCSTR) { CapturePresetDefaults(); }
+    virtual void Execute(LPCSTR)
+    {
+        CapturePresetDefaults();
+        s_loadingUserScript = true;
+        s_presetInUserScript = false;
+    }
 };
 
 class CCC_Preset : public CCC_Token
 {
 public:
-    CCC_Preset(LPCSTR N, u32* V, const xr_token* T) : CCC_Token(N, V, T){};
+    CCC_Preset(LPCSTR N, u32* V, const xr_token* T) : CCC_Token(N, V, T)
+    {
+        // A fresh profile has a menu selection but has not applied its file.
+        SetCanSave(false);
+    }
 
     // ⚠⚠THE OLD FILE NAMES WERE THE PROBLEM, not the mechanism. `rspec_*.ltx`
     // ships inside the mod's archives and was written for the DX renderer: the
@@ -3905,26 +3924,22 @@ public:
         CapturePresetDefaults();
         CCC_Token::Execute(args);
         string_path leaf;
-        if (*value != 5)
+        for (const auto& e : s_presetDefaults)
         {
-            for (const auto& e : s_presetDefaults)
-            {
-                string2048 c;
-                xr_sprintf(c, "%s %s", e.first.c_str(), e.second.c_str());
-                Console->Execute(c);
-            }
+            string2048 c;
+            xr_sprintf(c, "%s %s", e.first.c_str(), e.second.c_str());
+            Console->Execute(c);
         }
 
-        switch (*value)
-        {
-        case 0: xr_strcpy(leaf, "rspec_vk_minimum.ltx"); break;
-        case 1: xr_strcpy(leaf, "rspec_vk_low.ltx"); break;
-        case 2: xr_strcpy(leaf, "rspec_vk_default.ltx"); break;
-        case 3: xr_strcpy(leaf, "rspec_vk_high.ltx"); break;
-        case 4: xr_strcpy(leaf, "rspec_vk_extreme.ltx"); break;
-        case 5: xr_strcpy(leaf, "rspec_vk_switch.ltx"); break;
-        default: return;
-        }
+        LPCSTR presetLeaf = PresetLeaf(*value);
+        if (!presetLeaf)
+            return;
+        xr_strcpy(leaf, presetLeaf);
+        // While user.ltx loads, its own `_preset_crc` line (after this one) says which file version it holds.
+        if (s_loadingUserScript)
+            s_presetInUserScript = true;
+        else
+            ps_preset_crc = PresetFileCrc(leaf);
 
         string_path _cfg;
         FS.update_path(_cfg, fsgame::game_configs, leaf);
@@ -3939,6 +3954,34 @@ public:
         string_path cmd;
         strconcat(sizeof(cmd), cmd, "cfg_load", " ", _cfg);
         Msg("~ [VK preset] %s", leaf);
+        Console->Execute(cmd);
+        SetCanSave(true);
+    }
+};
+
+// `_preset_sync` — run by execUserScript right after user.ltx: re-apply the saved preset if its file changed.
+class CCC_PresetSync : public IConsole_Command
+{
+public:
+    CCC_PresetSync(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = true; }
+    virtual void Execute(LPCSTR)
+    {
+        const bool named = s_presetInUserScript;
+        s_loadingUserScript = false;
+        s_presetInUserScript = false;
+        if (!named)
+            return;
+        const int crc = PresetFileCrc(PresetLeaf(ps_preset));
+        if (crc == 0 || crc == ps_preset_crc)
+            return;
+        LPCSTR name = nullptr;
+        for (const xr_token* t = qpreset_token; t->name; ++t)
+            if (t->id == (int)ps_preset) { name = t->name; break; }
+        if (!name)
+            return;
+        Msg("~ [VK preset] %s changed since this profile applied it -- re-applying over the saved values", PresetLeaf(ps_preset));
+        string64 cmd;
+        xr_sprintf(cmd, "_preset %s", name);
         Console->Execute(cmd);
     }
 };
@@ -3959,6 +4002,17 @@ class CCC_VramDump : public IConsole_Command
 public:
     CCC_VramDump(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = true; };
     virtual void Execute(LPCSTR /*args*/) { VK::Vram::DumpVmaJson(); }
+};
+
+// `r_bad_value_test` — GPU self-test for the NaN/Inf/firefly detector (vk_bad_value).
+int   ps_r_bad_value           = 0;
+float ps_r_bad_value_threshold = 50000.0f;
+
+class CCC_BadValueTest : public IConsole_Command
+{
+public:
+    CCC_BadValueTest(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = true; };
+    virtual void Execute(LPCSTR /*args*/) { VK::BadValue::RequestSelfTest(); }
 };
 
 // `vk_perf` — force the global profiler to print an immediate [VK Perf] MARK
@@ -4609,6 +4663,33 @@ constexpr xr_token aa_mode_token[] = {
     {},
 };
 
+// SR and RR are different NGX features. The two existing hints persist
+// independently so advanced users can still override either one.
+class CCC_DLSSGeneration : public IConsole_Command
+{
+public:
+    explicit CCC_DLSSGeneration(LPCSTR name) : IConsole_Command(name) { SetCanSave(FALSE); }
+
+    void Execute(LPCSTR args) override
+    {
+        if (strcmp(args, "4") == 0) {
+            ps_r_dlss_preset = NVSDK_NGX_DLSS_Hint_Render_Preset_K;
+            ps_r_dlss_rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
+        } else if (strcmp(args, "4.5") == 0) {
+            ps_r_dlss_preset = NVSDK_NGX_DLSS_Hint_Render_Preset_M;
+            ps_r_dlss_rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F;
+        } else InvalidSyntax();
+    }
+
+    void Status(TStatus& s) override
+    {
+        xr_strcpy(s, ps_r_dlss_preset == NVSDK_NGX_DLSS_Hint_Render_Preset_K && ps_r_dlss_rr_preset == NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D ? "4" :
+                     ps_r_dlss_preset == NVSDK_NGX_DLSS_Hint_Render_Preset_M && ps_r_dlss_rr_preset == NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F ? "4.5" : "custom");
+    }
+
+    void Info(TInfo& s) override { xr_strcpy(s, "4 (SR K, RR D) / 4.5 (SR M, RR F)"); }
+};
+
 class CCC_AAMode : public CCC_Token
 {
 public:
@@ -4672,6 +4753,7 @@ private:
         {
             ps_r_dlss = 1;
             ps_r_dlss_quality = v - 1; // AA_DLAA → 0 (native), … AA_DLSS_UP → 4
+            ps_r_fsr_quality = ps_r_dlss_quality; // one quality for every upscaler (CCC_UpscaleQuality)
             // ⚠DLSS is fed by the motion-vector pass; without it Dlss::Upscaling()
             // stays false and the whole thing silently degrades to "nothing
             // happened". Turning the prerequisite on with the feature is the
@@ -4687,10 +4769,169 @@ private:
     }
 };
 
+// ====================================================== r_upscaler ====
+// The one upscaler list a player sees: which reconstruction runs, and (r_upscale_quality)
+// how far below the display the scene renders. Like r_aa_mode, both are DERIVED: they
+// write r_dlss / r_fsr / r_fsr1 and their quality, never save themselves, and Status()
+// reads those back - so old configs and presets keep meaning what they meant.
+enum { UPS_OFF = 0, UPS_DLSS4, UPS_DLSS45, UPS_FSR1, UPS_FSR31, UPS_FSR41 };
+
+constexpr xr_token upscaler_token[] = {
+    {"st_opt_off", UPS_OFF},
+    {"dlss4", UPS_DLSS4},
+    {"dlss45", UPS_DLSS45},
+    {"fsr1", UPS_FSR1},
+    {"fsr31", UPS_FSR31},
+    {"fsr41", UPS_FSR41},
+    {},
+};
+
+constexpr xr_token upscale_quality_token[] = {
+    {"native", 0},
+    {"quality", 1},
+    {"balanced", 2},
+    {"performance", 3},
+    {"ultra_perf", 4},
+    {},
+};
+
+// What the settings ask for, with the same precedence the renderer applies: DLSS where
+// NGX can run (-1 = not probed yet), then FSR 3.1, then FSR 1.
+static u32 CurrentUpscaler()
+{
+    if (ps_r_dlss && ps_r_dlss_avail != 0)
+        return ps_r_dlss_preset == NVSDK_NGX_DLSS_Hint_Render_Preset_M ? UPS_DLSS45 : UPS_DLSS4;
+    if (ps_r_fsr && ps_r_fsr_avail)
+        return ps_r_fsr4 && ps_r_fsr4_avail ? UPS_FSR41 : UPS_FSR31;
+    return ps_r_fsr1 ? UPS_FSR1 : UPS_OFF;
+}
+
+static u32 CurrentUpscaleQuality()
+{
+    const u32 u = CurrentUpscaler();
+    return (u == UPS_FSR1 || u == UPS_FSR31 || u == UPS_FSR41) ? u32(ps_r_fsr_quality) : ps_r_dlss_quality;
+}
+
+// The answers the options screen asks with data-need, to show only the rows that do something.
+static int ps_r_ups_on = 0, ps_r_ups_dlss = 0, ps_r_ups_fsr3 = 0, ps_r_ups_fsr1 = 0, ps_r_rr_selectable = 0, ps_r_ups_override = 0;
+int ps_r_dlss_overridden = 0; // the driver picks the DLSS model, the game's choice is ignored (vk_dlss.cpp, NGX log)
+
+void vk_upscaler_publish()
+{
+    const u32 u = CurrentUpscaler();
+    ps_r_ups_on = u != UPS_OFF;
+    ps_r_ups_dlss = u == UPS_DLSS4 || u == UPS_DLSS45;
+    ps_r_ups_fsr3 = u == UPS_FSR31 || u == UPS_FSR41;
+    ps_r_ups_fsr1 = u == UPS_FSR1;
+    ps_r_rr_selectable = ps_r_ups_dlss && ps_r_dlss_rr_avail != 0;
+    ps_r_ups_override = ps_r_ups_dlss && ps_r_dlss_overridden;
+}
+
+class CCC_Upscaler : public CCC_Token
+{
+    u32 m_value = 0;
+    xr_token m_offered[std::size(upscaler_token)]{}; // the entries this card can run
+
+public:
+    CCC_Upscaler(LPCSTR N) : CCC_Token(N, &m_value, upscaler_token) { SetCanSave(FALSE); }
+
+    void Execute(LPCSTR args) override
+    {
+        for (const xr_token* t = upscaler_token; t->name; ++t)
+            if (_stricmp(t->name, args) == 0)
+            {
+                Apply(u32(t->id));
+                return;
+            }
+        InvalidSyntax();
+    }
+
+    // What a list built from the tokens shows (the legacy options page); Execute takes
+    // every name, so a config written on another card still loads.
+    const xr_token* GetToken() override
+    {
+        size_t n = 0;
+        for (const xr_token* t = upscaler_token; t->name; ++t)
+        {
+            const bool dlss = t->id == UPS_DLSS4 || t->id == UPS_DLSS45;
+            if ((dlss && !ps_r_dlss_avail) || (t->id == UPS_FSR31 && !ps_r_fsr_avail) || (t->id == UPS_FSR41 && !ps_r_fsr4_avail) || (t->id == UPS_FSR1 && !ps_r_fsr1_avail))
+                continue;
+            m_offered[n++] = *t;
+        }
+        m_offered[n] = {};
+        return m_offered;
+    }
+
+    void Status(TStatus& S) override
+    {
+        m_value = CurrentUpscaler();
+        for (const xr_token* t = upscaler_token; t->name; ++t)
+            if (u32(t->id) == m_value)
+                xr_strcpy(S, t->name);
+    }
+
+private:
+    static void Apply(u32 v)
+    {
+        const u32 quality = CurrentUpscaleQuality();
+        const bool dlss = v == UPS_DLSS4 || v == UPS_DLSS45;
+        const bool fsr = v == UPS_FSR31 || v == UPS_FSR41;
+        ps_r_dlss = dlss;
+        ps_r_fsr = fsr;
+        if (fsr) ps_r_fsr4 = v == UPS_FSR41;
+        ps_r_fsr1 = v == UPS_FSR1;
+        ps_r_dlss_quality = quality;
+        ps_r_fsr_quality = int(quality);
+        if (dlss) // the pair of models r_dlss_generation 4 / 4.5 picks
+        {
+            ps_r_dlss_preset = v == UPS_DLSS45 ? NVSDK_NGX_DLSS_Hint_Render_Preset_M : NVSDK_NGX_DLSS_Hint_Render_Preset_K;
+            ps_r_dlss_rr_preset = v == UPS_DLSS45 ? NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F : NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
+        }
+        if ((dlss || fsr) && !ps_r_motion_vectors)
+        {
+            ps_r_motion_vectors = 1;
+            Msg("~ [VK AA] r_motion_vectors turned on — the temporal upscalers need it");
+        }
+        vk_upscaler_publish();
+        Msg("[VK AA] upscaler = %s, quality = %u", upscaler_token[v].name, quality);
+    }
+};
+
+class CCC_UpscaleQuality : public CCC_Token
+{
+    u32 m_value = 0;
+
+public:
+    CCC_UpscaleQuality(LPCSTR N) : CCC_Token(N, &m_value, upscale_quality_token) { SetCanSave(FALSE); }
+
+    void Execute(LPCSTR args) override
+    {
+        for (const xr_token* t = upscale_quality_token; t->name; ++t)
+            if (_stricmp(t->name, args) == 0)
+            {
+                ps_r_dlss_quality = u32(t->id);
+                ps_r_fsr_quality = t->id;
+                Msg("[VK AA] upscale quality = %s", t->name);
+                return;
+            }
+        InvalidSyntax();
+    }
+
+    void Status(TStatus& S) override
+    {
+        m_value = CurrentUpscaleQuality();
+        for (const xr_token* t = upscale_quality_token; t->name; ++t)
+            if (u32(t->id) == m_value)
+                xr_strcpy(S, t->name);
+    }
+};
+
 void xrRender_initconsole()
 {
     CMD3(CCC_Preset, "_preset", &ps_preset, qpreset_token);
     CMD1(CCC_PresetDefaults, "_preset_defaults");
+    CMD4(CCC_Integer, "_preset_crc", &ps_preset_crc, INT_MIN, INT_MAX);
+    CMD1(CCC_PresetSync, "_preset_sync");
 
     CMD4(CCC_Integer, "rs_skeleton_update", &psSkeletonUpdate, 2, 128);
 
@@ -4704,6 +4945,8 @@ void xrRender_initconsole()
     CMD1(CCC_VkMenuShot, "vk_menu_shot");
     CMD1(CCC_VkUiPassTrace, "ui_pass_trace");
 
+    CMD4(CCC_Integer, "r_blood", &ps_r_blood, 0, 1);
+    CMD4(CCC_Integer, "r_blood_runs", &ps_r_blood_runs, 0, 1);
     CMD4(CCC_Float, "r__wallmark_ttl", &ps_r__WallmarkTTL, 1.0f, 10.f * 60.f);
 
     CMD4(CCC_Float, "r__geometry_lod", &ps_r__LOD, 0.1f, 1.0f);
@@ -4807,6 +5050,8 @@ void xrRender_initconsole()
     CMD4(CCC_IntegerNoSave, "r_ddgi_cascades", &ps_r_ddgi_cascades, 1, 6);
     CMD4(CCC_IntegerNoSave, "r_ddgi_dim_xz", &ps_r_ddgi_dim_xz, 4, 64);          // ⚠reallocates the atlases (per cascade)
     CMD4(CCC_IntegerNoSave, "r_ddgi_dim_y", &ps_r_ddgi_dim_y, 2, 32);            // ⚠reallocates the atlases (per cascade)
+    CMD4(CCC_IntegerNoSave, "r_ddgi_guiding", &ps_r_ddgi_guiding, 0, 3);
+    CMD4(CCC_IntegerNoSave, "r_ddgi_adaptive_rays", &ps_r_ddgi_adaptive_rays, 0, 1);
     CMD4(CCC_IntegerNoSave, "r_ddgi_rays", &ps_r_ddgi_rays, 8, 64);              // ⚠reallocates the ray buffer
     CMD4(CCC_FloatNoSave, "r_ddgi_spacing", &ps_r_ddgi_spacing, 0.5f, 8.f);      // metres between probes
     CMD4(CCC_FloatNoSave, "r_ddgi_hysteresis", &ps_r_ddgi_hysteresis, 0.f, 0.995f);
@@ -4832,7 +5077,7 @@ void xrRender_initconsole()
     // A knob that must be held in step with a NoSave knob cannot itself be savable.
     // Third instance of [[gate-cvars-must-not-be-savable]]; see the same note over
     // the r_wrc_* block below.
-    CMD4(CCC_IntegerNoSave, "r_ddgi_lights", &ps_r_ddgi_lights, 0, 64);    // dynamic lights the probe rays shade with (0 = sun+sky only)
+    CMD4(CCC_IntegerNoSave, "r_ddgi_lights", &ps_r_ddgi_lights, 0, 256);    // dynamic lights the probe rays shade with (0 = sun+sky only)
     // PROBE RELOCATION. All NoSave, and the gate especially: a stale 1 in user.ltx
     // would make every later launch measure a field nobody asked for, and the wipe
     // it triggers would look like a hitch of unknown origin.
@@ -4845,7 +5090,13 @@ void xrRender_initconsole()
     CMD4(CCC_FloatNoSave, "r_ddgi_reloc_decay", &ps_r_ddgi_reloc_decay, 0.f, 1.f);    // drift back to the lattice when comfortable
     CMD4(CCC_IntegerNoSave, "r_ddgi_crush_tri", &ps_r_ddgi_crush_tri, 0, 1);      // trilinear weight applied after the crush (RTXGI order), 0 = crush the product
     CMD4(CCC_IntegerNoSave, "r_ddgi_fixed_rays", &ps_r_ddgi_fixed_rays, 0, 32);   // ⚠reallocates — unrotated relocation/classification rays per probe (0 = use the rotated set)
-    CMD4(CCC_IntegerNoSave, "r_ddgi_sched", &ps_r_ddgi_sched, 0, 1);              // 0 = round-robin cascades, 1 = cascade 0 every other frame
+    CMD4(CCC_IntegerNoSave, "r_ddgi_events", &ps_r_ddgi_events, 0, 2);
+    CMD4(CCC_IntegerNoSave, "r_ddgi_virtual", &ps_r_ddgi_virtual, 0, 2);
+    CMD4(CCC_IntegerNoSave, "r_ddgi_adaptive", &ps_r_ddgi_adaptive, 0, 3);
+    CMD4(CCC_IntegerNoSave, "r_ddgi_dark_stability", &ps_r_ddgi_dark_stability, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_ddgi_budget", &ps_r_ddgi_budget, 0, 131072);
+    CMD4(CCC_IntegerNoSave, "r_ddgi_sched_stats", &ps_r_ddgi_sched_stats, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_ddgi_sched", &ps_r_ddgi_sched, 0, 3); // 0 round robin, 1 near first, 2 depth queue, 3 fuse with VSM when available
     CMD4(CCC_FloatNoSave, "r_ddgi_edge_clamp", &ps_r_ddgi_edge_clamp, 0.f, 16.f); // cap the coarse cascade at k x the fine one in the cross-fade — kills "the distant room glows street" at the window edge (0 = off, the A/B)
     CMD4(CCC_FloatNoSave, "r_gather_field_clamp", &ps_r_gather_field_clamp, 0.f, 16.f); // cap the gather's raw-field pixels at k x the world cache's answer — same leak past the finest cascades (0 = off, the A/B)
     CMD4(CCC_IntegerNoSave, "r_gi_probe", &ps_r_gi_probe, 0, 1);                  // GI pixel debugger: numeric dump of the crosshair surface to the log, ~1/s
@@ -4882,17 +5133,22 @@ void xrRender_initconsole()
     CMD4(CCC_FloatNoSave, "r_gather_nrmw", &ps_r_gather_nrmw, 0.f, 128.f);            // exponent of the resolve's NORMAL weight, the input idTech 8 has and we did not (0 = off, the A/B); with it up, r_gather_hitgate can come down
     CMD4(CCC_IntegerNoSave, "r_gather_scache_blur", &ps_r_gather_scache_blur, 0, 1);  // 1 = cached hit is a 5-tap average of last frame's pixel (kills specular/sun-glint variance a diffuse bounce cannot use), 0 = the single texel
     CMD4(CCC_FloatNoSave, "r_gather_len", &ps_r_gather_len, 1.f, 128.f);              // gather ray reach (m)
+    CMD4(CCC_IntegerNoSave, "r_gather_portals", &ps_r_gather_portals, 0, 1);
     CMD4(CCC_FloatNoSave, "r_gather_dist", &ps_r_gather_dist, 2.f, 200.f);            // view-distance cutoff (m)
     CMD4(CCC_FloatNoSave, "r_gather_bias", &ps_r_gather_bias, 0.f, 0.5f);             // ray-origin offset along N (m)
-    CMD4(CCC_IntegerNoSave, "r_gather_scale", &ps_r_gather_scale, 1, 4);              // ⚠reallocates the targets: 1 = half res, 2 = quarter
+    CMD4(CCC_IntegerNoSave, "r_gather_scale", &ps_r_gather_scale, 0, 4);              // ⚠reallocates the targets: 1 = half res, 2 = quarter
     // ⚠NoSave, and for the usual reason: it is an A/B gate, and one that quietly
     // sticks in user.ltx poisons every later measurement. ⚠REALLOCATES the targets.
+    CMD4(CCC_IntegerNoSave, "r_sample_lamps", &ps_r_sample_lamps, 0, 2);  // 1 = lamps without a shadow map, 2 = all lamps, no maps
     CMD4(CCC_IntegerNoSave, "r_gather_sh", &ps_r_gather_sh, 0, 1);  // 1 = directional final gather
     // ⭐r_gather_sh_k IS THE A/B KNOB, not r_gather_sh: flipping the gate reallocates
     // the targets, which tears the whole gather down for a frame or two, and a shot
     // taken then measures the teardown. k = 0 reconstructs L0 exactly, so it is the
     // same image the gate-off path produces, reached without touching a resource.
-    CMD4(CCC_FloatNoSave, "r_gather_sh_k", &ps_r_gather_sh_k, 0.f, 4.f);        // strength of the directional term; 1 = calibrated, >1 = exaggerated for looking at, 0 = the honest A/B
+    CMD4(CCC_FloatNoSave, "r_gather_sh_k", &ps_r_gather_sh_k, 0.f, 4.f);
+    CMD4(CCC_FloatNoSave, "r_gather_near_sun", &ps_r_gather_near_sun, 0.f, 4.f); // per-hit reflected sun on short Gather rays (m, 0 = off)        // strength of the directional term; 1 = calibrated, >1 = exaggerated for looking at, 0 = the honest A/B
+    CMD4(CCC_FloatNoSave, "r_gi_escape", &ps_r_gi_escape, 0.f, 512.f);  // m a reach-limited miss continues before it counts as sky (balance mode); 0 = off
+    CMD4(CCC_IntegerNoSave, "r_gi_escape_mask", &ps_r_gi_escape_mask, 0, 7);  // 1 world cache, 2 Gather, 4 reference
     CMD4(CCC_Float, "r_ao_gi", &ps_r_ao_gi, 0.f, 1.f);                           // AO weight on the traced ambient share; 1 = old full product, 0 = none
     CMD4(CCC_FloatNoSave, "r_gather_sh_temporal", &ps_r_gather_sh_temporal, 0.f, 0.99f); // the SH's own history weight (never below r_gather_temporal)
     CMD4(CCC_FloatNoSave, "r_gather_temporal", &ps_r_gather_temporal, 0.f, 0.98f);    // history weight (0 = spatial only)
@@ -4903,6 +5159,7 @@ void xrRender_initconsole()
     CMD4(CCC_FloatNoSave, "r_gather_atest_cov", &ps_r_gather_atest_cov, 0.f, 1.f);    // mode 2's accept probability
     CMD4(CCC_FloatNoSave, "r_gather_atest_lod", &ps_r_gather_atest_lod, 0.f, 6.f);    // mip floor: raises texture-cache residency, at the price of a thinner crown
     CMD4(CCC_FloatNoSave, "r_gather_atest_dist", &ps_r_gather_atest_dist, 0.f, 200.f);// keep the exact test within this many metres
+    CMD4(CCC_IntegerNoSave, "r_gather_scache", &ps_r_gather_scache, 0, 1);  // 0 = the gather never reads the previous frame (lamp-free reference comparisons)
     CMD4(CCC_FloatNoSave, "r_gather_scache_tol", &ps_r_gather_scache_tol, 0.005f, 0.25f);  // ⚠ too loose = light through walls, too tight = the cache never hits
     // Step 6 — the field in froxel form, for the media that have no normal.
     // NoSave for the same reason every knob of an unfinished feature is (see the
@@ -4910,7 +5167,6 @@ void xrRender_initconsole()
     // the run, and user.ltx wins over it forever once it has been written there.
     CMD4(CCC_FloatNoSave, "r_gi_froxel", &ps_r_gi_froxel, 0.f, 1.f);            // 0 = the flat sky fill (the A/B), 1 = the field owns a medium's ambient
     CMD4(CCC_FloatNoSave, "r_gi_froxel_dir", &ps_r_gi_froxel_dir, 0.f, 1.f);    // how much of the directional (band-1) term the phase function sees
-    CMD4(CCC_FloatNoSave, "r_gi_froxel_gain", &ps_r_gi_froxel_gain, 0.f, 8.f);  // calibration against the flat fill it replaces — read both numbers off the audit line, don't guess
     CMD4(CCC_IntegerNoSave, "r_gi_froxel_stats", &ps_r_gi_froxel_stats, 0, 1);  // keep the reach / mean-radiance audit line running
     // Step 5 — the world radiance cache (cache #2). ONE knob raises everything it
     // needs: r_wrc alone brings up the probe volume and the BVH bubble, because
@@ -4941,6 +5197,11 @@ void xrRender_initconsole()
     CMD4(CCC_FloatNoSave, "r_wrc_skyvis_len", &ps_r_wrc_skyvis_len, 0.5f, 64.f);// their reach (m) — medium, not infinite
     CMD4(CCC_IntegerNoSave, "r_wrc_sky_field", &ps_r_wrc_sky_field, 0, 2);      // 1 = idTech 8's cell: ambient is a probe-field READ, no per-cell rays ⇒ no per-cell RNG ⇒ no cell dirt; 2 = cache-to-cache: covered cells integrate their own hemisphere off the cache, the field never enters (open-sky cells keep mode 1)
     CMD4(CCC_FloatNoSave, "r_wrc_field_clamp", &ps_r_wrc_field_clamp, -8.f, 8.f); // ceiling on that read: k x the cell's measured injection ("distant house lights"); 0 = off (the A/B); NEGATIVE = diag (cells store budget breakdown, frame looks wrong on purpose)
+    CMD4(CCC_IntegerNoSave, "r_wrc_response", &ps_r_wrc_response, 0, 1);
+    CMD4(CCC_FloatNoSave, "r_wrc_window_focus", &ps_r_wrc_window_focus, 0.f, 2.f);
+    CMD4(CCC_FloatNoSave, "r_gather_origin", &ps_r_gather_origin, 0.f, 0.2f);   // push the Gather origin towards the camera, out of creases (m)
+    CMD4(CCC_FloatNoSave, "r_wrc_bounce", &ps_r_wrc_bounce, 0.f, 1.f);
+    CMD4(CCC_FloatNoSave, "r_wrc_window", &ps_r_wrc_window, 0.f, 4.f);
     CMD4(CCC_FloatNoSave, "r_wrc_ema_up", &ps_r_wrc_ema_up, 0.01f, 1.f);          // brightening EMA rate as a fraction of the darkening one — parks cells at the low quantile of the 8-ray shot noise (1 = symmetric, the A/B)
     CMD4(CCC_FloatNoSave, "r_blm", &ps_r_blm, 0.f, 2.f);                          // bloom add strength in the composite (0.8 = the shipped constant, 0 = bloom off — the "is this glow the bloom?" switch)
     // ...and ONE command that drives the whole chain, because five cvars typed by
@@ -4965,10 +5226,14 @@ void xrRender_initconsole()
     // ⚠r_fsr_quality reallocates every scene target (it moves the render extent):
     // live, but it costs a device idle, so it is not a slider to drag.
     CMD4(CCC_IntegerNoSave, "r_fsr_avail", &ps_r_fsr_avail, 0, 1);
+    CMD4(CCC_Integer, "r_fsr4", &ps_r_fsr4, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_fsr4_avail", &ps_r_fsr4_avail, 0, 1);
     CMD4(CCC_Integer, "r_fsr", &ps_r_fsr, 0, 1);
     CMD4(CCC_Integer, "r_fsr_quality", &ps_r_fsr_quality, 0, 4);
     CMD4(CCC_Float,   "r_fsr_sharp", &ps_r_fsr_sharp, 0.f, 1.f);
     CMD4(CCC_IntegerNoSave, "r_fsr_debug", &ps_r_fsr_debug, 0, 1);
+    CMD4(CCC_Integer, "r_fsr1", &ps_r_fsr1, 0, 1);
+    CMD4(CCC_Float,   "r_fsr1_sharp", &ps_r_fsr1_sharp, 0.f, 1.f);
     // Internal resolution as a fraction of the display, for when DLSS is off or
     // absent. Floor 0.5 = quarter the pixels; below that the bilinear upscale
     // stops being "cheaper" and starts being "broken".
@@ -4980,7 +5245,8 @@ void xrRender_initconsole()
     CMD4(CCC_IntegerNoSave, "r_scene_color_32", &ps_r_scene_color_32, 0, 1);
     CMD4(CCC_Integer, "r_dlss", (int*)&ps_r_dlss, 0, 1);                 // DLSS Super Resolution; needs r_motion_vectors + NGX available
     CMD4(CCC_Integer, "r_dlss_quality", (int*)&ps_r_dlss_quality, 0, 4); // 0=DLAA 1=Quality 2=Balanced 3=Performance 4=UltraPerf (render<display upscale)
-    CMD4(CCC_Integer, "r_dlss_preset", (int*)&ps_r_dlss_preset, 0, 15);  // DLSS model preset hint: 0=driver default, 6=F (CNN), 10=J, 11=K (transformer, default)
+    CMD1(CCC_DLSSGeneration, "r_dlss_generation");
+    CMD4(CCC_Integer, "r_dlss_preset", (int*)&ps_r_dlss_preset, 0, 15);  // DLSS model preset hint: 0=driver default, 6=F (CNN), 10=J, 11=K (DLSS 4, default), 12=L, 13=M (DLSS 4.5)
     CMD4(CCC_Float,   "r_dlss_sharp", &ps_r_dlss_sharp, 0.0f, 1.0f);     // CAS sharpen on the DLSS output (tonemap), 0 = off
     // ⚠NoSave: mode 4 replaces the WHOLE composite with a dim grey classifier view
     // (works with DLSS off too) — saved to user.ltx it survived the session and came
@@ -5065,6 +5331,19 @@ void xrRender_initconsole()
     CMD4(CCC_Integer, "r_tree_crown_bake", &ps_r_tree_crown_bake, 0, 1);
     CMD4(CCC_Float, "r_tree_lod_band", &ps_r_tree_lod_band, 1.f, 2.f);   // nfs23
     CMD4(CCC_Float, "r_grass_thin", &ps_r_grass_thin, 0.f, 100.f);       // nfs25
+    CMD4(CCC_IntegerNoSave, "r_hd_distance", &ps_r_hd_distance, 0, 1023);
+    CMD4(CCC_IntegerNoSave, "r_hd_hidden_groups", &ps_r_hd_hidden_groups, 0, 0x7fffffff);
+    CMD4(CCC_Integer, "r_hd_quality", &ps_r_hd_quality, 0, 3);
+    CMD4(CCC_Integer, "r_hd_interiors", &ps_r_hd_interiors, 0, 1);
+    CMD4(CCC_Integer, "r_hd_detail", &ps_r_hd_detail, 1, 3);
+    CMD4(CCC_Integer, "r_hd_range_pct", &ps_r_hd_range_pct, 25, 150);
+    CMD4(CCC_Integer, "r_hd_budget_mb", &ps_r_hd_budget_mb, 1, 4096);
+    CMD4(CCC_IntegerNoSave, "r_hd_screen_lod", &ps_r_hd_screen_lod, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_hd_instances", &ps_r_hd_instances, 0, 2);
+    CMD4(CCC_IntegerNoSave, "r_hd_static", &ps_r_hd_static, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_hd_force_cform", &ps_r_hd_force_cform, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_hd_rt_instances", &ps_r_hd_rt_instances, 0, 1);
+    CMD4(CCC_Integer, "r_hd_lods", &ps_r_hd_lods, 0, 1);
     CMD4(CCC_Integer, "r_tree_swi", &ps_r_tree_swi, 0, 1);             // nfs21
     CMD4(CCC_Float, "r_tree_swi_lod", &ps_r_tree_swi_lod, 0.1f, 4.f);  // nfs21
     CMD4(CCC_Float, "r_tree_sky_boost", &ps_r_tree_sky_boost, 0.25f, 4.f);   // nfs19: crown sky fill x (ZL+ZR+D-pad Right on the Switch)
@@ -5078,6 +5357,11 @@ void xrRender_initconsole()
     CMD1(CCC_VkTexAudit,  "vk_texaudit");                                       // print that tally
     CMD1(CCC_VkPipeStats, "vk_pipestats");                                      // print those statistics for the crown pipelines
     CMD1(CCC_VkTrees, "vk_trees");                                              // print the ledger immediately (enables r_tree_stats if it was off)
+#ifdef VK_SAVE_SUN_RAYS
+    CMD4(CCC_Integer, "r_sun_rays", &ps_r_sun_rays, 0, 1);
+#else
+    CMD4(CCC_IntegerNoSave, "r_sun_rays", &ps_r_sun_rays, 0, 1);
+#endif
     CMD4(CCC_Integer, "r_vsm_tree_wind",      &ps_r_vsm_tree_wind,      0, 1);            // near/far hybrid: near trees sway in the dyn atlas
     CMD4(CCC_Integer, "r_vsm_meshlet",        &ps_r_vsm_meshlet,        0, 1);            // per-page meshlet cull of VSM tree casters (Phase B)
     CMD4(CCC_Integer, "r_vsm_hzb",            &ps_r_vsm_hzb,            0, 1);            // shadow-HZB occlusion cull of VSM casters (kills VSMrender overdraw)
@@ -5100,7 +5384,6 @@ void xrRender_initconsole()
     CMD4(CCC_Float,   "r_vsm_tree_hull_band",   &ps_r_vsm_tree_hull_band, 0.02f, 0.9f);          // shadow crossfade band: crown↔voxels dither inside this fraction of _dist; live
     CMD4(CCC_Float,   "r_vsm_tree_hull_vox_fade", &ps_r_vsm_tree_hull_vox_fade, 0.0f, 0.6f);     // dithered voxel-LOD crossfade band, fraction of handover dist (0 = hard cut); live
     CMD4(CCC_Integer, "r_vsm_tree_hull_debug", &ps_r_vsm_tree_hull_debug, 0, 2);                 // 1 = shaded hull over hull-tier trees (_dist boundary); 2 = over EVERY hulled tree (walk-up voxel inspect)
-    CMD4(CCC_Float, "r_sun_boost", &ps_r_sun_boost, 0.f, 4.f);
     CMD4(CCC_Integer, "r_linear_color", &ps_r_linear_color, 0, 1);                // linear colour pipeline; LATCHED per process (ColorSpace::Active) — takes effect on next game start
     CMD4(CCC_Integer, "r_sun_night_freeze", &ps_r_sun_night_freeze, 0, 1);        // freeze the sun-shadow (VSM) update when the sun is down (no light → no cost)
     CMD4(CCC_Float,   "r_sun_night_lum",    &ps_r_sun_night_lum,    0.f, 0.5f);   // sun_color luminance threshold for "night" (secondary)
@@ -5108,26 +5391,15 @@ void xrRender_initconsole()
     CMD4(CCC_Float, "r_grass_aref", &ps_r_grass_aref, 0.05f, 0.9f);
     CMD4(CCC_Float, "r_grass_asharp", &ps_r_grass_asharp, 0.0f, 2.0f);   // mip alpha compensation (far grass density)
     CMD4(CCC_Integer, "r_light_debug", &ps_r_light_debug, 0, 1);         // dump dynamic lights to the log (~2 s)
-    CMD4(CCC_Integer, "r_light_cones",        &ps_r_light_cones,        0, 2);          // real volumetric beams for volumetric spots (2 = bounding-sphere debug)
-    CMD4(CCC_Float,   "r_light_cone_density", &ps_r_light_cone_density, 0.0f, 5.0f);    // beam in-scatter strength
-    CMD4(CCC_Float,   "r_light_cone_len",     &ps_r_light_cone_len,     0.5f, 10.0f);   // beam length = range × this
-    CMD4(CCC_Float,   "r_light_cone_glare",   &ps_r_light_cone_glare,   0.0f, 8.0f);    // looking-into-the-beam flare
-    CMD4(CCC_Float,   "r_light_cone_narrow",  &ps_r_light_cone_narrow,  0.1f, 1.0f);    // visible beam vs lit cone angle
-    CMD4(CCC_Float,   "r_light_cone_lum",     &ps_r_light_cone_lum,     0.1f, 12.0f);   // beam luminance (HDR units; raise for day visibility)
     CMD4(CCC_Integer, "r_light_cone_synth",   &ps_r_light_cone_synth,   0, 1);          // beams synthesized from lightplanes model geometry
     CMD4(CCC_Float,   "r_light_cone_lift",    &ps_r_light_cone_lift,    0.0f, 0.5f);    // vertical apex lift for synthesized beams (m)
-    CMD4(CCC_Float,   "r_light_cone_base",    &ps_r_light_cone_base,    0.0f, 4.0f);    // lamp-face radius multiplier (frustum base)
     CMD4(CCC_Float,   "r_light_cone_reach",   &ps_r_light_cone_reach,   1.0f, 10.0f);   // beam/light reach = fan length × this
     CMD4(CCC_Float,   "r_light_cone_power",   &ps_r_light_cone_power,   0.0f, 10.0f);   // synthesized-light surface intensity (0 = beam only)
-    CMD4(CCC_Float,   "r_light_cone_fade",    &ps_r_light_cone_fade,    0.05f, 10.0f);  // synth lamp-face glow fade length (m)
     CMD4(CCC_Integer, "r_spot_grass",         &ps_r_spot_grass,         0, 1);          // grass casters into the spot shadow map (beam cutouts)
     CMD4(CCC_Integer, "r_sun_grass",          &ps_r_sun_grass,          0, 1);          // grass casters into the sun cascades (swaying blade shadows)
     CMD4(CCC_Float,   "r_sun_grass_dist",     &ps_r_sun_grass_dist,     5.f, 100.f);    // sun grass-shadow cull radius around the camera (m)
     CMD4(CCC_Integer, "r_point_grass",        &ps_r_point_grass,        0, 1);          // grass casters into the campfire point cubes (dapples)
     CMD4(CCC_Integer, "r_grass_cull_debug",   &ps_r_grass_cull_debug,   0, 1);          // [VK GrassCull] per-call lights/types/cells log
-    CMD4(CCC_Float,   "r_light_cone_soft",    &ps_r_light_cone_soft,    0.0f, 32.0f);   // beam shadow penumbra radius (spot-map texels)
-    CMD4(CCC_Integer, "r_light_cone_torch",   &ps_r_light_cone_torch,   0, 1);          // analytic cone for ordinary torches (0 = R4: froxel shaft only, no searchlight cone)
-    CMD4(CCC_Float,   "r_flashlight_glow",    &ps_r_flashlight_glow,    0.0f, 20.0f);   // bright lamp-face glow for a torch aimed at the camera (0 = off)
     CMD4(CCC_Float,   "r_spot_grass_shadow",  &ps_r_spot_grass_shadow,  0.0f, 1.0f);    // grass shadow strength on surfaces (0 off, 1 full blanket)
     CMD4(CCC_Float,   "r_flashlight_grass",   &ps_r_flashlight_grass,   0.0f, 1.0f);    // grass shadow strength for FLASHLIGHT tiles only (night wow; lamps keep r_spot_grass_shadow)
     CMD4(CCC_Integer, "r_spot_pool",          &ps_r_spot_pool,          1, 8);          // spot shadow tiles per frame (each light = own map)
@@ -5138,6 +5410,8 @@ void xrRender_initconsole()
     CMD4(CCC_Integer, "r_flash_mask",         &ps_r_flash_mask,         0, 1);          // torch shadow x cookie via the sun mask (R1 statics/terrain stay on the light variant)
     CMD4(CCC_Integer, "r_point_pool",         &ps_r_point_pool,         1, 4);          // point shadow cubes per frame (each campfire = own cube)
     CMD4(CCC_Integer, "r_point_debug",        &ps_r_point_debug,        0, 1);          // debug overlay: green=lit by pooled point, red=its shadow
+    CMD4(CCC_IntegerNoSave, "r_grass_mesh", &ps_r_grass_mesh, 0, 2);
+    CMD4(CCC_IntegerNoSave, "r_grass_transport", &ps_r_grass_transport, 0, 2);
     CMD4(CCC_Integer, "r_grass_debug",        &ps_r_grass_debug,        0, 11);         // grass component isolation (1..11, see decl)
     CMD4(CCC_Float,   "r_grass_self_bias",    &ps_r_grass_self_bias,    0.0f, 1.0f);    // grass-on-grass anti-acne slack (m along sun ray)
     CMD4(CCC_Float,   "r_sun_beam",           &ps_r_sun_beam,           0.0f, 1.0f);    // ground beam-gap recovery strength (0 = off)
@@ -5149,6 +5423,9 @@ void xrRender_initconsole()
     CMD4(CCC_Float,   "r_point_boost",        &ps_r_point_boost,        0.1f, 8.0f);    // campfire/brazier glow intensity multiplier (volumetric points)
     CMD4(CCC_Float,   "r_point_range",        &ps_r_point_range,    0.5f, 4.0f);    // campfire/brazier light reach multiplier (volumetric points)
     CMD4(CCC_Float,   "r_glass_opacity", &ps_r_glass_opacity, 0.05f, 1.0f); // glass opacity ceiling (1 = texture alpha as in R4)
+    CMD4(CCC_Float, "r_hd_indirect", &ps_r_hd_indirect, 1.f, 6.f);
+    CMD4(CCC_Integer, "r_hd_glass", &ps_r_hd_glass, 0, 2);
+    CMD4(CCC_Integer, "r_hd_glass_reflect", &ps_r_hd_glass_reflect, 0, 1);
     CMD4(CCC_Float,   "r_glass_refr",    &ps_r_glass_refr,    0.0f,  3.0f); // glass refraction wobble strength (0 = off)
     CMD4(CCC_Integer, "r_preskin",       &ps_r_preskin,       0, 1);        // compute pre-skinning: skin once per frame, not once per pass
     CMD4(CCC_Integer, "r_clouds",           &ps_r_clouds,           0, 1);         // animated cloud layer on/off
@@ -5188,6 +5465,7 @@ void xrRender_initconsole()
     CMD4(CCC_Integer, "r_vrs", &ps_r_vrs, 0, 2);
     CMD4(CCC_Integer, "r_vrs_force", &ps_r_vrs_force, 0, 4);
     CMD4(CCC_Integer, "r_fsinv_split", &ps_r_fsinv_split, 0, 1);   // diag: 4-way FS-invocation attribution in World/Color
+    CMD4(CCC_IntegerNoSave, "r_two_sided", &ps_r_two_sided, 0, 1);
     CMD4(CCC_Integer, "r_z_prepass", &ps_r_z_prepass, 0, 1);       // statics color: no z-write -> early-Z with discard (live A/B)
     CMD4(CCC_Float,   "r_ssa_px", &ps_r_ssa_px, 0.f, 16.f);        // SSA cull of plain meshes, projected-diameter px (0 = off, live)
     CMD4(CCC_Float, "r_vrs_near", &ps_r_vrs_near, 0.f, 300.f);
@@ -5220,6 +5498,7 @@ void xrRender_initconsole()
     CMD4(CCC_Float,   "r_vsm_raster_slope", &ps_r_vsm_raster_slope, 0.0f, 16.0f);  // atlas write bias slope
     CMD4(CCC_Float,   "r_vol_depth_reject", &ps_r_vol_depth_reject, 0.0f, 5.0f);   // froxel depth-rejection slack m (0 = off)
     CMD4(CCC_Float,   "r_vol_surf_clip",    &ps_r_vol_surf_clip,    0.0f, 2.0f);   // depth-rejection front shell m (0 = off)
+    CMD4(CCC_Integer, "r_vsm_grass_receive", &ps_r_vsm_grass_receive, 0, 1);
     CMD4(CCC_Integer, "r_vsm_grass_static", &ps_r_vsm_grass_static, 0, 1);   // far-grass static-cache hybrid (0 = all-dynamic L0..L2)
     CMD4(CCC_Integer, "r_vsm_temporal", &ps_r_vsm_temporal, 0, 1);
     CMD4(CCC_Float,   "r_vsm_ta_blend", &ps_r_vsm_ta_blend, 0.0f, 0.98f);
@@ -5301,6 +5580,10 @@ void xrRender_initconsole()
     CMD4(CCC_Integer, "r_ibl",             &ps_r_ibl,             0, 1);
     CMD4(CCC_Float,   "r_ibl_spec",        &ps_r_ibl_spec,        0.f, 4.f);
     CMD4(CCC_Integer, "r_ibl_debug",       &ps_r_ibl_debug,       0, 1);
+    CMD4(CCC_IntegerNoSave, "r_surface_reflect", &ps_r_surface_reflect, 0, 1);   // bare metal and glazed ceramic
+    CMD4(CCC_IntegerNoSave, "r_surface_rays", &ps_r_surface_rays, 0, 2);
+    CMD4(CCC_FloatNoSave, "r_surface_rays_len", &ps_r_surface_rays_len, 1.f, 100.f);
+    CMD4(CCC_IntegerNoSave, "r_surface_rays_debug", &ps_r_surface_rays_debug, 0, 2);
     // Diffuse sky irradiance via SH9 (0 = A/B against the prefiltered probe mip).
     CMD4(CCC_Integer, "r_sky_sh",          &ps_r_sky_sh,          0, 1);
     CMD4(CCC_Float,   "r_sky_sh_ground",   &ps_r_sky_sh_ground,   0.f, 1.f);
@@ -5349,6 +5632,7 @@ void xrRender_initconsole()
     CMD4_NOSAVE(CCC_Integer, "r_bones_mt", &ps_r_bones_mt, 0, 2);
     CMD4(CCC_Integer, "r_wm_async", &ps_r_wm_async, 0, 1);   // blood decals on NPCs: 1 core-2 worker, not waited for; 0 second thread, joined
     CMD4(CCC_Integer, "r_particles_mt", &ps_r_particles_mt, 0, 2);   // CPU particle sim: 2 = overlapped with the scene collection (core-2 worker + pool), 1 = fork-join on the TTAPI pool (R4 calculate_particles_async), 0 = serial   // 1 = every skeleton on the TTAPI pool, 2 = only those with no bone callbacks (no xrGame code on a worker)
+    CMD4(CCC_Integer, "r_particles_soft", &ps_r_particles_soft, 0, 1);
     CMD4(CCC_Integer, "r_particles_core", &ps_r_particles_core, 0, 2);   // the core of the r_particles_mt 2 worker
     CMD4(CCC_Integer, "r_world_geom_stats", &ps_r_world_geom_stats, 0, 2);   // diag: HW counters on World/Depth + World/Statics (mutually exclusive with r_tree_stats / r_fsinv_split)
 
@@ -5360,12 +5644,6 @@ void xrRender_initconsole()
     CMD4(CCC_Float,   "r_vol_density",   &ps_r_vol_density,   0.0f, 1.0f);
     CMD4(CCC_Float,   "r_vol_height",    &ps_r_vol_height,    0.0f, 2.0f);
     CMD4(CCC_Float,   "r_vol_g",         &ps_r_vol_g,         0.0f, 0.95f);
-    CMD4(CCC_Float,   "r_vol_intensity", &ps_r_vol_intensity, 0.0f, 8.0f);
-    // Atmospheric scattering (r_atmo) — Rayleigh/Mie aerial perspective (needs r_vol).
-    CMD4(CCC_Integer, "r_atmo",          &ps_r_atmo,          0, 1);
-    CMD4(CCC_Float,   "r_atmo_rayleigh", &ps_r_atmo_rayleigh, 0.0f, 8.0f);
-    CMD4(CCC_Float,   "r_atmo_mie",      &ps_r_atmo_mie,      0.0f, 8.0f);
-    CMD4(CCC_Float,   "r_atmo_mie_g",    &ps_r_atmo_mie_g,    0.0f, 0.95f);
     // Auto-exposure temporal adaptation (eye adaptation) — seconds; 0 = instant.
     // Split: r_exp_adapt = exposure falling (image darkening), r_exp_adapt_up =
     // exposure rising. Set them equal to restore the old symmetric behaviour.
@@ -5381,18 +5659,13 @@ void xrRender_initconsole()
     // would spam the next session's log (see the r_expo_meter note at the top).
     CMD4(CCC_Integer, "r_expo_interval", &ps_r_expo_interval, 1, 8);   // scene mips + exposure meter every Nth frame (the adaptation keeps its speed)
     CMD4(CCC_FloatNoSave, "r_expo_meter_mix", &ps_r_expo_meter_mix, 0.f, 1.f);  // mode 1 dial: 0 = old arithmetic look (dark, jumpy), 1 = pure log-average (bright, walls wash out near windows)
-    CMD4(CCC_IntegerNoSave, "r_expo_debug", &ps_r_expo_debug, 0, 1);   // [VK Expo] estimators + applied, ~1/s
+    CMD4(CCC_FloatNoSave, "r_expo_slew", &ps_r_expo_slew, 0.f, 12.f);
+    CMD4(CCC_IntegerNoSave, "r_expo_debug", &ps_r_expo_debug, 0, 2);   // [VK Expo] estimators + applied, ~1/s
     extern int g_vk_ui_dump;
     CMD4(CCC_IntegerNoSave, "vk_ui_dump", &g_vk_ui_dump, 0, 1);        // [VK-UI dump] every UI draw of the next frame
     CMD4(CCC_FloatNoSave, "r_expo_indoor_max",  &ps_r_expo_indoor_max,  1.f, 4.f);   // ceiling multiplier on r_expo_max when enclosed
     CMD4(CCC_FloatNoSave, "r_expo_indoor_dist", &ps_r_expo_indoor_dist, 1.f, 30.f);  // how far up (m) the roof rays look
     CMD4(CCC_Float,   "r_vol_amb",       &ps_r_vol_amb,       0.0f, 1.0f);
-    CMD4(CCC_Float,   "r_vol_ambient",   &ps_r_vol_ambient,   0.0f, 4.0f);   // fog sky-fill tint scale (lower = darker night air; was tied to r_ambient_floor)
-    CMD4(CCC_Float,   "r_vol_indoor",    &ps_r_vol_indoor,    0.0f, 16.0f);
-    CMD4(CCC_Float,   "r_vol_sun",       &ps_r_vol_sun,       0.0f, 16.0f);
-    CMD4(CCC_Float,   "r_vol_lights",    &ps_r_vol_lights,    0.0f, 16.0f);
-    CMD4(CCC_Float,   "r_vol_lights_g",  &ps_r_vol_lights_g,  0.0f, 0.95f);   // local-light forward scatter (torch-into-camera glare; sep. from sun r_vol_g)
-    CMD4(CCC_Float,   "r_torch_vol",     &ps_r_torch_vol,     0.0f, 8.0f);    // fog shaft strength for handheld torches only (fixtures keep the ×3 lamp boost)
     CMD4(CCC_Float,   "r_vol_smoke",     &ps_r_vol_smoke,     0.0f, 16.0f);
     CMD4(CCC_Float,   "r_vol_smoke_clamp", &ps_r_vol_smoke_clamp, 0.0f, 64.0f);
     CMD4(CCC_Float,   "r_vol_smoke_inject",  &ps_r_vol_smoke_inject,  0.0f, 16.0f);
@@ -5417,7 +5690,6 @@ void xrRender_initconsole()
     CMD4(CCC_Integer, "r_fog_sky", &ps_r_fog_sky, 0, 1);   // 1 = the fog fades into the sky along the view ray
     CMD4(CCC_Integer, "r_vol_ground_debug", &ps_r_vol_ground_debug, 0, 3);   // 1 = height above baked terrain, 2 = micro-relief in the rain map, 3 = baked grass canopy (view with r_vol_debug 1)
     CMD4(CCC_Float,   "r_vol_albedo",        &ps_r_vol_albedo,        0.0f, 1.0f);  // single-scatter albedo (sigma_s = sigma_t x albedo)
-    CMD4(CCC_Integer, "r_vol_ms",            &ps_r_vol_ms,            1, 4);        // multiple-scattering octaves (1 = single scatter)
     CMD4(CCC_Float,   "r_vol_g_back",        &ps_r_vol_g_back,       -0.9f, 0.0f);  // backward phase lobe g
     CMD4(CCC_Float,   "r_vol_g_mix",         &ps_r_vol_g_mix,         0.0f, 1.0f);  // backward lobe weight (0 = single lobe)
     CMD4(CCC_Float,   "r_vol_mist",          &ps_r_vol_mist,          0.0f, 2.0f);   // V-1 layer 2: ground-mist density at ground level (0 = single layer)
@@ -5435,14 +5707,11 @@ void xrRender_initconsole()
     CMD4(CCC_Float,   "r_vol_canopy",        &ps_r_vol_canopy,        0.0f, 8.0f);   // grass canopy occlusion of the fog's sun term (0 = off, grass invisible to the sun as before)
     CMD4(CCC_Float,   "r_vol_canopy_h",      &ps_r_vol_canopy_h,      0.1f, 4.0f);   // canopy height multiplier over the authored detail-model height
     CMD4(CCC_Integer, "r_vol_weather",       &ps_r_vol_weather,       0, 2);         // V-2: weather drives the medium (0 = manual cvars only, 1 = on, 2 = on + log the inputs)
-    CMD4(CCC_Float,   "r_vol_w_clouds",      &ps_r_vol_w_clouds,      0.0f, 1.0f);   // overcast damping of the fog's sun term (1 = full overcast kills it)
-    CMD4(CCC_Float,   "r_vol_w_sky",         &ps_r_vol_w_sky,         0.0f, 4.0f);   // overcast lift of the sky term
-    CMD4(CCC_Float,   "r_vol_w_flat",        &ps_r_vol_w_flat,        0.0f, 1.0f);   // overcast flattens the phase toward isotropic (the knob that actually READS as overcast)
     CMD4(CCC_Float,   "r_vol_w_fog",         &ps_r_vol_w_fog,         0.0f, 2.0f);   // extra MIST from fog_density (0 = off; fog_density means sight distance, not ground fog)
     CMD4(CCC_Float,   "r_vol_w_fog_dust",    &ps_r_vol_w_fog_dust,    0.0f, 8.0f);   // dust density gain at fog_density 1 (small: dust makes rays, not fog)
     CMD4(CCC_Float,   "r_vol_w_rain",        &ps_r_vol_w_rain,        0.0f, 2.0f);   // mist density added at full wetness
     CMD4(CCC_Float,   "r_vol_w_wet_force",   &ps_r_vol_w_wet_force,  -1.0f, 1.0f);   // test hook: -1 = real weather, 0..1 = pretend this wetness (see the rain fog without waiting for rain)
-    CMD4(CCC_Integer, "r_vol_term",          &ps_r_vol_term,          0, 5);        // isolate one in-scatter source (1 sun 2 ambient 3 lights 4 atmo 5 smoke)
+    CMD4(CCC_Integer, "r_vol_term",          &ps_r_vol_term,          0, 4);        // isolate one in-scatter source (1 sun 2 ambient 3 lights 4 smoke)
     CMD4(CCC_Float,   "r_vol_ta_blend",  &ps_r_vol_ta_blend,  0.0f, 0.98f);
     CMD4(CCC_Integer, "r_vol_debug",     &ps_r_vol_debug,     0, 4);   // 1 = raw in-scatter, 3 = froxel sun visibility, 4 = occlusion source (green VSM / red miss->skyVis / blue cascade)
 
@@ -5475,6 +5744,15 @@ void xrRender_initconsole()
     CMD4(CCC_Float, "r_pom_ao", &ps_r_pom_ao, 0.f, 3.f);
     CMD4(CCC_Integer, "r_pom_debug", &ps_r_pom_debug, 0, 2);    // 1 = AO x shadow, 2 = self-shadow only
     CMD4(CCC_Integer, "r_ao_flat", &ps_r_ao_flat, 0, 1);   // debug: kill ALL ambient occlusion (incl. baked lmap)
+    CMD4(CCC_IntegerNoSave, "r_gi_balance", &ps_r_gi_balance, 0, 6);
+    CMD4(CCC_IntegerNoSave, "r_gi_sequence", &ps_r_gi_sequence, 0, 2);
+    const Fvector patchMin{-10000.f,-10000.f,-10000.f}, patchMax{10000.f,10000.f,10000.f};
+    CMD4_NOSAVE(CCC_Vector3, "r_gi_patch_min", &ps_r_gi_patch_min, patchMin, patchMax);
+    CMD4_NOSAVE(CCC_Vector3, "r_gi_patch_max", &ps_r_gi_patch_max, patchMin, patchMax);
+    CMD4(CCC_IntegerNoSave, "r_gi_patch", &ps_r_gi_patch, 0, 11);
+    CMD4(CCC_IntegerNoSave, "r_gi_stages", &ps_r_gi_stages, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_gi_reference", &ps_r_gi_reference, 0, 1024);
+    CMD4(CCC_IntegerNoSave, "r_gi_debug", &ps_r_gi_debug, 0, 28);
     CMD4(CCC_Integer, "r_shade_debug", &ps_r_shade_debug, 0, 11);   // debug: isolate lighting components (see ps_r_shade_debug)
     CMD4(CCC_Float, "r_pom_ceil", &ps_r_pom_ceil, 0.f, 1.f);     // POM strength on ceilings (down-facing)
     CMD4(CCC_Float, "r_pom_floor", &ps_r_pom_floor, 0.f, 1.f);   // POM strength on floors (up-facing)
@@ -5633,6 +5911,16 @@ void xrRender_initconsole()
     // ⭐The one antialiasing/upscaling row a player sees. See CCC_AAMode: it owns
     // r_dlss + r_dlss_quality, both of which stay registered below for A/B work.
     CMD3(CCC_AAMode, "r_aa_mode", &ps_r_pp_aa_mode, aa_mode_token);
+    CMD1(CCC_Upscaler, "r_upscaler");
+    CMD1(CCC_UpscaleQuality, "r_upscale_quality");
+    CMD4(CCC_IntegerNoSave, "r_ups_on", &ps_r_ups_on, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_ups_dlss", &ps_r_ups_dlss, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_ups_override", &ps_r_ups_override, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_ups_fsr3", &ps_r_ups_fsr3, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_ups_fsr1", &ps_r_ups_fsr1, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_rr_selectable", &ps_r_rr_selectable, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_dlss_overridden", &ps_r_dlss_overridden, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_fsr1_avail", &ps_r_fsr1_avail, 0, 1);
     // ⚠The captions the player reads are NOT these token ids — the options screen
     // supplies them per row (`data-values` in main_menu.rml), the same way it does
     // for the numeric entries like r_dlss_preset. Token ids stay machine-readable
@@ -5693,6 +5981,11 @@ void xrRender_initconsole()
     CMD4(CCC_Integer, "r_tex_mat_threads",    &ps_r_tex_mat_threads,    0, 16);   // concurrent texture builders (0 = all)
     CMD4(CCC_Integer, "r_tex_repack_scratch", &ps_r_tex_repack_scratch, 0, 1);    // reuse one gather destination per thread
     CMD1(CCC_VramDump,         "r_vram_dump");
+
+    // GPU NaN / Inf / firefly detector (vk_bad_value): 0=off, 1=log bad, 2=verbose peaks.
+    CMD4(CCC_Integer, "r_bad_value",           &ps_r_bad_value,           0, 2);
+    CMD4(CCC_Float,   "r_bad_value_threshold", &ps_r_bad_value_threshold, 1.0f, 1000000.0f);
+    CMD1(CCC_BadValueTest, "r_bad_value_test");
 
     // Cluster-LOD page streaming (Stage B; read at level load).
     CMD4(CCC_Integer, "r_clpage",        &ps_r_clpage,        0, 1);

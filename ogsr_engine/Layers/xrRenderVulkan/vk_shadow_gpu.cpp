@@ -13,7 +13,9 @@
 #include "CRender_Vulkan.h"     // RImplementation.Visuals
 #include "vk_Visual.h"          // vkFVisual, m_mesh, m_pWorldMaterial
 #include "vk_world_material.h"  // WorldMaterial (alphaRef, isWmark)
+#include "vk_barriers.h"        // VK::MemBarrier
 #include "vk_buffer.h"          // CVulkanBuffer
+#include "vk_instance_gpu.h"
 #include "vk_pipeline_cache.h"  // GetDepthPipeline / GetDepthLayout
 #include "vk_compute_util.h"    // VK::MakePipelineLayout / CreateComputePipeline
 #include "vk_shaders.h"         // g_ShaderManager
@@ -54,14 +56,6 @@ VkPipeline            s_cullPipe   = VK_NULL_HANDLE;
 
 inline u32 Region(Target tgt, u32 g) { return ((u32)tgt * (u32)s_groups.size()) + g; }
 
-void MemBarrier(VkCommandBuffer cmd, VkAccessFlags src, VkAccessFlags dst,
-                VkPipelineStageFlags ss, VkPipelineStageFlags ds)
-{
-    VkMemoryBarrier b{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    b.srcAccessMask = src; b.dstAccessMask = dst;
-    vkCmdPipelineBarrier(cmd, ss, ds, 0, 1, &b, 0, nullptr, 0, nullptr);
-}
-
 // Recursively collect OPAQUE static casters. Mirrors vkFHierrarhyVisual::Submit
 // and the tree ExtractFromVisual: descend MT_HIERRARHY / MT_LOD into children so
 // opaque casters nested in composite props (buildings/props built as a hierarchy)
@@ -76,7 +70,7 @@ void ExtractCasters(vkFVisual* fv, xr_vector<vkFVisual*>& out, xr_vector<vkFVisu
     if (t == MT_NORMAL || t == MT_PROGRESSIVE) {
         if (!fv->m_mesh.IsValid() || !fv->m_mesh.p_rm_Vertices || !fv->m_mesh.p_rm_Indices) return;
         WorldMaterial* mat = fv->m_pWorldMaterial;
-        if (mat && mat->isWmark) return;
+        if (mat && (mat->isWmark || mat->overlay)) return;
         if (mat && mat->alphaRef >= 0.f) {   // alpha-tested → CPU AT path / GPU cluster AT (coverage diag)
             if (atOut) atOut->push_back(fv);
             return;
@@ -183,7 +177,7 @@ void Build()
         m.group        = 0;   // assigned after grouping below
         m.lod_first    = lodFirst;
         m.lod_count    = lodCount;
-        m._pad0 = 0; m._pad1 = 0;
+        m._pad0 = InstanceGPU::HDRowIndex(fv); m._pad1 = 0;
     }
     msMeta = _s.GetElapsed_ms_total();
 
@@ -367,7 +361,14 @@ void Draw(VkCommandBuffer cmd, Target tgt, const Fmatrix& lightVP)
     VkIndexType lastIType = VK_INDEX_TYPE_MAX_ENUM;
     for (u32 g = 0; g < nGroups; ++g) {
         const Group& grp = s_groups[g];
-        VkPipeline pipe = PipelineCache::GetDepthPipeline(grp.stride);
+        const bool hd=InstanceGPU::HDGeometry(grp.vb);
+        VkPipeline pipe = hd ? PipelineCache::HDDepth(false) : PipelineCache::GetDepthPipeline(grp.stride);
+        if(hd)
+        {
+            VkBuffer transforms=InstanceGPU::HDTransforms();
+            VkDeviceSize offset=0;
+            vkCmdBindVertexBuffers(cmd,1,1,&transforms,&offset);
+        }
         if (pipe == VK_NULL_HANDLE) continue;
         if (pipe != lastPipe) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); lastPipe = pipe; }
         if (grp.vb != lastVB) { VkDeviceSize z = 0; vkCmdBindVertexBuffers(cmd, 0, 1, &grp.vb, &z); lastVB = grp.vb; }

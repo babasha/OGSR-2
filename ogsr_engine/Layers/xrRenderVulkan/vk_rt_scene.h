@@ -77,6 +77,7 @@ u32                        Generation();   // bumps on every swap → rebind tri
 VkBuffer VertexBuffer();
 VkBuffer MaterialBuffer();
 u32      TriCount();
+u32      OpaqueTris(); // Opaque prefix of the published world BLAS.
 VkBuffer AlbedoBuffer();
 u32      AlbedoCount();
 
@@ -89,6 +90,7 @@ bool     UsingRenderGeometry();
 
 const Fvector& Anchor();        // centre of the current bubble
 float          Coverage();      // half-extent of the current bubble (m)
+bool           Covers(const Fvector& p);   // the bubble is centred near enough to p to need no rebuild
 
 void OnLevelUnload();           // drop everything (the cform is about to die)
 
@@ -107,9 +109,8 @@ struct ASFns {
 };
 const ASFns& Fns();             // valid after Init()
 u32          ScratchAlign();    // minAccelerationStructureScratchOffsetAlignment
-// The current slot's instances exactly as its own TLAS holds them (identity
-// transform, masks 0x01 opaque / 0x02 cutout, custom index = first triangle).
-// Returns the count written (0..2); 0 when nothing is built.
-u32 StaticInstances(VkAccelerationStructureInstanceKHR out[2]);
+// Static opaque/cutout world plus every resident local-space decor placement.
+u32 StaticCapacity();
+u32 StaticInstances(VkAccelerationStructureInstanceKHR* out);
 
-}}  // namespace VK::RTScene
+}} // namespace VK::RTScene

@@ -13,7 +13,7 @@
 #ifdef WORLD_BINDLESS
 #extension GL_EXT_nonuniform_qualifier : require
 
-struct WorldMatRec { float detailScale; uint streamID; uint _p0; uint _p1; };
+struct WorldMatRec { float detailScale; uint streamID; uint hdMaterial; uint _p1; };
 layout(std430, set = 0, binding = 1) readonly buffer WorldMatRecs  { WorldMatRec worldMatRec[]; };
 
 #ifdef WORLD_BINDLESS_VS

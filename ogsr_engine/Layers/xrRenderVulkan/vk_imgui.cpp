@@ -10,6 +10,7 @@
 #include "stdafx.h"
 #include "vk_descriptors.h"     // VK::DescriptorWriter
 #include "vk_rendering.h"       // VK::RenderingBuilder
+#include "vk_framegraph.h"
 #include "vk_imgui.h"
 #include "vk_profiler.h"            // Prof::GetZones / GetMem / GetFrame
 #include "vk_image.h"               // VK::CreateImage / CreateImageView
@@ -297,7 +298,7 @@ void EnsureBuffers(FrameBuf& f, VkDeviceSize vbNeed, VkDeviceSize ibNeed)
 
 // Upload `dd` into this frame's slot of `ring` and draw it on top of `view`. Every texture is the font atlas (no
 // window here binds an image of its own), so TextureId is not consulted.
-void RecordDrawData(VkCommandBuffer cmd, VkImageView view, VkExtent2D extent, ImDrawData* dd, FrameBuf* ring, const char* label)
+void RecordDrawData(VkCommandBuffer cmd, u32 imageIndex, VkExtent2D extent, ImDrawData* dd, FrameBuf* ring, const char* label)
 {
     if (!dd || dd->TotalVtxCount == 0) return;
 
@@ -327,7 +328,11 @@ void RecordDrawData(VkCommandBuffer cmd, VkImageView view, VkExtent2D extent, Im
 
     // loadOp LOAD — draw on top of the final frame. Scissor is per-draw below,
     // so this opens the scope and sets only the viewport.
-    VK::RenderingBuilder(extent).Color(view).Begin(cmd);
+    constexpr auto output = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    g_FrameGraph.Track(Swapchain.m_Images[imageIndex], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, output, 0)
+        .Require(cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, output,
+                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    VK::RenderingBuilder(extent).Color(Swapchain.m_ImageViews[imageIndex]).Begin(cmd);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &s_fontSet, 0, nullptr);
@@ -676,7 +681,7 @@ void ShotResult(const char* path)
     else xr_sprintf(shotLabel, "Screenshot failed");
 }
 
-void DrawOverlay(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2D extent, float dt, bool capturing)
+void DrawOverlay(VkCommandBuffer cmd, u32 imageIndex, VkExtent2D extent, float dt, bool capturing)
 {
     // SPIKE 3: also run when -vk_spike is set (interactive editor-UI probe), not
     // only for the r_profiler>=2 overlay. -vk_editor adds the hosted-editor overlay
@@ -747,7 +752,7 @@ void DrawOverlay(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2D exte
     // The gizmo counts too, or dragging a handle would orbit the camera at the same time.
     if (s_editor)
         s_editorWantMouse = ImGui::GetIO().WantCaptureMouse || s_gizmo.over || s_gizmo.using_;
-    RecordDrawData(cmd, swapchainView, extent, ImGui::GetDrawData(), s_frame, "ImGui Overlay");
+    RecordDrawData(cmd, imageIndex, extent, ImGui::GetDrawData(), s_frame, "ImGui Overlay");
 }
 
 // ---- the embedded GAME editor ----------------------------------------------
@@ -818,14 +823,14 @@ void GameNewFrame()
 
 void GameSubmit(ImDrawData* dd) { s_gamePending = dd; }
 
-void DrawGame(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2D extent)
+void DrawGame(VkCommandBuffer cmd, u32 imageIndex, VkExtent2D extent)
 {
     // The draw data belongs to the game context and stays valid until its next NewFrame -- which the main thread
     // cannot reach before this frame is done: editor frames are joined in CRenderDevice::End.
     ImDrawData* dd = s_gamePending;
     s_gamePending = nullptr;
     if (!dd || !s_inited || extent.width == 0 || extent.height == 0) return;
-    RecordDrawData(cmd, swapchainView, extent, dd, s_gameFrame, "ImGui Game Editor");
+    RecordDrawData(cmd, imageIndex, extent, dd, s_gameFrame, "ImGui Game Editor");
 }
 
 void Shutdown()

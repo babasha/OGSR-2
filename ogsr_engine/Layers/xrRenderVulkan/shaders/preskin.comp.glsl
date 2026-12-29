@@ -58,6 +58,7 @@ layout(push_constant) uniform PC {
                          //      baseBone for one first seen this frame, which makes
                          //      its previous position its current one — zero motion,
                          //      the right answer for a spawn.
+    float time, dt, originU, x, y, z;
 } pc;
 
 // Bone index decode — identical to skinned.vert. Indices are stored RAW
@@ -94,6 +95,23 @@ mat4 skinAt(uint bb, uint mode, uint s, vec4 N, vec4 T, vec4 B)
     }
 }
 
+// One seed per rigid particle, advected in the batch's material frame.
+#include "wolf_cloth.glsl"
+vec3 particleDrift(vec3 pos, float seed, float t)
+{
+    float mass = .5+.5*sin(11.63*seed);
+    float phase = seed+t*mix(.53,.24,mass);
+    vec3 anchor = pos + vec3(pc.x,pc.y,pc.z);
+    float flow = .31*t+anchor.z*1.72+anchor.y*.83;
+    float gust = .5+.5*sin(.61*t+anchor.x*1.4);
+    float swirl = phase*1.41+.74*sin(flow);
+    vec3 current = vec3(.086*sin(flow),.044*cos(flow),.063*sin(flow+.72));
+    vec3 eddy = vec3(.048*cos(swirl),.083*sin(phase),.035*sin(swirl));
+    float flutter = .011*sin(t*1.68+seed*2.);
+    return current*(.46+.51*gust) + eddy*(1.-.55*mass)
+        + vec3(flutter,flutter*.44,-flutter*.81);
+}
+
 void main()
 {
     const uint gid = gl_GlobalInvocationID.x;
@@ -111,9 +129,17 @@ void main()
     const vec4 T = unpackUnorm4x8(pc.src.v[s + 5]);
     const vec4 B = unpackUnorm4x8(pc.src.v[s + 6]);
 
-    const uint mode = pc.skinMode & 15u;   // bits 4/5 are fragment-side flags
+    const uint mode = pc.skinMode & 15u;   // bit 4 selects particle drift
 
-    const mat4 S = skinAt(pc.baseBone, mode, s, N, T, B);
+    mat4 S = skinAt(pc.baseBone, mode, s, N, T, B);
+    float atlasU = uintBitsToFloat(pc.src.v[s+7]);
+    wolfCloth(S,pc.baseBone,pos,atlasU);
+    vec3 now = pos, before = pos;
+    if ((pc.skinMode & 16u) != 0u) {
+        float seed = (uintBitsToFloat(pc.src.v[s+7]) - pc.originU)*52.0;
+        now += particleDrift(pos, seed, pc.time);
+        before += particleDrift(pos, seed, pc.time - pc.dt);
+    }
 
     // PREVIOUS pose — position only; a motion vector needs nothing else. Same
     // blend, same weights, same vertex: only the bone REGION differs, and both
@@ -121,14 +147,16 @@ void main()
     // frame's slot is not overwritten this frame), which is what makes the
     // previous pose reachable from here at all.
     {
-        const vec3 wprev = (skinAt(pc.prevBase, mode, s, N, T, B) * vec4(pos, 1.0)).xyz;
+        mat4 oldSkin = skinAt(pc.prevBase, mode, s, N, T, B);
+        wolfCloth(oldSkin,pc.prevBase,pos,atlasU);
+        vec3 wprev = (oldSkin * vec4(before,1.)).xyz;
         const uint dp = (pc.dstFirst + gid) * 3u;   // 12 bytes = 3 dwords
         dstPrev[dp + 0] = floatBitsToUint(wprev.x);
         dstPrev[dp + 1] = floatBitsToUint(wprev.y);
         dstPrev[dp + 2] = floatBitsToUint(wprev.z);
     }
 
-    const vec3 wpos = (S * vec4(pos, 1.0)).xyz;
+    const vec3 wpos = (S * vec4(now, 1.0)).xyz;
     const mat3 R    = mat3(S);
 
     // Re-encode into the same u8 unorm channels the consumers decode with
@@ -141,7 +169,10 @@ void main()
     wb = (dot(wb, wb) > 1e-12) ? normalize(wb) : vec3(0.0, 1.0, 0.0);
 
     const uint d = (pc.dstFirst + gid) * 9u;   // 36 bytes = 9 dwords
-    dst[d + 0] = floatBitsToUint(wpos.x);
+    // A hidden bone has a zero matrix and drops its vertices on one point. Thousands of
+    // triangles there hang the BLAS build; NaN in x takes them out of it.
+    const bool hidden = dot(S[0].xyz, S[0].xyz) + dot(S[1].xyz, S[1].xyz) + dot(S[2].xyz, S[2].xyz) < 1e-12;
+    dst[d + 0] = hidden ? 0x7fc00000u : floatBitsToUint(wpos.x);
     dst[d + 1] = floatBitsToUint(wpos.y);
     dst[d + 2] = floatBitsToUint(wpos.z);
     dst[d + 3] = floatBitsToUint(1.0);

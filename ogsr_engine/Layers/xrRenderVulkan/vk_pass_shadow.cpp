@@ -12,6 +12,7 @@
 #include "vk_rendering.h"          // VK::RenderingBuilder
 #include "vk_descriptors.h"     // VK::DescriptorWriter
 #include "vk_pass_shadow.h"
+#include "vk_pass_particles.h"   // SmokeNeedsAir
 #include "vk_shadow.h"
 #include "vk_sun_cascades_cfg.h"            // nfs47: every sun-cascade tunable
 #include "vk_render_queue.h"               // RenderQueue (local caster queue)
@@ -21,6 +22,7 @@
 #include "vk_compute_util.h"               // VK::MakePipelineLayout / CreateComputePipeline
 #include "vk_gfx_pipeline.h"               // VK::GfxPipelineBuilder
 #include "vk_barriers.h"                   // ImageBarrier
+#include "vk_swapchain.h"       // Swapchain.m_DepthGeneration
 #include "vk_pass_skinned.h"               // Skinned_UploadBones / Skinned_RenderShadow
 #include "vk_pass_world.h"                 // DynamicVisuals() — rigid dynamic sun casters
 #include "vk_light.h"                      // Lights::CollectFrame (shadowed spot/point picks)
@@ -29,6 +31,8 @@
 #include "vk_buffer.h"                     // CVulkanBuffer (GPU grass-cull arena/count/indirect ring)
 #include "vk_command_buffer.h"             // CommandManager.GetCurrentFrame() (grass-cull in-flight slot)
 #include "vk_shaders.h"                    // g_ShaderManager (grass_spot_depth.{vert,frag}.spv)
+#include "vk_env_light.h"                  // EnvLight set — actor positions for the grass bend
+#include "vk_cluster_stream.h"
 #include "vk_shadow_gpu.h"                 // ShadowGPU::Cull/Draw (GPU-driven opaque casters)
 #include "vk_world_gpu.h"                  // WorldGPU::CullShadow/DrawShadow (Phase 3 cluster-LOD casters)
 #include "vk_instance_gpu.h"               // InstanceGPU::CullShadow/DrawShadow (host-pushed rigid instances)
@@ -96,7 +100,6 @@ extern int   ps_r_sun_far_trees;     // tree crowns in the far map (0 = none; Sw
 extern float ps_r_sun_far_tree_dist; // ... only within this distance of the far map centre (0 = all)
 extern int   ps_r_spot_grass;        // grass casters into the spot shadow map (beam cutouts through a grass field)
 extern float ps_r_spot_scale;        // the corner of each spot tile the maps are rendered into (resolution)
-extern int   ps_r_light_cones;       // volumetric beams: sample the spot BEAM atlas at full tile scale
 extern float ps_r_spot_npc_dist;     // NPC casters in a flashlight tile only this near the light (0 = its range)
 extern int   ps_r_sun_grass;         // grass casters into the sun cascades (swaying blade shadows near the camera)
 extern float ps_r_sun_grass_dist;    // sun grass-shadow instance-cull radius around the camera (m)
@@ -129,9 +132,10 @@ namespace {
     // static caching at spot scale). Owner pointers are COMPARED only, never
     // dereferenced outside the owning frame.
     struct SpotTile {
+        u32 residency = 0; // cluster-stream snapshot checked for this static tile
         const void* owner = nullptr;       // vkLight* identity (compare only)
         Fvector pos{}, dir{};              // light params at the last STATIC render
-        float   range = 0.f, cone = 0.f;
+        float   range = 0.f, cone = 0.f, fov = 0.f;
         bool    staticValid  = false;      // STATIC layer holds this owner's statics+trees
         bool    contentValid = false;      // CLEAN layer composited (static copy + NPC)
         bool    hadSkinned   = false;      // NPCs were in the cone at the last clean render
@@ -150,6 +154,7 @@ namespace {
     struct PointCube {
         const void* owner = nullptr;       // vkLight* identity (compare only)
         Fvector pos{};  float range = 0.f; // light params at the last render
+        float   zNear = ShadowMap::kPointNear;   // a tube lamp's starts past its assembly
         bool    staticValid  = false;      // STATIC cube holds this owner's statics (6 faces cached)
         bool    contentValid = false;      // COMBINED cube composited (static copy + NPC/grass overlay)
         bool    hadSkinned   = false;      // NPCs were in radius at the last render
@@ -157,6 +162,7 @@ namespace {
         u32     lastDyn      = 0;          // frame the cube was last re-rendered (LOD cadence)
         RenderQueue queue;                 // cached static-caster queue
         bool    qValid = false; Fvector qPos{}; float qRange = 0.f; size_t qVis = 0;
+        u32 residency = 0;
     };
     PointCube s_pointCubes[Lights::kMaxShadowPoints];
     bool      s_pointStaticFirst = true;            // STATIC cube array starts UNDEFINED
@@ -213,7 +219,9 @@ namespace {
         if (s_grassSpotLayout == VK_NULL_HANDLE) {
             VkPushConstantRange pcr{ VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(GrassSpotPush) };
             VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-            plci.setLayoutCount = 1; plci.pSetLayouts = &diffuseL;   // set 0 = per-type diffuse (FS alpha test)
+            const VkDescriptorSetLayout sets[] = { diffuseL, VK::EnvLight::GetBlockSetLayout() };   // set 0 = per-type diffuse, set 1 = lighting block (actor bend)
+            if (sets[1] == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+            plci.setLayoutCount = 2; plci.pSetLayouts = sets;
             plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
             if (vkCreatePipelineLayout(VulkanHW.m_Device, &plci, nullptr, &s_grassSpotLayout) != VK_SUCCESS)
                 return VK_NULL_HANDLE;
@@ -257,9 +265,11 @@ namespace {
         const u32 section = dm->Vsm_SectionSize();
         if (vis == VK_NULL_HANDLE || ind == VK_NULL_HANDLE || types == 0 || section == 0) return;
         VkPipeline pipe = EnsureGrassSpotPipeline();
-        if (pipe == VK_NULL_HANDLE) return;
+        const VkDescriptorSet env = VK::EnvLight::GetBlockSet();
+        if (pipe == VK_NULL_HANDLE || env == VK_NULL_HANDLE) return;
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_grassSpotLayout, 1, 1, &env, 0, nullptr);
         GrassSpotPush push{};
         push.vp = vp;
         push.lightPosRange.set(lightPos.x, lightPos.y, lightPos.z, lightRange);
@@ -338,13 +348,6 @@ namespace {
 
         struct CullPush  { u32 sectionSize, typeCount, numLights, pass, maxCull, p0, p1, p2; };
         struct SetupPush { u32 numLights, typeCount, maxCull, pad; };
-
-        inline void MemBarrier(VkCommandBuffer cmd, VkAccessFlags src, VkAccessFlags dst,
-                               VkPipelineStageFlags ss, VkPipelineStageFlags ds) {
-            VkMemoryBarrier b{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-            b.srcAccessMask = src; b.dstAccessMask = dst;
-            vkCmdPipelineBarrier(cmd, ss, ds, 0, 1, &b, 0, nullptr, 0, nullptr);
-        }
 
         bool Ensure() {
             if (s_ready) return true;
@@ -525,7 +528,8 @@ namespace {
             CDetailManager* dm = RImplementation.Details;
             if (!dm) return;
             VkPipeline pipe = EnsureGrassSpotPipeline();
-            if (pipe == VK_NULL_HANDLE) return;
+            const VkDescriptorSet env = VK::EnvLight::GetBlockSet();
+            if (pipe == VK_NULL_HANDLE || env == VK_NULL_HANDLE) return;
             const u32 types = dm->Vsm_TypeCount();
             const u32 tc = (types < kMaxTypes) ? types : kMaxTypes;
             if (slot >= kMaxLights || tc == 0) return;
@@ -533,6 +537,7 @@ namespace {
             if (!s_arena[cur] || !s_indirect[cur]) return;
 
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_grassSpotLayout, 1, 1, &env, 0, nullptr);
             GrassSpotPush push{};
             push.vp = vp;
             push.lightPosRange.set(lightPos.x, lightPos.y, lightPos.z, lightRange);
@@ -669,6 +674,7 @@ namespace {
     RenderQueue s_RainQueue;
     bool        s_rainFirst  = true;
     bool        s_rainValid  = false;
+    bool        s_rainWithTrees = false;
     Fvector     s_rainCamPos{};
     size_t      s_rainVis    = 0;
     // Rain occlusion map redraws on camera move (nVis = total loaded visuals,
@@ -928,6 +934,25 @@ namespace {
 void SunShadow_WaitWorker()
 {
     FarJobWait();
+    // A reload can skip all unloaded frames and keep the same visual count.
+    s_castersBuilt = false;
+    s_Casters.clear();
+    s_RainATItems.clear();
+    s_stableSunInit = s_cascSunInit = false;
+    s_cacheValid = s_rainValid = false;
+    for (u32 ci = 0; ci < ShadowMap::kNumSunCascades; ++ci) {
+        s_cascStatic[ci].valid = false;
+        s_cascQValid[ci] = false;
+    }
+    for (auto& t : s_spotTiles) {
+        t.owner = nullptr;
+        t.staticValid = t.contentValid = t.qValid = false;
+    }
+    for (auto& c : s_pointCubes) {
+        c.owner = nullptr;
+        c.staticValid = c.contentValid = c.qValid = false;
+    }
+    GrassCull::s_typeInfoTypes = 0;   // mesh index counts are level-specific
 }
 
 void Pass_SunShadow(FrameContext& ctx)
@@ -1440,7 +1465,7 @@ void Pass_SunShadow(FrameContext& ctx)
         const bool wantRain   = rainNeed > 0.001f;
         // r_light_occ is the FOG's lamp occlusion now (vol_inject marches this map); the
         // surfaces leave buried lamps out by sector (vk_light.cpp), no map involved.
-        const bool occWanted  = ps_r_light_occ != 0 && (ps_r_vol || ps_r_vol_debug);
+        const bool occWanted  = ps_r_light_occ != 0 && (ps_r_vol || ps_r_vol_debug || SmokeNeedsAir());
         // Ground map (binding 13). Was water-sim only; the ripple POOL MASK needs
         // it too, and for a subtle reason: level water is a few huge flat sheets,
         // so "several puddles on a cellar floor" is one slab poking through uneven
@@ -1472,7 +1497,7 @@ void Pass_SunShadow(FrameContext& ctx)
         // rebuilds are exempt (correctness, not drift).
         static u32 s_rainLastMs = 0;
         const bool driftOk = RV().dwTimeGlobal - s_rainLastMs >= 400;
-        const bool stale = !s_rainValid || nVis != s_rainVis
+        const bool stale = !s_rainValid || nVis != s_rainVis || wantRain != s_rainWithTrees
             || (driftOk && RV().vCameraPosition.distance_to_sqr(s_rainCamPos) > redrawDist * redrawDist);
 
         // Pool compaction: freed opaque statics only exist in the cluster pools —
@@ -1532,6 +1557,7 @@ void Pass_SunShadow(FrameContext& ctx)
             // re-fires and the map stays empty until the camera moves 16 m — the
             // "occlusion does nothing" bug. Staying invalid re-renders next frame.
             s_rainValid  = wantMap && loaded;
+            s_rainWithTrees = wantRain;
             s_rainCamPos = RV().vCameraPosition;
             s_rainVis    = nVis;
             s_rainLastMs = RV().dwTimeGlobal;
@@ -1572,9 +1598,17 @@ void Pass_SunShadow(FrameContext& ctx)
                 RImplementation.Trees->DispatchShadowCull(cmd, &job, 1);
             }
             if (wantRain || occWanted || wantDeform || s_rainFirst) {
+                // Deform samples the same depth as the graphics passes.
+                constexpr VkPipelineStageFlags2 rainReaders =
+                    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                constexpr VkPipelineStageFlags2 rainTests =
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
                 ImageBarrier(cmd, ShadowMap::GetRainImage(),
                              s_rainFirst ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+                             VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                             s_rainFirst ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : rainReaders, 0,
+                             rainTests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
 
                 VK::RenderingBuilder(extR)
                     .Depth(ShadowMap::GetRainView(), VK_ATTACHMENT_LOAD_OP_CLEAR)
@@ -1590,7 +1624,9 @@ void Pass_SunShadow(FrameContext& ctx)
                                                        (s32)VK::TREE_SH_RAIN);
                 vkCmdEndRendering(cmd);
                 ImageBarrier(cmd, ShadowMap::GetRainImage(), VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             rainTests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                             rainReaders, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
             }
             s_rainFirst = false;
 
@@ -2205,7 +2241,7 @@ void Pass_SunShadow(FrameContext& ctx)
         // and the beam cones read the atlas with their own full-tile math -> whole tiles
         // while they are on. A new size re-renders every tile.
         const u32   tilePx    = ShadowMap::SpotSize();
-        const float wantScale = (ps_r_vol || ps_r_light_cones) ? 1.f : std::clamp(ps_r_spot_scale, 0.25f, 1.f);
+        const float wantScale = ps_r_vol ? 1.f : std::clamp(ps_r_spot_scale, 0.25f, 1.f);
         const u32   rendPx    = std::clamp(u32(float(tilePx) * wantScale + 0.5f) & ~7u, 64u, tilePx);
         if (rendPx != s_spotRendPx) {
             for (SpotTile& T : s_spotTiles) { T.staticValid = false; T.contentValid = false; }
@@ -2215,7 +2251,10 @@ void Pass_SunShadow(FrameContext& ctx)
         // Only grass casters, the beam cones and froxel fog read the BEAM atlas (the
         // receivers blend it in with a zero weight without grass) -> no clean->beam copy
         // per frame without them.
-        const bool beamRead = ps_r_spot_grass || ps_r_light_cones || ps_r_vol;
+        const bool beamRead = ps_r_spot_grass || ps_r_vol || SmokeNeedsAir();
+        static bool s_beamRead = false;
+        const bool beamStale = beamRead && !s_beamRead;   // nobody read the copies, nobody made them
+        s_beamRead = beamRead;
         int assign[Lights::kMaxShadowSpots];
         // Pass 1: keep tiles already owned by a pooled light.
         for (u32 k = 0; k < FL.poolCount; ++k) {
@@ -2277,6 +2316,7 @@ void Pass_SunShadow(FrameContext& ctx)
             // anything genuinely animated (NPC headlamp swaying with the head
             // bone) re-renders every frame like the player flashlight. The old
             // 2 cm / ~0.6° band left slow head-sway INSIDE it → stale map.
+            const float fov = ShadowMap::SpotMapFov(FL.srcCone[gi], gi == FL.spotIdx && FL.spotTexture.size());
             const bool newOwner = (T.owner != (const void*)l);
             const bool moved = newOwner
                 || T.pos.distance_to_sqr(lpos) > 4e-6f        // 2 mm
@@ -2296,7 +2336,15 @@ void Pass_SunShadow(FrameContext& ctx)
             // layer every frame (the honest headlamp cost); farther out the
             // refresh rides the same dyn cadence, and off-screen it freezes.
             // Safe against wobble because VP + content always update TOGETHER.
-            needStatic[t] = !T.staticValid || newOwner || (moved && visible && dynDue);
+            needStatic[t] = !T.staticValid || newOwner || (moved && visible && dynDue)
+                || _abs(T.fov - fov) > 0.01f;   // the lamp took or lost the pattern
+            // Streaming can replace a coarse caster without moving the lamp.
+            // Test the cached volume, including when motion is deferred by LOD.
+            if (gpuDynStatics) {
+                if (!needStatic[t] && ClusterStream::ChangedInSphere(T.residency, T.pos, T.range))
+                    needStatic[t] = true;
+                T.residency = ClusterStream::ResidencyGen();
+            }
 
             // The sampling VP must stay glued to the depth CONTENT: refresh it
             // only when the tile re-renders. Setting it every frame while the
@@ -2304,7 +2352,7 @@ void Pass_SunShadow(FrameContext& ctx)
             // rendered with — a headlamp drifting inside the deadband wobbled its
             // whole shadow (drift + snap-back on every threshold trip).
             if (needStatic[t])
-                ShadowMap::SetSpotTileVP(t, ShadowMap::ComputeSpotVPFor(lpos, ldir, FL.srcRange[gi], FL.srcCone[gi]));
+                ShadowMap::SetSpotTileVP(t, ShadowMap::ComputeSpotVPFor(lpos, ldir, FL.srcRange[gi], fov));
             if (gi == FL.spotIdx) ShadowMap::SetSpotVP(ShadowMap::GetSpotTileVP(t));   // cookie projection matrix
 
             // r_spot_npc_dist: a flashlight takes NPC casters only this near (its windowed falloff leaves far ones a
@@ -2325,7 +2373,7 @@ void Pass_SunShadow(FrameContext& ctx)
             // reads through coarse tile texels + penumbra — half/quarter rate is
             // invisible there; only near beams keep the every-frame animation.
             const u32 beamCad = (dist < 20.f) ? 1u : (dist < 35.f ? 2u : 4u);
-            needBeam[t] = beamRead && (needClean[t]
+            needBeam[t] = beamRead && (needClean[t] || beamStale
                 || (ps_r_spot_grass && visible && dist < 50.f && ((frame + t) % beamCad) == 0u));
 
             anyStatic |= needStatic[t];
@@ -2333,7 +2381,7 @@ void Pass_SunShadow(FrameContext& ctx)
             anyBeam   |= needBeam[t];
             if (needStatic[t]) {
                 T.owner = l; T.pos = lpos; T.dir = ldir;
-                T.range = FL.srcRange[gi]; T.cone = FL.srcCone[gi];
+                T.range = FL.srcRange[gi]; T.cone = FL.srcCone[gi]; T.fov = fov;
                 T.staticValid = true;
             }
             if (needClean[t]) {
@@ -2513,7 +2561,7 @@ void Pass_SunShadow(FrameContext& ctx)
         // to brute force when r_grass_cull is off or the cull failed to init.
         int  beamSlot[Lights::kMaxShadowSpots]; for (auto& s : beamSlot) s = -1;
         bool beamCulled = false;
-        if (ps_r_spot_grass && (anyBeam || s_spotAtlasFirst) && GrassCull::Ensure()) {
+        if (ps_r_spot_grass && (anyBeam || s_spotAtlasFirst)) {
             Fvector4 lights[GrassCull::kMaxLights]; u32 nL = 0;
             for (u32 k = 0; k < FL.poolCount; ++k) {
                 if (assign[k] < 0) continue;
@@ -2524,7 +2572,7 @@ void Pass_SunShadow(FrameContext& ctx)
                 beamSlot[t] = int(nL);
                 ++nL;
             }
-            if (nL > 0) { GrassCull::CullLights(cmd, lights, nL); beamCulled = true; }
+            if (nL > 0 && GrassCull::Ensure()) { GrassCull::CullLights(cmd, lights, nL); beamCulled = true; }
         }
 
         // 3) BEAM atlas: copy the clean tile + grass on top (in-view near lights).
@@ -2638,9 +2686,12 @@ void Pass_SunShadow(FrameContext& ctx)
             // AND shadows farther in one consistent radius.
             const float lrange = FL.gpu[gi].pos[3];
 
+            const float reach = Lights::TubeReach(FL.gpu[gi].color[3]);
+            const float lnear = reach > 0.f ? reach : ShadowMap::kPointNear;
+
             const bool newOwner = (C.owner != (const void*)l);
             const bool moved = newOwner || C.pos.distance_to_sqr(lpos) > 0.0004f
-                            || _abs(C.range - lrange) > 0.01f;
+                            || _abs(C.range - lrange) > 0.01f || _abs(C.zNear - lnear) > 0.001f;
             // Static-caster queue for this cube (statics/walls, NOT terrain — a lamp
             // under the ground is kept off the terrain by sector, vk_light.cpp).
             // gpuDynAT: no CPU queue, but keep the visuals-count stamp so level
@@ -2654,6 +2705,13 @@ void Pass_SunShadow(FrameContext& ctx)
                                                    lpos, lrange, kSpotCasterMaxR);
             }
             // STATIC layer: only when the fire itself moved or its casters changed.
+            // The visual count stays constant when streamed clusters replace
+            // a coarse parent. Rebuild the cached depth for affected lights.
+            if (gpuDynStatics) {
+                if (ClusterStream::ChangedInSphere(C.residency, lpos, lrange))
+                    staticChanged = true;
+                C.residency = ClusterStream::ResidencyGen();
+            }
             needStatic[t] = !C.staticValid || moved || staticChanged;
 
             const bool visible = camFrustumP.testSphere_dirty(lpos, lrange);
@@ -2677,7 +2735,7 @@ void Pass_SunShadow(FrameContext& ctx)
                       || (grassCube[t] && grassDue);
             anyStatic |= needStatic[t];
             anyDyn    |= needDyn[t];
-            if (needStatic[t]) { C.owner = l; C.pos = lpos; C.range = lrange; C.staticValid = true; }
+            if (needStatic[t]) { C.owner = l; C.pos = lpos; C.range = lrange; C.zNear = lnear; C.staticValid = true; }
             if (needDyn[t])    { C.hadSkinned = skinnedNow; C.contentValid = true; C.lastDyn = frame; }
             // Diagnostic (r_light_debug): why a fire near the player does/doesn't
             // cast — is it pooled, visible, does the pass see an NPC in range?
@@ -2697,7 +2755,7 @@ void Pass_SunShadow(FrameContext& ctx)
         // render pass. Falls back to brute force when off / not ready.
         int  cubeSlot[Lights::kMaxShadowPoints]; for (auto& s : cubeSlot) s = -1;
         bool cubeCulled = false;
-        if (ps_r_point_grass && (anyDyn || s_pointFirst) && GrassCull::Ensure()) {
+        if (ps_r_point_grass && (anyDyn || s_pointFirst)) {
             Fvector4 lights[GrassCull::kMaxLights]; u32 nL = 0;
             for (u32 k = 0; k < FL.poolCountP; ++k) {
                 if (assignP[k] < 0) continue;
@@ -2708,7 +2766,7 @@ void Pass_SunShadow(FrameContext& ctx)
                 cubeSlot[t] = int(nL);
                 ++nL;
             }
-            if (nL > 0) { GrassCull::CullLights(cmd, lights, nL); cubeCulled = true; }
+            if (nL > 0 && GrassCull::Ensure()) { GrassCull::CullLights(cmd, lights, nL); cubeCulled = true; }
         }
 
         // 1) STATIC cube faces: re-raster only cubes whose fire/casters moved
@@ -2725,7 +2783,7 @@ void Pass_SunShadow(FrameContext& ctx)
                 if (!needStatic[t]) continue;
                 PointCube& C = s_pointCubes[t];
                 for (u32 f = 0; f < 6; ++f) {
-                    const Fmatrix faceVP = ShadowMap::ComputePointFaceVP(C.pos, C.range, f);
+                    const Fmatrix faceVP = ShadowMap::ComputePointFaceVP(C.pos, C.range, f, C.zNear);
                     if (gpuDynStatics) {
                         // Shared kTargetDyn slot, culled per face right before its
                         // draw (the cull's own barriers order it after the previous
@@ -2769,7 +2827,7 @@ void Pass_SunShadow(FrameContext& ctx)
                 if (!needDyn[t]) continue;
                 PointCube& C = s_pointCubes[t];
                 for (u32 f = 0; f < 6; ++f) {
-                    const Fmatrix faceVP = ShadowMap::ComputePointFaceVP(C.pos, C.range, f);
+                    const Fmatrix faceVP = ShadowMap::ComputePointFaceVP(C.pos, C.range, f, C.zNear);
                     renderPointFace(ShadowMap::GetPointFaceView(t, f), faceVP, nullptr,
                                     C.pos, C.range, /*clear*/false, /*skinned*/true, grassCube[t],
                                     cubeCulled ? cubeSlot[t] : -1);
@@ -2843,7 +2901,7 @@ namespace {
     VkPipelineLayout      s_layout = VK_NULL_HANDLE;
     VkPipeline            s_pipe   = VK_NULL_HANDLE;
     VkExtent2D            s_full{}, s_half{};
-    VkImageView           s_boundDepth = VK_NULL_HANDLE;
+    u32                   s_boundDepth = 0;   // Swapchain.m_DepthGeneration: a recreated depth may keep the view value
     bool                  s_first = true, s_failed = false;
     struct Push { Fmatrix invViewProj; float p[4]; };
 
@@ -2917,10 +2975,10 @@ void Resolve(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen, con
     if (!Ensure(screen) || sceneDepth == VK_NULL_HANDLE) return;
     VkDescriptorSet env = EnvLight::GetCurrentSet();
     if (env == VK_NULL_HANDLE) return;
-    if (sceneDepth != s_boundDepth) {   // the depth view changes only with the swapchain (device idle)
+    if (s_boundDepth != Swapchain.m_DepthGeneration) {   // changes with the render size (device idle)
         VkDescriptorImageInfo di{ s_depthSampler, sceneDepth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         DescriptorWriter(s_set).Image(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, di).Flush();
-        s_boundDepth = sceneDepth;
+        s_boundDepth = Swapchain.m_DepthGeneration;
     }
     ImageBarrier(cmd, s_img, s_first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);

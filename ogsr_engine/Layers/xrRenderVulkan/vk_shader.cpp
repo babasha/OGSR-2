@@ -17,6 +17,7 @@
 
 #include "stdafx.h"
 #include "vk_shader.h"
+#include "vk_name_traits.h"
 #include "vk_material.h"
 #include <unordered_set>   // one-shot "mentions water but isn't ours" diagnostic
 #include <string>
@@ -136,6 +137,11 @@ void CVulkanShader::Create(LPCSTR name, LPCSTR tex_diffuse)
         if (s_seenWater.size() < 64 && s_seenWater.insert(shader_lower.c_str()).second)
             Msg("[VK Water] shader '%s' mentions water but is NOT `effects\\water*` -> stays on the ordinary path", name);
     }
+
+    // A static luminous shell can enclose the actual lamp. Treat it as
+    // transmissive like model glass, not as an opaque caster or a second bulb.
+    if (NameTraits::IsEmissiveShader(name))
+        m_bGlass = true;
 
     // Check for additive shaders (effects, glows)
     if (shader_lower.find("add") != xr_string::npos ||

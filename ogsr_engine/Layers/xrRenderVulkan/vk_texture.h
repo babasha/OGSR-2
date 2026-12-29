@@ -98,7 +98,7 @@ public:
      * @param dataSize Размер данных в байтах (для compressed текстур)
      */
     void CreateFromData(const void* data, u32 width, u32 height, VkFormat format,
-                        VkDeviceSize dataSize = 0);
+                        VkDeviceSize dataSize = 0, u32 mipLevels = 1);   // mips follow each other in data
 
     /**
      * Загрузить текстуру из DDS файла

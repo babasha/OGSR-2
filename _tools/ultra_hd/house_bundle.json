@@ -1,0 +1,1753 @@
+{
+  "version": 1,
+  "level": "l01_escape",
+  "budget_mb": 500,
+  "houses": {
+    "veranda": {
+      "max_triangles": 150000,
+      "budget_mb": 160
+    },
+    "neighbour": {
+      "max_triangles": 150000,
+      "budget_mb": 160
+    }
+  },
+  "categories": {
+    "props": {
+      "max_triangles": 30000,
+      "lod": true
+    },
+    "furniture": {
+      "max_triangles": 30000,
+      "lod": true
+    },
+    "clutter": {
+      "max_triangles": 30000,
+      "lod": true
+    },
+    "structural": {
+      "max_triangles": 30000,
+      "lod": false
+    },
+    "architectural": {
+      "max_triangles": 30000,
+      "lod": false
+    }
+  },
+  "surfaces": [
+    "wood",
+    "metal",
+    "fabric",
+    "brick",
+    "mixed",
+    "ceramic",
+    "paper",
+    "foliage",
+    "glass"
+  ],
+  "models": {
+    "cordon_hd\\refuge_boards": {
+      "category": "structural",
+      "sha256": "70dc4d17369f51e7b97b6b7010cbf93698ab8e549c384c6751fda0ff0b8722e8",
+      "surface": "wood"
+    },
+    "cordon_hd\\refuge_trim": {
+      "category": "architectural",
+      "sha256": "774af414380d505b02dbc1c869a4875a4cacf3f9f0948d2b63170284801ac434",
+      "surface": "wood"
+    },
+    "cordon_hd\\refuge_desk": {
+      "category": "furniture",
+      "sha256": "15770bd6e50531e7a6ade3e0fada8d092f4fb58b2293a51659e473cb127a70c6",
+      "surface": "wood",
+      "rt": "cordon_hd\\refuge_desk_rt",
+      "simplify": {
+        "ratio": 1.0,
+        "weld": true,
+        "error_limit": 0.006,
+        "lock": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette"
+    },
+    "cordon_hd\\refuge_cot_smooth": {
+      "category": "furniture",
+      "sha256": "451acc4297ce313ed65af1084c156f6cb8170f941f136af4d2cc6377ad4fa5b1",
+      "surface": "fabric",
+      "rt": "cordon_hd\\refuge_cot_smooth_rt",
+      "simplify": {
+        "ratio": 0.55,
+        "weld": true,
+        "error_limit": 0.006,
+        "lock": false,
+        "restore": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette"
+    },
+    "cordon_hd\\refuge_throw_smooth": {
+      "category": "furniture",
+      "sha256": "c13221bdb5132d2392de8a1acf070dfa8912d632fd315f1076bc8ca7c615925e",
+      "surface": "fabric",
+      "rt": "cordon_hd\\refuge_throw_smooth_rt",
+      "simplify": {
+        "ratio": 0.75,
+        "weld": true,
+        "error_limit": 0.006,
+        "lock": false,
+        "restore": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette"
+    },
+    "cordon_hd\\stul_wood_01": {
+      "category": "furniture",
+      "sha256": "d998277e4cfa8760bf44d37b8530d48c171af8c27af747775768ef106c96feec",
+      "surface": "wood",
+      "rt": "cordon_hd\\stul_wood_01_rt",
+      "simplify": {
+        "ratio": 0.55,
+        "weld": true,
+        "error_limit": 0.015,
+        "lock": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette",
+      "legacy_counts": [
+        0,
+        0,
+        28
+      ]
+    },
+    "cordon_hd\\taburet_wood_01": {
+      "category": "furniture",
+      "sha256": "99ca1071e4001aeaf08051cc0a18275cc2a6b57fbc284a9c87a036ecb13b7c28",
+      "surface": "wood",
+      "rt": "cordon_hd\\taburet_wood_01_rt",
+      "simplify": {
+        "ratio": 0.45,
+        "weld": true,
+        "error_limit": 0.015,
+        "lock": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette"
+    },
+    "physics\\decor\\priemnik_gorizont": {
+      "category": "props",
+      "sha256": "9d661828743f573a5ef4569ee0b0585a4f28fbf9fa4be899e79cfd0a53a42bad",
+      "surface": "mixed",
+      "use_full": true,
+      "lod": false,
+      "exception": "full geometry after silhouette or bounds rejection, stage 8",
+      "legacy_counts": [
+        0,
+        1,
+        144
+      ]
+    },
+    "cordon_hd\\refuge_gear": {
+      "category": "props",
+      "sha256": "dea55eb7dc7cf661af7edcbbcbd6196b4931335843930e6921fb71461a5c589c",
+      "surface": "fabric",
+      "use_full": true,
+      "exception": "full geometry after silhouette or bounds rejection, stage 8"
+    },
+    "cordon_hd\\desk_paper": {
+      "category": "clutter",
+      "sha256": "a0d438e9de1738637f8b83cf0e858b86eb9c9ace9125191a60677173ae046ead",
+      "surface": "paper",
+      "source": "cordon_hd\\refuge_notes",
+      "subset": [
+        0,
+        1,
+        2
+      ]
+    },
+    "cordon_hd\\desk_tins": {
+      "category": "props",
+      "sha256": "ad4a7ed98fb44c1e01c30cb66c9dda6bd038567109cefcca7f842682925822a7",
+      "surface": "metal",
+      "use_full": true,
+      "exception": "full geometry after silhouette or bounds rejection, stage 8",
+      "source": "cordon_hd\\refuge_notes",
+      "subset": [
+        3,
+        4
+      ]
+    },
+    "cordon_hd\\refuge_stove": {
+      "category": "furniture",
+      "sha256": "fd8056ed2e9e05d26109aa95c317c01a1b725759c506c57afcbffa701a05283c",
+      "surface": "metal",
+      "use_full": true,
+      "exception": "full geometry after silhouette rejection, stage 8"
+    },
+    "cordon_hd\\refuge_logs": {
+      "category": "props",
+      "sha256": "8d66ff986f1cdf943924c6613eb372749b48c4972e848e023a48abf048b2ab7f",
+      "surface": "wood",
+      "use_full": true,
+      "exception": "full geometry after silhouette or bounds rejection, stage 8"
+    },
+    "cordon_hd\\refuge_litter": {
+      "category": "clutter",
+      "sha256": "b7cdf16d6fae1da103d178ca6b167b875d19a2dde12f58c6a42a04144a274c00",
+      "surface": "mixed"
+    },
+    "cordon_hd\\hs_bench": {
+      "category": "furniture",
+      "object": "Bench",
+      "blend": "joinery.blend",
+      "shape": true,
+      "scale_m": 1,
+      "surface": "mixed",
+      "materials": {
+        "Oak": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        },
+        "Paint": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        },
+        "Zinc": {
+          "texture": "cordon_hd/porch_zinc",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ]
+        }
+      },
+      "physics": [
+        [
+          -0.7798171043395996,
+          0,
+          -0.21799999475479126
+        ],
+        [
+          0.7798171043395996,
+          0.47411128878593445,
+          0.21799999475479126
+        ]
+      ],
+      "rt": "cordon_hd\\hs_bench_rt",
+      "exception": "Thin boards and disjoint hard-edge islands are locked to preserve support and silhouette"
+    },
+    "cordon_hd\\hs_shelves": {
+      "category": "furniture",
+      "object": "Shelves",
+      "blend": "joinery.blend",
+      "shape": true,
+      "scale_m": 1,
+      "surface": "mixed",
+      "materials": {
+        "Linen": {
+          "texture": "cordon_hd/porch_linen",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ]
+        },
+        "Oak": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        },
+        "Paint": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        },
+        "Zinc": {
+          "texture": "cordon_hd/porch_zinc",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ]
+        }
+      },
+      "physics": [
+        [
+          -0.46149998903274536,
+          0,
+          -0.19299998879432678
+        ],
+        [
+          0.46149998903274536,
+          1.7039999961853027,
+          0.2084999978542328
+        ]
+      ],
+      "rt": "cordon_hd\\hs_shelves_rt",
+      "exception": "Thin boards and disjoint hard-edge islands are locked to preserve support and silhouette"
+    },
+    "cordon_hd\\hs_crate": {
+      "category": "props",
+      "object": "Crate",
+      "blend": "joinery.blend",
+      "shape": true,
+      "scale_m": 1,
+      "surface": "mixed",
+      "materials": {
+        "Oak": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        },
+        "Paint": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        }
+      },
+      "physics": [
+        [
+          -0.3601799011230469,
+          0,
+          -0.26749998331069946
+        ],
+        [
+          0.3601799011230469,
+          0.46799999475479126,
+          0.26749998331069946
+        ]
+      ],
+      "rt": "cordon_hd\\hs_crate_rt",
+      "exception": "Thin boards and disjoint hard-edge islands are locked to preserve support and silhouette"
+    },
+    "cordon_hd\\hs_cask": {
+      "category": "furniture",
+      "object": "Cask",
+      "blend": "joinery.blend",
+      "shape": true,
+      "scale_m": 1,
+      "surface": "mixed",
+      "materials": {
+        "Paint": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        },
+        "Zinc": {
+          "texture": "cordon_hd/porch_zinc",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ]
+        }
+      },
+      "physics": [
+        [
+          -0.25699999928474426,
+          0,
+          -0.25699999928474426
+        ],
+        [
+          0.25699999928474426,
+          0.699999988079071,
+          0.25699999928474426
+        ]
+      ],
+      "rt": "cordon_hd\\hs_cask_rt",
+      "exception": "Thin boards and disjoint hard-edge islands are locked to preserve support and silhouette"
+    },
+    "cordon_hd\\hs_ladder": {
+      "category": "props",
+      "object": "Ladder",
+      "blend": "joinery.blend",
+      "shape": true,
+      "scale_m": 1,
+      "surface": "mixed",
+      "materials": {
+        "Oak": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        },
+        "Paint": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        }
+      },
+      "physics": [
+        [
+          -0.26770952343940735,
+          0,
+          -0.06300000101327896
+        ],
+        [
+          0.26770952343940735,
+          2.250106930732727,
+          0.04399999976158142
+        ]
+      ],
+      "rt": "cordon_hd\\hs_ladder_rt",
+      "exception": "Thin boards and disjoint hard-edge islands are locked to preserve support and silhouette"
+    },
+    "cordon_hd\\hs_washstand": {
+      "category": "furniture",
+      "object": "Washstand",
+      "blend": "joinery.blend",
+      "shape": true,
+      "scale_m": 1,
+      "surface": "mixed",
+      "materials": {
+        "Oak": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        },
+        "Paint": {
+          "texture": "cordon_hd/porch_panel",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ],
+          "grain": "v"
+        },
+        "Zinc": {
+          "texture": "cordon_hd/porch_zinc",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ]
+        }
+      },
+      "physics": [
+        [
+          -0.5199999809265137,
+          0,
+          -0.1770000010728836
+        ],
+        [
+          0.5199999809265137,
+          0.984000027179718,
+          0.1770000010728836
+        ]
+      ],
+      "rt": "cordon_hd\\hs_washstand_rt",
+      "exception": "Thin boards and disjoint hard-edge islands are locked to preserve support and silhouette"
+    },
+    "cordon_hd\\hs_blankets": {
+      "category": "props",
+      "object": "Blankets",
+      "blend": "joinery.blend",
+      "shape": true,
+      "scale_m": 1,
+      "surface": "mixed",
+      "materials": {
+        "Linen": {
+          "texture": "cordon_hd/porch_linen",
+          "density": 1331.2,
+          "size": [
+            2048,
+            2048
+          ]
+        }
+      },
+      "physics": [
+        [
+          -0.2750229835510254,
+          0,
+          -0.1745000034570694
+        ],
+        [
+          0.2750229835510254,
+          0.34941232576966286,
+          0.16699999570846558
+        ]
+      ],
+      "rt": "cordon_hd\\hs_blankets_rt",
+      "exception": "Thin boards and disjoint hard-edge islands are locked to preserve support and silhouette"
+    },
+    "cordon_hd\\hs_leaves": {
+      "category": "props",
+      "surface": "foliage",
+      "lod": false,
+      "use_full": true,
+      "exception": "Alpha-tested litter and dry grass, ray_tracing=false, excluded from TLAS",
+      "sha256": "079616fff4ffdf8beef8e07d19aacca20727d4af751b659c3595d0727a9c8337"
+    },
+    "cordon_hd\\tcase": {
+      "category": "props",
+      "surface": "wood",
+      "lod": false,
+      "sha256": "910be2a0fd8f11b1b2647cf21c97dcf41878b6223de1b7505d5513a336723e2b",
+      "rt": "cordon_hd\\tcase_rt"
+    },
+    "cordon_hd\\tfiligree": {
+      "category": "props",
+      "surface": "wood",
+      "lod": false,
+      "sha256": "bacdcb91ba11c46a6542495a54cea9a0f357a82ba183225e888fc21ad06feb9b",
+      "use_full": true,
+      "exception": "Carved details share the simplified case silhouette in RT. Only raster and shadows use the relief."
+    },
+    "cordon_hd\\tglass0": {
+      "category": "clutter",
+      "surface": "glass",
+      "lod": false,
+      "sha256": "7f2c94d2d89fb910a62310bf32f1e79ce9cad3f8056805672dbc2415d81796db",
+      "thin_glass": true
+    },
+    "cordon_hd\\tglass1": {
+      "category": "clutter",
+      "surface": "glass",
+      "lod": false,
+      "sha256": "f1b78c5bd8c752c6853afad44f4782375c7743f097164cdd9def186f041a06cf",
+      "thin_glass": true
+    },
+    "cordon_hd\\tglass2": {
+      "category": "clutter",
+      "surface": "glass",
+      "lod": false,
+      "sha256": "c31076a47b44e87aaae55b58f1850d8406f2b745c03ddbcb0f951724434b7199",
+      "thin_glass": true
+    },
+    "cordon_hd\\tbars": {
+      "category": "props",
+      "surface": "wood",
+      "lod": false,
+      "sha256": "20481ca2dbf24f80b6506ccabe96b409a4875c0b63598a5de1cce230b005bd1c",
+      "use_full": true,
+      "exception": "Full crossbars and curved board supports. Alpha grass excluded at placement."
+    },
+    "cordon_hd\\tnails": {
+      "category": "clutter",
+      "surface": "wood",
+      "lod": false,
+      "sha256": "19e7f85f1bf80d925d59f220d94329fb025012a8685206ef1c623aab15d7744f"
+    },
+    "cordon_hd\\tstrip": {
+      "category": "props",
+      "surface": "wood",
+      "lod": false,
+      "sha256": "84ed86389231e980d6d5c1e2a55cbf36235dc2da2e0b9b352b536077ab753c63",
+      "use_full": true,
+      "exception": "Full crossbars and curved board supports. Alpha grass excluded at placement."
+    },
+    "cordon_hd\\tfallen": {
+      "category": "props",
+      "surface": "wood",
+      "lod": false,
+      "sha256": "0e637b228b6864d100d07a84f7997c7db1f61a76cc45c6200b45d5d609109ab1",
+      "use_full": true,
+      "exception": "Full crossbars and curved board supports. Alpha grass excluded at placement."
+    },
+    "cordon_hd\\tweather": {
+      "category": "props",
+      "surface": "wood",
+      "lod": false,
+      "sha256": "0723e326a158451a76f60ed39ad255ebf125108f27b02ad729596b6a0a025df3",
+      "use_full": true,
+      "exception": "Carved details share the simplified case silhouette in RT. Only raster and shadows use the relief."
+    },
+    "cordon_hd\\porch_boards": {
+      "category": "architectural",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "9e8cdd6fcb522cafa636269f6bf8fb63108c32dcde8b1198f774ac6167e75fc3",
+      "legacy_counts": [
+        0,
+        0,
+        408
+      ]
+    },
+    "cordon_hd\\porch_boards_pins": {
+      "category": "clutter",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "423f2dfe7beccefc0794b8648ecfa2541aa09d1aa9cef15d05130ecacb9c66d5",
+      "legacy_counts": [
+        0,
+        1056,
+        0
+      ]
+    },
+    "cordon_hd\\porch_paper": {
+      "category": "architectural",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "ce356fa0b651a812fc52e0c99d80b887add4265b3ca4b2926670a0b95165469f"
+    },
+    "cordon_hd\\porch_paper_moulding": {
+      "category": "architectural",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "86bcf6b8aa5d0417de9f0f5620de22a5140ded2da704587c42fa787f01e96f93"
+    },
+    "cordon_hd\\porch_paper_wire": {
+      "category": "clutter",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "3e7ebcc97e16641137b8d63e6c6d125f5c5de5297eec29d16fa8033bceda1bbc",
+      "legacy_counts": [
+        0,
+        160,
+        0
+      ]
+    },
+    "cordon_hd\\porch_paper_flakes": {
+      "category": "clutter",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "7465ea63759552bb6418c73a4d13a2cdd504ef30ea8170b3400bfad123db955e",
+      "legacy_counts": [
+        0,
+        0,
+        8
+      ]
+    },
+    "cordon_hd\\porch_pail": {
+      "category": "architectural",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "f0f2f057c6ed88d2aa16835f57ca46c17143c4ae48c87787397f7d941fd1777c"
+    },
+    "cordon_hd\\porch_fall": {
+      "category": "clutter",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "5fc20f31c3f8591986ca7bc30bb98e2e749c8a6cdf95d0c003d72cd2e85ca214",
+      "legacy_counts": [
+        0,
+        0,
+        277
+      ]
+    },
+    "cordon_hd\\porch_drift": {
+      "category": "clutter",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "d23ea10c992cb1867a8edf44cb92e1171c674a315af01b41650e692eac6fc876",
+      "legacy_counts": [
+        0,
+        0,
+        15
+      ]
+    },
+    "cordon_hd\\porch_entry": {
+      "category": "architectural",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "f4fdbc115cd3c181979068b2e62250e9d7e6289f76e358daf0351e5ba1d96d0f"
+    },
+    "cordon_hd\\porch_entry_chips": {
+      "category": "clutter",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "8397c59a516f6c5f9c7784672a7cbf10a0da46d361b04dc82f3aa0c8c28581a2"
+    },
+    "cordon_hd\\tinbars": {
+      "category": "architectural",
+      "surface": "wood",
+      "lod": false,
+      "sha256": "5c34441336a413101b63dadc81fb72db9a17dc21722fe4d8264009fff5162dd6",
+      "use_full": true,
+      "exception": "Full crossbars and curved board supports. Alpha grass excluded at placement."
+    },
+    "cordon_hd\\s_teapot_1": {
+      "category": "props",
+      "sha256": "5241a6856d2291e3fcb376f09cccf3f6fff46d7adb1f99b5e568c4506c1875b5",
+      "surface": "ceramic",
+      "rt": "cordon_hd\\teapot_1_rt",
+      "exception": "Keep the validated shared RT proxy after raster simplification.",
+      "legacy_counts": [
+        3,
+        11,
+        42
+      ]
+    },
+    "cordon_hd\\s_oil_lamp": {
+      "category": "props",
+      "sha256": "a0daadf50152aadb7f4f623a462687464d3abb4e2dd94a7453905439f055d834",
+      "surface": "metal",
+      "rt": "cordon_hd\\oil_lamp_rt",
+      "exception": "Keep the validated shared RT proxy after raster simplification.",
+      "legacy_counts": [
+        0,
+        569,
+        700
+      ]
+    },
+    "cordon_hd\\s_kitchen_krujka": {
+      "category": "props",
+      "sha256": "87cebe748d2cc3b39c0e2f7d3a9a73c9662d96d771b06c73842b819dc3312b97",
+      "surface": "metal",
+      "rt": "cordon_hd\\kitchen_krujka_rt",
+      "exception": "Keep the validated shared RT proxy after raster simplification.",
+      "legacy_counts": [
+        0,
+        0,
+        2
+      ]
+    },
+    "cordon_hd\\s_porch_runner": {
+      "category": "architectural",
+      "surface": "mixed",
+      "lod": false,
+      "sha256": "8cd5e62fe6bc3338b1f679cd11f284cc48cadd1a8f2b7837a4a26351df3dbf0c",
+      "legacy_counts": [
+        0,
+        0,
+        622
+      ]
+    },
+    "cordon_hd\\hs_grass0": {
+      "category": "props",
+      "surface": "foliage",
+      "lod": false,
+      "use_full": true,
+      "exception": "Alpha-tested litter and dry grass, ray_tracing=false, excluded from TLAS",
+      "sha256": "12fab3720c85e5bac2c21979aadc31ed05a6c01d80cc3e7ec2ac66ed10acd0a8"
+    },
+    "cordon_hd\\hs_grass1": {
+      "category": "props",
+      "surface": "foliage",
+      "lod": false,
+      "use_full": true,
+      "exception": "Alpha-tested litter and dry grass, ray_tracing=false, excluded from TLAS",
+      "sha256": "8d52b95aed5ac42a94370c1d43f5a8717144f12e7ba150b297fbab77cda57f43"
+    },
+    "cordon_hd\\hs_grass2": {
+      "category": "props",
+      "surface": "foliage",
+      "lod": false,
+      "use_full": true,
+      "exception": "Alpha-tested litter and dry grass, ray_tracing=false, excluded from TLAS",
+      "sha256": "03ac4af9a1d46f82f0a0dcefe4e8b133c6d65d8a9eba88acb8f1edc2a2616f08"
+    },
+    "cordon_hd\\hs_grass3": {
+      "category": "props",
+      "surface": "foliage",
+      "lod": false,
+      "use_full": true,
+      "exception": "Alpha-tested litter and dry grass, ray_tracing=false, excluded from TLAS",
+      "sha256": "e0fcaaeb505485ae27f02263a901dffdef0ab6e8ed5d994011bdbaf948a340b7"
+    },
+    "cordon_hd\\tdry": {
+      "category": "props",
+      "surface": "foliage",
+      "lod": false,
+      "sha256": "7284f7b95f0bc0390852b152e5754a195205f7e86569ae6061c568b1bd318fd3",
+      "use_full": true,
+      "exception": "Full crossbars and curved board supports. Alpha grass excluded at placement."
+    }
+  },
+  "placements": {
+    "refuge_floor": {
+      "mesh": "cordon_hd\\refuge_boards",
+      "position": "-169.270, -18.894, -130.378",
+      "rotation": "0, 0, 0",
+      "category": "structural",
+      "lod_group": "interior_floor",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "mode": "REPLACE",
+      "mask": "floor",
+      "material": "worn_boards",
+      "target_texture": "wood\\wood_plank7",
+      "target_lightmap": "lmap#8_2",
+      "target_min": "-172.223,-20.0127,-132.490",
+      "target_max": "-166.318,-20.0127,-128.370",
+      "tolerance": "0.010",
+      "legacy_mesh": "cordon_hd\\refuge_planks",
+      "house": "veranda"
+    },
+    "window_trim": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_trim",
+      "position": "-169.270, -18.894, -130.378",
+      "category": "architectural",
+      "house": "veranda"
+    },
+    "refuge_desk_0": {
+      "mode": "ADD",
+      "category": "furniture",
+      "mesh": "cordon_hd\\refuge_desk",
+      "position": "-171.293,-19.62,-128.825",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "oil_lamp_1": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\s_oil_lamp",
+      "position": "-171.493,-19.2347,-128.655",
+      "rotation": "0,0.0,0",
+      "house": "veranda",
+      "legacy_mesh": "cordon_hd\\oil_lamp"
+    },
+    "kitchen_krujka_2": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\s_kitchen_krujka",
+      "position": "-170.613,-19.2357,-128.912",
+      "rotation": "0,24.0,0",
+      "house": "veranda",
+      "legacy_mesh": "cordon_hd\\kitchen_krujka"
+    },
+    "refuge_cot_3": {
+      "mode": "ADD",
+      "category": "furniture",
+      "legacy_mesh": "cordon_hd\\refuge_cot",
+      "mesh": "cordon_hd\\refuge_cot_smooth",
+      "position": "-169.234,-19.669,-128.955",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_throw_4": {
+      "mode": "ADD",
+      "category": "furniture",
+      "legacy_mesh": "cordon_hd\\refuge_throw",
+      "mesh": "cordon_hd\\refuge_throw_smooth",
+      "position": "-169.7,-19.59,-128.958",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "stul_wood_01_5": {
+      "mode": "ADD",
+      "category": "furniture",
+      "mesh": "cordon_hd\\stul_wood_01",
+      "position": "-171.79,-20.005,-129.795",
+      "rotation": "0,-12,0",
+      "house": "veranda"
+    },
+    "stul_wood_01_6": {
+      "mode": "ADD",
+      "category": "furniture",
+      "mesh": "cordon_hd\\stul_wood_01",
+      "position": "-166.8,-20.005,-130.46",
+      "rotation": "0,-75,0",
+      "house": "veranda"
+    },
+    "taburet_wood_01_7": {
+      "mode": "ADD",
+      "category": "furniture",
+      "mesh": "cordon_hd\\taburet_wood_01",
+      "position": "-170.74,-20.005,-129.69",
+      "rotation": "0,16,0",
+      "house": "veranda"
+    },
+    "teapot_1_8": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\s_teapot_1",
+      "position": "-171.12,-19.226,-128.963",
+      "rotation": "0,-6,0",
+      "house": "veranda",
+      "legacy_mesh": "cordon_hd\\teapot_1"
+    },
+    "kitchen_krujka_9": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\s_kitchen_krujka",
+      "position": "-171.468,-19.226,-129.045",
+      "rotation": "0,-53,0",
+      "house": "veranda",
+      "legacy_mesh": "cordon_hd\\kitchen_krujka"
+    },
+    "priemnik_gorizont_0": {
+      "mode": "ADD",
+      "mesh": "physics\\decor\\priemnik_gorizont",
+      "category": "props",
+      "position": "-171.846,-19.2347,-128.936",
+      "rotation": "0,-11.0,0",
+      "house": "veranda"
+    },
+    "refuge_gear_0": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_gear",
+      "category": "props",
+      "position": "-171.852,-19.162,-128.721",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_notes_0": {
+      "legacy_mesh": "cordon_hd\\refuge_notes",
+      "mode": "OVERLAY",
+      "overlay_normal": "0,1,0",
+      "overlay_point": "-171.421,-19.236,-128.975",
+      "mesh": "cordon_hd\\desk_paper",
+      "category": "clutter",
+      "position": "-171.421,-19.561,-128.975",
+      "rotation": "0,0.0,0",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "refuge_notes_1": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\desk_tins",
+      "category": "props",
+      "position": "-171.421,-19.561,-128.975",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_stove_0": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_stove",
+      "category": "furniture",
+      "position": "-166.919,-18.708,-128.854",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_logs_0": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_logs",
+      "category": "props",
+      "position": "-167.197,-19.842,-129.351",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_litter_0": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_litter",
+      "category": "clutter",
+      "position": "-169.28,-19.988,-130.298",
+      "rotation": "0,0.0,0",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "window_corner": {
+      "mode": "REPLACE",
+      "mask": "corner",
+      "legacy_mesh": "cordon_hd\\refuge_patch",
+      "position": "-167.632,-18.823,-128.343",
+      "house": "veranda"
+    },
+    "second_house": {
+      "mode": "REPLACE",
+      "mask": "second",
+      "house": "neighbour"
+    },
+    "bench21": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_bench",
+      "category": "furniture",
+      "house": "veranda",
+      "position": "-175.0700,-20.0127,-129.0700",
+      "rotation": "0,6,0"
+    },
+    "blankets22": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_blankets",
+      "category": "props",
+      "house": "veranda",
+      "position": "-175.3300,-19.5400,-129.0800",
+      "rotation": "0,6,0"
+    },
+    "shelves23": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_shelves",
+      "category": "furniture",
+      "house": "veranda",
+      "position": "-176.4200,-20.0127,-130.8000",
+      "rotation": "0,90,0"
+    },
+    "crate24": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_crate",
+      "category": "props",
+      "house": "veranda",
+      "position": "-176.0900,-20.0127,-128.9400",
+      "rotation": "0,12,0"
+    },
+    "crate25": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_crate",
+      "category": "props",
+      "house": "veranda",
+      "position": "-176.3000,-20.0127,-132.3200",
+      "rotation": "0,-8,0"
+    },
+    "washstand27": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_washstand",
+      "category": "furniture",
+      "house": "veranda",
+      "position": "-164.6200,-20.0127,-135.3500",
+      "rotation": "0,180,0"
+    },
+    "shelves28": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_shelves",
+      "category": "furniture",
+      "house": "veranda",
+      "position": "-163.7900,-20.0127,-133.7200",
+      "rotation": "0,-90,0"
+    },
+    "cask29": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_cask",
+      "category": "furniture",
+      "house": "veranda",
+      "position": "-165.7000,-20.0127,-135.3500",
+      "rotation": "0,0,0"
+    },
+    "bench31": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_bench",
+      "category": "furniture",
+      "house": "veranda",
+      "position": "-165.9900,-20.0127,-132.1500",
+      "rotation": "0,-5,0"
+    },
+    "ladder35": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_ladder",
+      "category": "props",
+      "house": "veranda",
+      "position": "-168.43,-20.0127,-133.4",
+      "rotation": "0,-81,0"
+    },
+    "crate36": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_crate",
+      "category": "props",
+      "house": "veranda",
+      "position": "-171.0400,-20.0127,-133.1800",
+      "rotation": "0,14,0"
+    },
+    "crate92": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_crate",
+      "category": "props",
+      "house": "veranda",
+      "position": "-171.9700,-16.8127,-130.9100",
+      "rotation": "0,0,0"
+    },
+    "crate93": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_crate",
+      "category": "props",
+      "house": "veranda",
+      "position": "-171.0600,-16.8127,-130.9100",
+      "rotation": "0,7,0"
+    },
+    "crate94": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_crate",
+      "category": "props",
+      "house": "veranda",
+      "position": "-170.1500,-16.8127,-130.9100",
+      "rotation": "0,14,0"
+    },
+    "cask95": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_cask",
+      "category": "furniture",
+      "house": "veranda",
+      "position": "-172.99,-16.8127,-131.22",
+      "rotation": "0,0,0"
+    },
+    "blankets96": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\hs_blankets",
+      "category": "props",
+      "house": "veranda",
+      "position": "-171.94,-16.3447,-130.91",
+      "rotation": "0,5,0"
+    },
+    "veranda_cladding": {
+      "mode": "REPLACE",
+      "mask": "outside",
+      "house": "veranda"
+    },
+    "veranda_ends": {
+      "mode": "REPLACE",
+      "mask": "beamends",
+      "house": "veranda"
+    },
+    "hs_grass0": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\hs_grass0",
+      "position": "-169.917,-20.271,-136.105",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "hs_grass1": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\hs_grass1",
+      "position": "-169.928,-20.258,-127.842",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "hs_grass2": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\hs_grass2",
+      "position": "-177.235,-20.255,-132.218",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "hs_grass3": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\hs_grass3",
+      "position": "-163.025,-20.257,-132.618",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "hs_leaves": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\hs_leaves",
+      "position": "-169.926,-20.187,-138.643",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "tcase0": {
+      "mode": "ADD",
+      "category": "props",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tcase",
+      "position": "-166.55800,-18.41300,-136.06000",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "tfiligree0": {
+      "mode": "ADD",
+      "category": "props",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tfiligree",
+      "position": "-166.55800,-18.41300,-136.06000",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "tcase1": {
+      "mode": "ADD",
+      "category": "props",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tcase",
+      "position": "-164.55800,-18.41300,-136.06000",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "tfiligree1": {
+      "mode": "ADD",
+      "category": "props",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tweather",
+      "position": "-164.55800,-18.41300,-136.06000",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "tglass0": {
+      "mode": "ADD",
+      "category": "clutter",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tglass0",
+      "position": "-166.55800,-18.41300,-135.99000",
+      "cast_shadow": "false",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "tglass1": {
+      "mode": "ADD",
+      "category": "clutter",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tglass1",
+      "position": "-164.55800,-18.41300,-135.99000",
+      "cast_shadow": "false",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "tglass2": {
+      "mode": "ADD",
+      "category": "clutter",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tglass2",
+      "position": "-171.50800,-18.41300,-138.97600",
+      "cast_shadow": "false",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "tbars": {
+      "mode": "ADD",
+      "category": "props",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tbars",
+      "position": "-171.50800,-18.41300,-138.97500",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "tnails": {
+      "mode": "OVERLAY",
+      "category": "clutter",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tnails",
+      "position": "-171.50800,-18.41300,-138.97500",
+      "overlay_normal": "0,0,-1",
+      "overlay_point": "-171.508,-18.413,-138.963",
+      "house": "veranda"
+    },
+    "tstrip": {
+      "mode": "ADD",
+      "category": "props",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tstrip",
+      "position": "-166.00000,-19.00000,-136.00000",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "tfallen": {
+      "mode": "ADD",
+      "category": "props",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tfallen",
+      "position": "-166.00000,-20.30000,-137.00000",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "tdry": {
+      "mode": "ADD",
+      "category": "props",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tdry",
+      "position": "-165.442,-20.193,-136.334",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "porch_boards": {
+      "mode": "ADD",
+      "category": "architectural",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_boards",
+      "position": "-170.108,-18.625,-137.408",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "porch_boards_pins": {
+      "mode": "ADD",
+      "category": "clutter",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_boards_pins",
+      "position": "-170.108,-18.625,-137.408",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "porch_paper": {
+      "mode": "ADD",
+      "category": "architectural",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_paper",
+      "position": "-170.11,-18.154,-136.256",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "porch_paper_moulding": {
+      "mode": "ADD",
+      "category": "architectural",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_paper_moulding",
+      "position": "-170.11,-18.154,-136.256",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "porch_paper_wire": {
+      "mode": "ADD",
+      "category": "clutter",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_paper_wire",
+      "position": "-170.11,-18.154,-136.256",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "porch_paper_flakes": {
+      "mode": "ADD",
+      "category": "clutter",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_paper_flakes",
+      "position": "-170.11,-18.154,-136.256",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "porch_runner": {
+      "mode": "ADD",
+      "category": "architectural",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\s_porch_runner",
+      "position": "-170.071,-19.957,-136.587",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda",
+      "legacy_mesh": "cordon_hd\\porch_runner"
+    },
+    "porch_pail": {
+      "mode": "ADD",
+      "category": "architectural",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_pail",
+      "position": "-171.678,-19.844,-136.44",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "porch_fall": {
+      "mode": "ADD",
+      "category": "clutter",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_fall",
+      "position": "-170.097,-19.977,-137.347",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "porch_drift": {
+      "mode": "ADD",
+      "category": "clutter",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_drift",
+      "position": "-170.108,-18.629,-137.39",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "porch_entry": {
+      "mode": "ADD",
+      "category": "architectural",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_entry",
+      "position": "-170.108,-18.742,-137.5",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    },
+    "porch_entry_chips": {
+      "mode": "ADD",
+      "category": "clutter",
+      "lod_group": "interior",
+      "mesh": "cordon_hd\\porch_entry_chips",
+      "position": "-170.108,-18.742,-137.5",
+      "cast_shadow": "true",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "tinbars": {
+      "mode": "ADD",
+      "category": "architectural",
+      "lod_group": "exterior",
+      "mesh": "cordon_hd\\tinbars",
+      "position": "-171.50800,-18.41300,-138.97500",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "house": "veranda"
+    }
+  },
+  "files": [
+    "textures/hd_pbr/agedwood_h.dds",
+    "textures/hd_pbr/agedwood_n.dds",
+    "textures/hd_pbr/agedwood_orm.dds",
+    "textures/hd_pbr/brick_h.dds",
+    "textures/hd_pbr/brick_n.dds",
+    "textures/hd_pbr/brick_orm.dds",
+    "textures/hd_pbr/ceramic_h.dds",
+    "textures/hd_pbr/ceramic_n.dds",
+    "textures/hd_pbr/ceramic_orm.dds",
+    "textures/hd_pbr/fabric_h.dds",
+    "textures/hd_pbr/fabric_n.dds",
+    "textures/hd_pbr/fabric_orm.dds",
+    "textures/hd_pbr/floorplanks_h.dds",
+    "textures/hd_pbr/floorplanks_n.dds",
+    "textures/hd_pbr/floorplanks_orm.dds",
+    "textures/hd_pbr/glass_h.dds",
+    "textures/hd_pbr/glass_n.dds",
+    "textures/hd_pbr/glass_orm.dds",
+    "textures/hd_pbr/glazedtile_h.dds",
+    "textures/hd_pbr/glazedtile_n.dds",
+    "textures/hd_pbr/glazedtile_orm.dds",
+    "textures/hd_pbr/library.txt",
+    "textures/hd_pbr/linen.dds",
+    "textures/hd_pbr/oldwallpaper_h.dds",
+    "textures/hd_pbr/oldwallpaper_n.dds",
+    "textures/hd_pbr/oldwallpaper_orm.dds",
+    "textures/hd_pbr/paintedwood_h.dds",
+    "textures/hd_pbr/paintedwood_n.dds",
+    "textures/hd_pbr/paintedwood_orm.dds",
+    "textures/hd_pbr/plaster_h.dds",
+    "textures/hd_pbr/plaster_n.dds",
+    "textures/hd_pbr/plaster_orm.dds",
+    "textures/hd_pbr/rustedmetal_h.dds",
+    "textures/hd_pbr/rustedmetal_n.dds",
+    "textures/hd_pbr/rustedmetal_orm.dds",
+    "textures/hd_pbr/mbase.dds",
+    "textures/hd_pbr/mbase_h.dds",
+    "textures/hd_pbr/mbase_n.dds",
+    "textures/hd_pbr/mbase_orm.dds",
+    "textures/hd_pbr/mendgrain.dds",
+    "textures/hd_pbr/mendgrain_h.dds",
+    "textures/hd_pbr/mendgrain_n.dds",
+    "textures/hd_pbr/mendgrain_orm.dds",
+    "textures/hd_pbr/mfacia.dds",
+    "textures/hd_pbr/mfacia_h.dds",
+    "textures/hd_pbr/mfacia_n.dds",
+    "textures/hd_pbr/mfacia_orm.dds",
+    "textures/hd_pbr/mframe.dds",
+    "textures/hd_pbr/mframe_h.dds",
+    "textures/hd_pbr/mframe_n.dds",
+    "textures/hd_pbr/mframe_orm.dds",
+    "textures/hd_pbr/mleaf.dds",
+    "textures/hd_pbr/mleaf_h.dds",
+    "textures/hd_pbr/mleaf_n.dds",
+    "textures/hd_pbr/mleaf_orm.dds",
+    "textures/hd_pbr/mroof.dds",
+    "textures/hd_pbr/mroof_h.dds",
+    "textures/hd_pbr/mroof_n.dds",
+    "textures/hd_pbr/mroof_orm.dds",
+    "textures/hd_pbr/msiding.dds",
+    "textures/hd_pbr/msiding_h.dds",
+    "textures/hd_pbr/msiding_n.dds",
+    "textures/hd_pbr/msiding_orm.dds",
+    "textures/hd_pbr/mstraw.dds",
+    "textures/hd_pbr/mstraw_h.dds",
+    "textures/hd_pbr/mstraw_n.dds",
+    "textures/hd_pbr/mstraw_orm.dds",
+    "textures/hd_pbr/tbase.dds",
+    "textures/hd_pbr/tbase_h.dds",
+    "textures/hd_pbr/tbase_n.dds",
+    "textures/hd_pbr/tbase_orm.dds",
+    "textures/hd_pbr/tcarve.dds",
+    "textures/hd_pbr/tcarve_h.dds",
+    "textures/hd_pbr/tcarve_n.dds",
+    "textures/hd_pbr/tcarve_orm.dds",
+    "textures/hd_pbr/tfoot.dds",
+    "textures/hd_pbr/tfoot_h.dds",
+    "textures/hd_pbr/tfoot_n.dds",
+    "textures/hd_pbr/tfoot_orm.dds",
+    "textures/hd_pbr/tglass.dds",
+    "textures/hd_pbr/tsawn.dds",
+    "textures/hd_pbr/tsawn_h.dds",
+    "textures/hd_pbr/tsawn_n.dds",
+    "textures/hd_pbr/tsawn_orm.dds",
+    "textures/hd_pbr/tsill.dds",
+    "textures/hd_pbr/tsill_h.dds",
+    "textures/hd_pbr/tsill_n.dds",
+    "textures/hd_pbr/tsill_orm.dds",
+    "textures/hd_pbr/troof.dds",
+    "textures/hd_pbr/tstraw.dds",
+    "textures/hd_pbr/touter.dds",
+    "textures/hd_pbr/spaint.dds",
+    "textures/hd_pbr/spaint_h.dds",
+    "textures/hd_pbr/spaint_n.dds",
+    "textures/hd_pbr/spaint_orm.dds"
+  ],
+  "cloth": [
+    {
+      "placements": [
+        "refuge_cot_3",
+        "refuge_throw_4"
+      ],
+      "first_contact": 2,
+      "hem": [
+        2,
+        0.23,
+        0.11,
+        0.025
+      ],
+      "smooth": [
+        [
+          2,
+          3
+        ],
+        [
+          0
+        ]
+      ],
+      "replace": {
+        "cordon_hd\\porch_linen": "hd_pbr\\linen"
+      }
+    }
+  ],
+  "masks": {
+    "floor": {
+      "sha256": "6152712ac6827f19895fde9f709e457a738cf4c436a2f9e42355b15cd26bb092",
+      "inserted": 0
+    },
+    "corner": {
+      "sha256": "9bbde02279c9299bf884ed42befcddb03f15fd6f0e5f44053f2b7c6660f3c80c",
+      "inserted": 1095
+    },
+    "second": {
+      "sha256": "9100be158ac95f30d22a43de74153689622cdc92cc0f669a9121bcac684be86f",
+      "inserted": 654
+    },
+    "outside": {
+      "sha256": "483b6a23e5e4fa59d4e7c0bf868deca3228f1f5962488c8d7f71ed8630eb7774",
+      "inserted": 28426,
+      "contours": [
+        {
+          "edges": [
+            [[-167.037994, -19.252701, -136.009995], [-166.998001, -19.2127, -136.009995]],
+            [[-166.078003, -19.252701, -136.009995], [-165.998001, -19.252701, -136.009995]],
+            [[-165.998001, -19.252701, -136.009995], [-165.957993, -19.2127, -136.009995]],
+            [[-165.158005, -19.2127, -136.009995], [-165.117981, -19.252701, -136.009995]],
+            [[-165.878006, -17.572701, -136.009995], [-165.878006, -17.512699, -136.009995]],
+            [[-167.117981, -19.252701, -136.009995], [-167.037994, -19.252701, -136.009995]],
+            [[-167.158005, -19.2127, -136.009995], [-167.117981, -19.252701, -136.009995]],
+            [[-165.117981, -19.252701, -136.009995], [-165.037994, -19.252701, -136.009995]],
+            [[-165.957993, -19.2127, -136.009995], [-165.957993, -17.6127, -136.009995]],
+            [[-165.957993, -17.6127, -136.009995], [-165.878006, -17.572701, -136.009995]],
+            [[-166.998001, -19.2127, -136.009995], [-166.117981, -19.2127, -136.009995]],
+            [[-166.117981, -19.2127, -136.009995], [-166.078003, -19.252701, -136.009995]],
+            [[-165.238007, -17.572701, -136.009995], [-165.158005, -17.6127, -136.009995]],
+            [[-165.158005, -19.2127, -136.009995], [-165.158005, -17.6127, -136.009995]],
+            [[-165.238007, -17.572701, -136.009995], [-165.238007, -17.512699, -136.009995]],
+            [[-167.238007, -17.512699, -136.009995], [-165.878006, -17.512699, -136.009995]],
+            [[-167.957993, -17.2003, -136.009995], [-167.955994, -16.942699, -136.009995]],
+            [[-167.955994, -16.942699, -136.009995], [-163.158005, -16.942699, -136.009995]],
+            [[-167.238007, -17.572701, -136.009995], [-167.238007, -17.512699, -136.009995]],
+            [[-167.238007, -17.572701, -136.009995], [-167.158005, -17.6127, -136.009995]],
+            [[-167.158005, -19.2127, -136.009995], [-167.158005, -17.6127, -136.009995]],
+            [[-163.158005, -18.1504, -136.009995], [-163.158005, -16.942699, -136.009995]],
+            [[-163.561996, -18.571199, -136.009995], [-163.158005, -18.1504, -136.009995]],
+            [[-165.238007, -17.512699, -136.009995], [-163.878006, -17.512699, -136.009995]],
+            [[-167.957993, -20.012699, -136.009995], [-167.957993, -19.1527, -136.009995]],
+            [[-167.957993, -19.1527, -136.009995], [-167.897995, -19.1527, -136.009995]],
+            [[-167.897995, -19.1527, -136.009995], [-167.897995, -19.0327, -136.009995]],
+            [[-167.957993, -19.0327, -136.009995], [-167.897995, -19.0327, -136.009995]],
+            [[-167.957993, -19.0327, -136.009995], [-167.957993, -17.2003, -136.009995]],
+            [[-163.878006, -17.572701, -136.009995], [-163.878006, -17.512699, -136.009995]],
+            [[-163.561996, -18.571199, -136.009995], [-163.556, -19.022499, -136.009995]],
+            [[-163.556, -19.022499, -136.009995], [-163.158005, -19.025801, -136.009995]],
+            [[-163.957993, -19.2127, -136.009995], [-163.957993, -17.6127, -136.009995]],
+            [[-163.957993, -17.6127, -136.009995], [-163.878006, -17.572701, -136.009995]],
+            [[-163.158005, -20.012699, -136.009995], [-163.158005, -19.025801, -136.009995]],
+            [[-163.998001, -19.252701, -136.009995], [-163.957993, -19.2127, -136.009995]],
+            [[-167.957993, -20.012699, -136.009995], [-163.158005, -20.012699, -136.009995]],
+            [[-164.078003, -19.252701, -136.009995], [-163.998001, -19.252701, -136.009995]],
+            [[-165.037994, -19.252701, -136.009995], [-164.998001, -19.2127, -136.009995]],
+            [[-164.998001, -19.2127, -136.009995], [-164.117981, -19.2127, -136.009995]],
+            [[-164.117981, -19.2127, -136.009995], [-164.078003, -19.252701, -136.009995]],
+            [[-170.815002, -20.012699, -139.009995], [-170.815002, -19.1527, -139.009995]],
+            [[-172.257996, -20.012699, -139.009995], [-170.815002, -20.012699, -139.009995]],
+            [[-172.257996, -20.012699, -139.009995], [-172.257996, -19.1527, -139.009995]],
+            [[-172.257996, -19.1527, -139.009995], [-170.815002, -19.1527, -139.009995]],
+            [[-170.815002, -19.0327, -139.009995], [-170.815002, -17.707701, -139.009995]],
+            [[-170.919998, -19.0327, -139.009995], [-170.815002, -19.0327, -139.009995]],
+            [[-170.919998, -17.614401, -139.009995], [-170.815002, -17.707701, -139.009995]],
+            [[-170.919998, -19.0327, -139.009995], [-170.919998, -17.614401, -139.009995]],
+            [[-172.257996, -17.453501, -139.009995], [-170.919998, -17.614401, -139.009995]],
+            [[-172.095993, -17.614401, -139.009995], [-170.919998, -17.614401, -139.009995]],
+            [[-172.257996, -19.0327, -139.009995], [-172.257996, -17.453501, -139.009995]],
+            [[-172.095993, -19.0327, -139.009995], [-172.095993, -17.614401, -139.009995]],
+            [[-172.257996, -19.0327, -139.009995], [-172.095993, -19.0327, -139.009995]],
+            [[-163.195007, -18.188601, -135.979996], [-163.158005, -18.149, -135.983002]],
+            [[-163.158005, -18.2778, -135.981003], [-163.158005, -18.149, -135.983002]],
+            [[-163.190994, -18.2796, -135.981003], [-163.158005, -18.2778, -135.981003]],
+            [[-163.195007, -18.188601, -135.979996], [-163.190994, -18.2796, -135.981003]]
+          ],
+          "batches": [
+            "hd_pbr/tsawn",
+            "hd_pbr/tfoot"
+          ],
+          "tolerance_m": 8e-05
+        },
+        {
+          "edges": [
+            [[-172.3179931640625, -19.032699584960938, -139.07000732421875], [-172.3026580810547, -19.032699584960938, -139.07000732421875]],
+            [[-172.3026580810547, -19.032699584960938, -139.07000732421875], [-172.28732299804688, -19.032699584960938, -139.07000732421875]],
+            [[-172.28732299804688, -19.032699584960938, -139.07000732421875], [-172.27198791503906, -19.032699584960938, -139.07000732421875]],
+            [[-172.27198791503906, -19.032699584960938, -139.07000732421875], [-172.25665283203125, -19.032699584960938, -139.07000732421875]],
+            [[-172.25665283203125, -19.032699584960938, -139.07000732421875], [-172.24131774902344, -19.032699584960938, -139.07000732421875]],
+            [[-172.24131774902344, -19.032699584960938, -139.07000732421875], [-172.22598266601562, -19.032699584960938, -139.07000732421875]],
+            [[-172.22598266601562, -19.032699584960938, -139.07000732421875], [-172.2106475830078, -19.032699584960938, -139.07000732421875]],
+            [[-172.2106475830078, -19.032699584960938, -139.07000732421875], [-172.1953125, -19.032699584960938, -139.07000732421875]],
+            [[-172.1953125, -19.032699584960938, -139.07000732421875], [-172.17996215820312, -19.032699584960938, -139.07000732421875]],
+            [[-172.17996215820312, -19.032699584960938, -139.07000732421875], [-172.1646270751953, -19.032699584960938, -139.07000732421875]],
+            [[-172.1646270751953, -19.032699584960938, -139.07000732421875], [-172.1492919921875, -19.032699584960938, -139.07000732421875]],
+            [[-172.1492919921875, -19.032699584960938, -139.07000732421875], [-172.1339569091797, -19.032699584960938, -139.07000732421875]],
+            [[-172.1339569091797, -19.032699584960938, -139.07000732421875], [-172.11862182617188, -19.032699584960938, -139.07000732421875]],
+            [[-172.11862182617188, -19.032699584960938, -139.07000732421875], [-172.10328674316406, -19.032699584960938, -139.07000732421875]],
+            [[-172.10328674316406, -19.032699584960938, -139.07000732421875], [-172.08795166015625, -19.032699584960938, -139.07000732421875]],
+            [[-172.08795166015625, -19.032699584960938, -139.07000732421875], [-172.07261657714844, -19.032699584960938, -139.07000732421875]],
+            [[-172.07261657714844, -19.032699584960938, -139.07000732421875], [-172.05728149414062, -19.032699584960938, -139.07000732421875]],
+            [[-172.05728149414062, -19.032699584960938, -139.07000732421875], [-172.04193115234375, -19.032699584960938, -139.07000732421875]],
+            [[-172.04193115234375, -19.032699584960938, -139.07000732421875], [-172.02659606933594, -19.032699584960938, -139.07000732421875]],
+            [[-172.02659606933594, -19.032699584960938, -139.07000732421875], [-172.01126098632812, -19.032699584960938, -139.07000732421875]],
+            [[-172.01126098632812, -19.032699584960938, -139.07000732421875], [-171.9959259033203, -19.032699584960938, -139.07000732421875]],
+            [[-171.9959259033203, -19.032699584960938, -139.07000732421875], [-171.9805908203125, -19.032699584960938, -139.07000732421875]],
+            [[-171.9805908203125, -19.032699584960938, -139.07000732421875], [-171.9652557373047, -19.032699584960938, -139.07000732421875]],
+            [[-171.9652557373047, -19.032699584960938, -139.07000732421875], [-171.94992065429688, -19.032699584960938, -139.07000732421875]],
+            [[-171.94992065429688, -19.032699584960938, -139.07000732421875], [-171.93458557128906, -19.032699584960938, -139.07000732421875]],
+            [[-171.93458557128906, -19.032699584960938, -139.07000732421875], [-171.91925048828125, -19.032699584960938, -139.07000732421875]],
+            [[-171.91925048828125, -19.032699584960938, -139.07000732421875], [-171.90391540527344, -19.032699584960938, -139.07000732421875]],
+            [[-171.90391540527344, -19.032699584960938, -139.07000732421875], [-171.88856506347656, -19.032699584960938, -139.07000732421875]],
+            [[-171.88856506347656, -19.032699584960938, -139.07000732421875], [-171.87322998046875, -19.032699584960938, -139.07000732421875]],
+            [[-171.87322998046875, -19.032699584960938, -139.07000732421875], [-171.85789489746094, -19.032699584960938, -139.07000732421875]],
+            [[-171.85789489746094, -19.032699584960938, -139.07000732421875], [-171.84255981445312, -19.032699584960938, -139.07000732421875]],
+            [[-171.84255981445312, -19.032699584960938, -139.07000732421875], [-171.8272247314453, -19.032699584960938, -139.07000732421875]],
+            [[-171.8272247314453, -19.032699584960938, -139.07000732421875], [-171.8118896484375, -19.032699584960938, -139.07000732421875]],
+            [[-171.8118896484375, -19.032699584960938, -139.07000732421875], [-171.7965545654297, -19.032699584960938, -139.07000732421875]],
+            [[-171.7965545654297, -19.032699584960938, -139.07000732421875], [-171.78121948242188, -19.032699584960938, -139.07000732421875]],
+            [[-171.78121948242188, -19.032699584960938, -139.07000732421875], [-171.76588439941406, -19.032699584960938, -139.07000732421875]],
+            [[-171.76588439941406, -19.032699584960938, -139.07000732421875], [-171.7505340576172, -19.032699584960938, -139.07000732421875]],
+            [[-171.7505340576172, -19.032699584960938, -139.07000732421875], [-171.73519897460938, -19.032699584960938, -139.07000732421875]],
+            [[-171.73519897460938, -19.032699584960938, -139.07000732421875], [-171.71986389160156, -19.032699584960938, -139.07000732421875]],
+            [[-171.71986389160156, -19.032699584960938, -139.07000732421875], [-171.70452880859375, -19.032699584960938, -139.07000732421875]],
+            [[-171.70452880859375, -19.032699584960938, -139.07000732421875], [-171.68919372558594, -19.032699584960938, -139.07000732421875]],
+            [[-171.68919372558594, -19.032699584960938, -139.07000732421875], [-171.67385864257812, -19.032699584960938, -139.07000732421875]],
+            [[-171.67385864257812, -19.032699584960938, -139.07000732421875], [-171.6585235595703, -19.032699584960938, -139.07000732421875]],
+            [[-171.6585235595703, -19.032699584960938, -139.07000732421875], [-171.6431884765625, -19.032699584960938, -139.07000732421875]],
+            [[-171.6431884765625, -19.032699584960938, -139.07000732421875], [-171.6278533935547, -19.032699584960938, -139.07000732421875]],
+            [[-171.6278533935547, -19.032699584960938, -139.07000732421875], [-171.6125030517578, -19.032699584960938, -139.07000732421875]],
+            [[-171.6125030517578, -19.032699584960938, -139.07000732421875], [-171.59716796875, -19.032699584960938, -139.07000732421875]],
+            [[-171.59716796875, -19.032699584960938, -139.07000732421875], [-171.5818328857422, -19.032699584960938, -139.07000732421875]],
+            [[-171.5818328857422, -19.032699584960938, -139.07000732421875], [-171.56649780273438, -19.032699584960938, -139.07000732421875]],
+            [[-171.56649780273438, -19.032699584960938, -139.07000732421875], [-171.55116271972656, -19.032699584960938, -139.07000732421875]],
+            [[-171.55116271972656, -19.032699584960938, -139.07000732421875], [-171.53582763671875, -19.032699584960938, -139.07000732421875]],
+            [[-171.53582763671875, -19.032699584960938, -139.07000732421875], [-171.52049255371094, -19.032699584960938, -139.07000732421875]],
+            [[-171.52049255371094, -19.032699584960938, -139.07000732421875], [-171.50515747070312, -19.032699584960938, -139.07000732421875]],
+            [[-171.50515747070312, -19.032699584960938, -139.07000732421875], [-171.4898223876953, -19.032699584960938, -139.07000732421875]],
+            [[-171.4898223876953, -19.032699584960938, -139.07000732421875], [-171.47447204589844, -19.032699584960938, -139.07000732421875]],
+            [[-171.47447204589844, -19.032699584960938, -139.07000732421875], [-171.45913696289062, -19.032699584960938, -139.07000732421875]],
+            [[-171.45913696289062, -19.032699584960938, -139.07000732421875], [-171.4438018798828, -19.032699584960938, -139.07000732421875]],
+            [[-171.4438018798828, -19.032699584960938, -139.07000732421875], [-171.428466796875, -19.032699584960938, -139.07000732421875]],
+            [[-171.428466796875, -19.032699584960938, -139.07000732421875], [-171.4131317138672, -19.032699584960938, -139.07000732421875]],
+            [[-171.4131317138672, -19.032699584960938, -139.07000732421875], [-171.39779663085938, -19.032699584960938, -139.07000732421875]],
+            [[-171.39779663085938, -19.032699584960938, -139.07000732421875], [-171.38246154785156, -19.032699584960938, -139.07000732421875]],
+            [[-171.38246154785156, -19.032699584960938, -139.07000732421875], [-171.36712646484375, -19.032699584960938, -139.07000732421875]],
+            [[-171.36712646484375, -19.032699584960938, -139.07000732421875], [-171.35179138183594, -19.032699584960938, -139.07000732421875]],
+            [[-171.35179138183594, -19.032699584960938, -139.07000732421875], [-171.33645629882812, -19.032699584960938, -139.07000732421875]],
+            [[-171.33645629882812, -19.032699584960938, -139.07000732421875], [-171.32110595703125, -19.032699584960938, -139.07000732421875]],
+            [[-171.32110595703125, -19.032699584960938, -139.07000732421875], [-171.30577087402344, -19.032699584960938, -139.07000732421875]],
+            [[-171.30577087402344, -19.032699584960938, -139.07000732421875], [-171.29043579101562, -19.032699584960938, -139.07000732421875]],
+            [[-171.29043579101562, -19.032699584960938, -139.07000732421875], [-171.2751007080078, -19.032699584960938, -139.07000732421875]],
+            [[-171.2751007080078, -19.032699584960938, -139.07000732421875], [-171.259765625, -19.032699584960938, -139.07000732421875]],
+            [[-171.259765625, -19.032699584960938, -139.07000732421875], [-171.2444305419922, -19.032699584960938, -139.07000732421875]],
+            [[-171.2444305419922, -19.032699584960938, -139.07000732421875], [-171.22909545898438, -19.032699584960938, -139.07000732421875]],
+            [[-171.22909545898438, -19.032699584960938, -139.07000732421875], [-171.21376037597656, -19.032699584960938, -139.07000732421875]],
+            [[-171.21376037597656, -19.032699584960938, -139.07000732421875], [-171.19842529296875, -19.032699584960938, -139.07000732421875]],
+            [[-171.19842529296875, -19.032699584960938, -139.07000732421875], [-171.18307495117188, -19.032699584960938, -139.07000732421875]],
+            [[-171.18307495117188, -19.032699584960938, -139.07000732421875], [-171.16773986816406, -19.032699584960938, -139.07000732421875]],
+            [[-171.16773986816406, -19.032699584960938, -139.07000732421875], [-171.15240478515625, -19.032699584960938, -139.07000732421875]],
+            [[-171.15240478515625, -19.032699584960938, -139.07000732421875], [-171.13706970214844, -19.032699584960938, -139.07000732421875]],
+            [[-171.13706970214844, -19.032699584960938, -139.07000732421875], [-171.12173461914062, -19.032699584960938, -139.07000732421875]],
+            [[-171.12173461914062, -19.032699584960938, -139.07000732421875], [-171.1063995361328, -19.032699584960938, -139.07000732421875]],
+            [[-171.1063995361328, -19.032699584960938, -139.07000732421875], [-171.091064453125, -19.032699584960938, -139.07000732421875]],
+            [[-171.091064453125, -19.032699584960938, -139.07000732421875], [-171.0757293701172, -19.032699584960938, -139.07000732421875]],
+            [[-171.0757293701172, -19.032699584960938, -139.07000732421875], [-171.06039428710938, -19.032699584960938, -139.07000732421875]],
+            [[-171.06039428710938, -19.032699584960938, -139.07000732421875], [-171.0450439453125, -19.032699584960938, -139.07000732421875]],
+            [[-171.0450439453125, -19.032699584960938, -139.07000732421875], [-171.0297088623047, -19.032699584960938, -139.07000732421875]],
+            [[-171.0297088623047, -19.032699584960938, -139.07000732421875], [-171.01437377929688, -19.032699584960938, -139.07000732421875]],
+            [[-171.01437377929688, -19.032699584960938, -139.07000732421875], [-170.99903869628906, -19.032699584960938, -139.07000732421875]],
+            [[-170.99903869628906, -19.032699584960938, -139.07000732421875], [-170.98370361328125, -19.032699584960938, -139.07000732421875]],
+            [[-170.98370361328125, -19.032699584960938, -139.07000732421875], [-170.96836853027344, -19.032699584960938, -139.07000732421875]],
+            [[-170.96836853027344, -19.032699584960938, -139.07000732421875], [-170.95303344726562, -19.032699584960938, -139.07000732421875]],
+            [[-170.95303344726562, -19.032699584960938, -139.07000732421875], [-170.9376983642578, -19.032699584960938, -139.07000732421875]],
+            [[-170.9376983642578, -19.032699584960938, -139.07000732421875], [-170.92236328125, -19.032699584960938, -139.07000732421875]],
+            [[-170.92236328125, -19.032699584960938, -139.07000732421875], [-170.90701293945312, -19.032699584960938, -139.07000732421875]],
+            [[-170.90701293945312, -19.032699584960938, -139.07000732421875], [-170.8916778564453, -19.032699584960938, -139.07000732421875]],
+            [[-170.8916778564453, -19.032699584960938, -139.07000732421875], [-170.8763427734375, -19.032699584960938, -139.07000732421875]],
+            [[-170.8763427734375, -19.032699584960938, -139.07000732421875], [-170.8610076904297, -19.032699584960938, -139.07000732421875]],
+            [[-170.8610076904297, -19.032699584960938, -139.07000732421875], [-170.84567260742188, -19.032699584960938, -139.07000732421875]],
+            [[-170.84567260742188, -19.032699584960938, -139.07000732421875], [-170.83033752441406, -19.032699584960938, -139.07000732421875]],
+            [[-170.81500244140625, -19.152700424194336, -139.07000732421875], [-170.81500244140625, -19.143768310546875, -139.07000732421875]],
+            [[-170.81500244140625, -19.143768310546875, -139.07000732421875], [-170.81500244140625, -19.134538650512695, -139.07000732421875]],
+            [[-170.81500244140625, -19.134538650512695, -139.07000732421875], [-170.81500244140625, -19.125307083129883, -139.07000732421875]],
+            [[-170.81500244140625, -19.125307083129883, -139.07000732421875], [-170.81500244140625, -19.116077423095703, -139.07000732421875]],
+            [[-170.81500244140625, -19.116077423095703, -139.07000732421875], [-170.81500244140625, -19.10684585571289, -139.07000732421875]],
+            [[-170.81500244140625, -19.10684585571289, -139.07000732421875], [-170.81500244140625, -19.09761619567871, -139.07000732421875]],
+            [[-170.81500244140625, -19.09761619567871, -139.07000732421875], [-170.81500244140625, -19.0883846282959, -139.07000732421875]],
+            [[-170.81500244140625, -19.0883846282959, -139.07000732421875], [-170.81500244140625, -19.079153060913086, -139.07000732421875]],
+            [[-170.81500244140625, -19.079153060913086, -139.07000732421875], [-170.81500244140625, -19.069923400878906, -139.07000732421875]],
+            [[-170.81500244140625, -19.069923400878906, -139.07000732421875], [-170.81500244140625, -19.060691833496094, -139.07000732421875]],
+            [[-170.81500244140625, -19.060691833496094, -139.07000732421875], [-170.81500244140625, -19.051462173461914, -139.07000732421875]],
+            [[-170.81500244140625, -19.051462173461914, -139.07000732421875], [-170.81500244140625, -19.0422306060791, -139.07000732421875]],
+            [[-170.83033752441406, -19.032699584960938, -139.07000732421875], [-170.81500244140625, -19.032699584960938, -139.07000732421875]],
+            [[-170.81500244140625, -19.0422306060791, -139.07000732421875], [-170.81500244140625, -19.032699584960938, -139.07000732421875]],
+            [[-172.3179931640625, -19.152700424194336, -139.0699920654297], [-172.3179931640625, -19.143768310546875, -139.07000732421875]],
+            [[-172.3179931640625, -19.143768310546875, -139.07000732421875], [-172.3179931640625, -19.134538650512695, -139.07000732421875]],
+            [[-172.3179931640625, -19.134538650512695, -139.07000732421875], [-172.3179931640625, -19.125307083129883, -139.07000732421875]],
+            [[-172.3179931640625, -19.125307083129883, -139.07000732421875], [-172.3179931640625, -19.116077423095703, -139.07000732421875]],
+            [[-172.3179931640625, -19.116077423095703, -139.07000732421875], [-172.3179931640625, -19.10684585571289, -139.0699920654297]],
+            [[-172.3179931640625, -19.10684585571289, -139.0699920654297], [-172.3179931640625, -19.09761619567871, -139.07000732421875]],
+            [[-172.3179931640625, -19.09761619567871, -139.07000732421875], [-172.3179931640625, -19.0883846282959, -139.07000732421875]],
+            [[-172.3179931640625, -19.0883846282959, -139.07000732421875], [-172.3179931640625, -19.079153060913086, -139.07000732421875]],
+            [[-172.3179931640625, -19.079153060913086, -139.07000732421875], [-172.3179931640625, -19.069923400878906, -139.07000732421875]],
+            [[-172.3179931640625, -19.069923400878906, -139.07000732421875], [-172.3179931640625, -19.060691833496094, -139.07000732421875]],
+            [[-172.3179931640625, -19.060691833496094, -139.07000732421875], [-172.3179931640625, -19.051462173461914, -139.07000732421875]],
+            [[-172.3179931640625, -19.051462173461914, -139.07000732421875], [-172.3179931640625, -19.0422306060791, -139.07000732421875]],
+            [[-172.3179931640625, -19.0422306060791, -139.07000732421875], [-172.3179931640625, -19.032699584960938, -139.07000732421875]],
+            [[-172.3179931640625, -19.032699584960938, -139.07000732421875], [-170.81500244140625, -19.032699584960938, -139.07000732421875]],
+            [[-172.25799560546875, -19.152700424194336, -139.00999450683594], [-170.81500244140625, -19.152700424194336, -139.00999450683594]],
+            [[-172.3179931640625, -19.152700424194336, -139.07000732421875], [-170.81500244140625, -19.152700424194336, -139.07000732421875]]
+          ],
+          "batches": [
+            "hd_pbr/tsill"
+          ],
+          "tolerance_m": 8e-05
+        }
+      ]
+    },
+    "beamends": {
+      "sha256": "3160536db93b724fdae002e73116156c3a2e4b96ab4dafb5f9a4197553e55e72",
+      "inserted": 10
+    }
+  }
+}

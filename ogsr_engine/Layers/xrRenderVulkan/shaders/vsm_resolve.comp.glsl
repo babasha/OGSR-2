@@ -1,4 +1,10 @@
-#version 450
+#version 460
+#ifdef SUN_RAYS
+#extension GL_EXT_ray_query : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 // xrRenderVulkan — VSM temporal resolve (TAA-for-shadows). One thread per screen
 // pixel: reconstruct world from the prepass depth, sample the VSM atlas (the same
@@ -17,7 +23,10 @@ layout(set = 0, binding = 0) uniform sampler2D uDepth;    // current scene prepa
 layout(set = 0, binding = 1) uniform sampler2D uAtlas;    // STATIC VSM atlas (opaque + trees)
 layout(set = 0, binding = 7) uniform sampler2D uAtlasDyn; // DYNAMIC VSM atlas (NPC + grass)
 layout(set = 0, binding = 2) readonly buffer VsmPageTable    { uint vsmPageTable[]; };     // STATIC virtual->slot
-layout(set = 0, binding = 8) readonly buffer VsmPageTableDyn { uint vsmPageTableDyn[]; };  // DYNAMIC virtual->slot
+#ifndef SUN_RAYS
+readonly
+#endif
+layout(set = 0, binding = 8) buffer VsmPageTableDyn { uint vsmPageTableDyn[]; };  // DYNAMIC virtual->slot
 layout(set = 0, binding = 9) readonly buffer VsmDynUsed      { uint vsmDynUsed[]; };       // dyn slot -> 1 if any NPC/grass caster was binned into it
 layout(set = 0, binding = 3) uniform VsmClipmap {
     mat4 view;                 // world -> sun light space
@@ -37,6 +46,49 @@ layout(set = 0, binding = 6) uniform Resolve {
     vec4 params3;        // SOFT SHADOWS: x = filter taps (0 = legacy 3x3 PCF), y = blocker-search taps, z = tan(sun cone half-angle), w = max blocker search distance (m)
     vec4 params4;        // x = per-frame noise phase (decorrelates the stochastic discs so the EMA averages them), y = no-page history carry (r_vsm_ta_carry; 0 = legacy "flash lit"), zw = reserved
 } R;
+
+#ifdef SUN_RAYS
+layout(push_constant) uniform SunPass { uint field; } pass;
+#define RT_B_TLAS 10
+#define RT_B_VERTS 11
+#define RT_B_MATS 12
+#define RT_B_ALBEDO 13
+#define RT_TEX_SET 1
+// A light-space ray starts at the clip plane. Its length is not a leaf footprint.
+#define RT_ALPHA_LOD 0.0
+#define RT_SHADOW_FLAGS (pass.field != 0u ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT)
+float blocker;
+#define RT_SHADOW_HIT(q) if (rayQueryGetIntersectionTypeEXT(q,true) != gl_RayQueryCommittedIntersectionNoneEXT) blocker = rayQueryGetIntersectionTEXT(q,true)
+#include "rt_shade.glsl"
+#define SUN_CLIP vsmC
+#include "sun_field.glsl"
+
+layout(set=0, binding=14) writeonly buffer SunField { uint sunDepth[]; };
+layout(set=0, binding=15) readonly buffer SunTiles { uint tiles[]; };
+#define SUN_READ_TILES
+#include "sun_tiles.glsl"
+
+bool inSunShadowBounds(vec3 wp)
+{
+    vec3 p = (vsmC.view * vec4(wp, 1.0)).xyz;
+    float eye = (vsmC.view * vec4(R.curCamPos.xyz, 1.0)).z;
+    return p.z > eye + float(sunWidth) * 0.5 || possibleSunHit(p.xy);
+}
+
+void traceField(ivec2 px)
+{
+    int halfSide = sunSide() / 2;
+    int level = px.x / halfSide + 2 * (px.y / halfSide);
+    vec2 p = vec2(px - sunTile(level)) + 0.5 - float(halfSide) * 0.5;
+    if (level > 0 && max(abs(p.x),abs(p.y)) < float(halfSide) * 0.25 - 2.0) return;
+    vec2 xy = sunCentre() + p * sunStep(level);
+    mat3 toWorld = transpose(mat3(vsmC.view));
+    float start = vsmC.zparams.x;
+    vec3 o = toWorld * (vec3(xy, start) - vsmC.view[3].xyz);
+    bool hit = possibleSunHit(xy) && rtOccluded(o, toWorld[2], 0.0, 1.0 / vsmC.zparams.y);
+    sunDepth[sunIndex(px)] = floatBitsToUint(hit ? start + blocker : 1e9);
+}
+#endif
 
 // VSM atlas sample (3x3 PCF) — mirrors the page mapping vsm_page.vert rasterized with.
 // Returns lit factor 1 = lit .. 0 = shadowed; out of clipmap → lit.
@@ -203,8 +255,6 @@ float sampleVSM(vec3 wp, vec3 nrm, float tanT, out float dynOcc, out float dynHi
 const vec2  kDimS  = vec2(float(VSM_ATLAS_W_S), float(VSM_ATLAS_H_S));   // static atlas, pages
 const vec2  kDimD  = vec2(float(VSM_ATLAS_W),   float(VSM_ATLAS_H));     // dynamic atlas, pages
 const float kInset = 0.5 / float(VSM_PAGE_SIZE);                         // half a texel, page-local
-const float kMaxNormalOffset = 0.25;                                     // m — cap on the filter-scaled normal lift (peter-panning)
-
 // Vogel spiral at unit normalization. z stores the radius for slope bias.
 // Rotate once per disc and scale by 1/sqrt(taps), including non-preset counts.
 const vec3 vogel[32] = vec3[32](
@@ -363,13 +413,9 @@ float sampleVSMSoft(vec3 wp, vec3 nrm, float tanT, float rot,
     float w     = clamp(tanS * distB, 0.75 * texelW, rMax);
 
     // ---- PASS 2: filter over a disc of radius w.
-    // The normal lift now scales with the FILTER footprint (a wide kernel reaches
-    // further down the receiver plane, so it needs a proportionally bigger lift),
-    // capped so the shadow cannot visibly detach from its caster.
-    vec3 wpF = haveN ? wp + nrm * min(max(w, 2.0 * texelW), kMaxNormalOffset) : wp;
-    vec3 lpF = (vsmC.view * vec4(wpF, 1.0)).xyz;
-    float zF = (lpF.z - vsmC.zparams.x) * zScale;
-
+    // Keep the filter centred on the same receiver as the blocker search.
+    // A radius-scaled normal lift shifts the whole disc laterally in light
+    // space at grazing incidence. Per-tap slope bias handles the footprint.
     int   nf = max(int(R.params3.x), 1);
     float lit = 0.0, litS = 0.0, taken = 0.0, hitD = 0.0, occDbg = 0.0;
     // Offset the filter rotation from the search rotation: reusing one angle
@@ -380,23 +426,23 @@ float sampleVSMSoft(vec3 wp, vec3 nrm, float tanT, float rot,
     for (int i = 0; i < nf; ++i) {
         vec2 off = filterRotation * vogel[i].xy * filterScale;
         vec2 pl; uint sS, sD;
-        if (!vsmPageAt(lpF.xy + off, L, pl, sS, sD)) continue;
+        if (!vsmPageAt(lpS.xy + off, L, pl, sS, sD)) continue;
         taken += 1.0;
         float r     = vogel[i].z * filterScale;
         float slope = min(r * tanT * zScale, 0.15 * zScale);
         float bias  = biasC + slope;
         float occS  = vsmDepthS(sS, pl);
-        bool  shS   = (zF - bias > occS);
+        bool  shS   = (zS - bias > occS);
         bool  sh    = shS;
         if ((useD || dbgD) && sD < uint(VSM_MAX_PHYS)) {
             float d = vsmDepthD(sD, pl);
-            if (useD && (zF - biasD > d)) { sh = true; hitD += 1.0; }
+            if (useD && (zS - biasD > d)) { sh = true; hitD += 1.0; }
             // Debug overlay modes — same meanings as the PCF path (see sampleVSM):
             // 1 = only the darkening the dyn atlas actually adds, 2 = raw dyn
             // occlusion, 3 = any caster DEPTH present at this texel.
             if (dbgD) {
                 if (R.prevCamPos.w > 2.5) { if (d < 0.999) occDbg += 1.0; }
-                else if ((R.prevCamPos.w > 1.5 || !shS) && (zF - biasD > d)) occDbg += 1.0;
+                else if ((R.prevCamPos.w > 1.5 || !shS) && (zS - biasD > d)) occDbg += 1.0;
             }
         }
         lit  += sh  ? 0.0 : 1.0;
@@ -450,6 +496,9 @@ vec3 reconWorld(vec2 uv)
 void main()
 {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+#ifdef SUN_RAYS
+    if (pass.field != 0u) { traceField(px); return; }
+#endif
     if (px.x >= int(R.screen.x) || px.y >= int(R.screen.y)) return;
 
     vec2  uv   = (vec2(px) + 0.5) * R.screen.zw;
@@ -518,6 +567,40 @@ void main()
         cur *= visibility;
         statLit *= visibility;
     }
+
+#ifdef SUN_RAYS
+// Sample the solar disc uniformly in area with the PCSS noise and phase.
+    if (cur > 0.0 && inSunShadowBounds(wp)) {
+        mat3 toWorld = transpose(mat3(vsmC.view));
+        float bias = vsmC.zparams.w / vsmC.zparams.y;
+        float jitter = vsmIGN(vec2(px.y, -px.x), -R.params4.x);
+        mat2 rotation = discRotation(rot * 6.2831853);
+        const int rays = 8;
+        float blocked = 0.0;
+        // Test opposite sides of the disc first. Only a unanimous, full subgroup
+        // can finish early. Mixed visibility retains the original eight taps.
+        const int order[8] = int[8](1, 5, 3, 7, 0, 4, 2, 6);
+        for (int j = 0; j < rays; ++j) {
+            int i = rays == 8 ? order[j] : j;
+            vec2 disk = rotation * (vogel[i].xy / vogel[i].z) * sqrt((float(i) + jitter) / float(rays));
+            vec3 dir = normalize(toWorld * vec3(disk * sunSlope, -1.0));
+            if (rtOccluded(wp, dir, bias, 1.0 / vsmC.zparams.y)) blocked += 1.0;
+            if (rays == 8 && j == 1) {
+                uint openCount = subgroupBallotBitCount(subgroupBallot(blocked == 0.0));
+                uint fullCount = subgroupBallotBitCount(subgroupBallot(blocked == 2.0));
+                if (openCount == gl_SubgroupSize || fullCount == gl_SubgroupSize) {
+                    blocked *= float(rays) * 0.5;
+                    break;
+                }
+            }
+        }
+        blocked /= float(rays);
+        dynOcc = max(dynOcc, cur * blocked);
+        dynHit = max(dynHit, blocked);
+        cur *= 1.0 - blocked;
+    }
+
+#endif
 
     // Debug refinement: a surface FACING AWAY from the sun gets no direct light — a dyn
     // shadow there changes nothing on screen (e.g. a ceiling under a roof hole crossed by
@@ -600,6 +683,10 @@ void main()
         // jitter within tol still averages (keeps the AA), a big deviation
         // (moved foliage edge) is clamped out (kills the smear).
         float hClamped = clamp(hist.r, cur - R.params2.x, cur + R.params2.x);
+#ifdef SUN_RAYS
+        // Once all dynamic samples clear, do not carry a moving shadow into static history.
+        if (hist.a > 0.0 && dynHit == 0.0) a = 0.0;
+#endif
         outShadow = mix(cur, hClamped, a);
     }
     // B = STATIC-only visibility — diagnostic channel (r_grass_debug 3; grass shading

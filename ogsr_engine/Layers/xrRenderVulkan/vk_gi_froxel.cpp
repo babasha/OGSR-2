@@ -20,13 +20,14 @@
 #include "vk_image.h"
 #include "vk_compute_util.h"
 #include "vk_descriptors.h"
+#include "vk_swapchain.h"       // m_DepthGeneration
+#include "vk_shadow.h"          // ShadowMap::GetSampler — the depth sampler the fog uses
 #include "vk_barriers.h"
 #include "vk_profiler.h"
 #include "../../xr_3da/device.h"
 
 extern float ps_r_gi_froxel;       // master weight: 0 = off, 1 = the field owns the ambient
 extern float ps_r_gi_froxel_dir;   // how much of the band-1 (directional) term a medium sees
-extern float ps_r_gi_froxel_gain;  // its scale against the analytic fill it displaces
 extern int   ps_r_gi_froxel_stats; // keep the self-audit line running past its window
 
 namespace VK { namespace GiFroxel {
@@ -78,7 +79,8 @@ VkPipeline            s_froxPipe  = VK_NULL_HANDLE;
 // must not be rewritten under it — so rewrite only on a real change. Same rule as
 // the gather / RTAO / DDGI passes.
 struct Bound { VkBuffer consts = VK_NULL_HANDLE, sh = VK_NULL_HANDLE;
-               VkImageView irr = VK_NULL_HANDLE, dep = VK_NULL_HANDLE; };
+               VkImageView irr = VK_NULL_HANDLE, dep = VK_NULL_HANDLE, scene = VK_NULL_HANDLE;
+               u32 sceneGen = 0, ddgiGen = 0; };   // a new image may get the address of the old one
 Bound s_bound[kFramesInFlight] = {};
 
 // ⚠ Mirrors the PC block in gi_froxel.comp.glsl EXACTLY.
@@ -92,7 +94,6 @@ struct FroxelPush {
 static_assert(sizeof(FroxelPush) == 80, "must match gi_froxel.comp's PC block");
 
 float s_flatFill   = 0.f; // the consumer's analytic fill, for the verdict line
-float s_effGain    = 1.f; // ...and the gain it actually applied to the field (see NoteFlatFill)
 
 // Keep diagnostic atomics and readbacks out of normal gameplay.
 bool StatsWanted()
@@ -130,15 +131,10 @@ void ReportStats(u32 slot)
     // The REACH is the other half: a field covering 12% of the frustum cannot change
     // a frame however right its values are (raise r_ddgi_cascades / r_ddgi_spacing),
     // and from the outside that failure is indistinguishable from "GI is off".
-    // ⚠ s_effGain, NOT Gain(): the consumer applies its own taming on top of the
-    // console knob (the fog folds in r_vol_ambient, without which this read 7.1x),
-    // and a ratio computed from the knob alone would keep insisting the field is
-    // seven times too bright long after it had been calibrated.
-    const double gained = mean * double(s_effGain);
     Msg("[VK GiFroxel] field reaches %.0f%% of the frustum (%u froxels) | mean radiance %.4f "
-        "x gain %.3f = %.4f  vs  the flat fill it replaces %.4f  (ratio %.2fx)",
-        100.0 * covered / double(v[2]), v[2], mean, double(s_effGain), gained, double(s_flatFill),
-        (s_flatFill > 1e-6f) ? gained / double(s_flatFill) : 0.0);
+        "vs  the flat fill it replaces %.4f  (ratio %.2fx)",
+        100.0 * covered / double(v[2]), v[2], mean, double(s_flatFill),
+        (s_flatFill > 1e-6f) ? mean / double(s_flatFill) : 0.0);
 }
 
 bool CreateVolume(VkImage& img, VmaAllocation& alloc, VkImageView& view, const char* name)
@@ -194,8 +190,7 @@ float Weight()
     return _max(0.f, _min(1.f, ps_r_gi_froxel));
 }
 float DirWeight() { return _max(0.f, _min(1.f, ps_r_gi_froxel_dir)); }
-float Gain()      { return _max(0.f, _min(8.f, ps_r_gi_froxel_gain)); }
-void  NoteFlatFill(float luminance, float effectiveGain) { s_flatFill = luminance; s_effGain = effectiveGain; }
+void  NoteFlatFill(float luminance) { s_flatFill = luminance; }
 
 void OnLevelUnload()
 {
@@ -251,7 +246,7 @@ bool Init()
     if (!s_stats.IsValid()) { Msg("![VK GiFroxel] stats buffer failed"); s_failed = true; return false; }
 
     // 0 DDGI constants, 1 irradiance atlas, 2 distance atlas, 3 per-probe SH,
-    // 4/5 the two output volumes, 6 the audit counters. ONE layout for BOTH
+    // 4/5 the two output volumes, 6 the audit counters, 7 the fog parameters, 8 last frame's depth. ONE layout for BOTH
     // dispatches — gi_probe_sh declares only 0/1/3 out of it (see the note there).
     if (!VK::MakeDescriptorSets({ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -259,7 +254,9 @@ bool Init()
                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                   VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                   VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER },
+                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER },
                                 kFramesInFlight, s_setLayout, s_pool, s_sets,
                                 VK_SHADER_STAGE_COMPUTE_BIT, "GiFroxel")) {
         s_failed = true; return false;
@@ -301,8 +298,8 @@ void Destroy()
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
     if (s_l0View) { vkDestroyImageView(VulkanHW.m_Device, s_l0View, nullptr); s_l0View = VK_NULL_HANDLE; }
     if (s_l1View) { vkDestroyImageView(VulkanHW.m_Device, s_l1View, nullptr); s_l1View = VK_NULL_HANDLE; }
-    if (s_l0Img)  { vmaDestroyImage(VulkanHW.m_Allocator, s_l0Img, s_l0Alloc); s_l0Img = VK_NULL_HANDLE; s_l0Alloc = VK_NULL_HANDLE; }
-    if (s_l1Img)  { vmaDestroyImage(VulkanHW.m_Allocator, s_l1Img, s_l1Alloc); s_l1Img = VK_NULL_HANDLE; s_l1Alloc = VK_NULL_HANDLE; }
+    if (s_l0Img)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_l0Img, s_l0Alloc); s_l0Img = VK_NULL_HANDLE; s_l0Alloc = VK_NULL_HANDLE; }
+    if (s_l1Img)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_l1Img, s_l1Alloc); s_l1Img = VK_NULL_HANDLE; s_l1Alloc = VK_NULL_HANDLE; }
     if (s_sampler) { vkDestroySampler(VulkanHW.m_Device, s_sampler, nullptr); s_sampler = VK_NULL_HANDLE; }
     if (s_probePipe) { vkDestroyPipeline(VulkanHW.m_Device, s_probePipe, nullptr); s_probePipe = VK_NULL_HANDLE; }
     if (s_froxPipe)  { vkDestroyPipeline(VulkanHW.m_Device, s_froxPipe, nullptr);  s_froxPipe = VK_NULL_HANDLE; }
@@ -317,7 +314,8 @@ void Destroy()
     s_inited = false; s_failed = false; s_ready = false; s_resultFrame = 0xFFFFFFFFu; s_everRan = false;
 }
 
-void Execute(VkCommandBuffer cmd, const ProjTerms& pt, float nearZ, float logFN, u32 slot)
+void Execute(VkCommandBuffer cmd, const ProjTerms& pt, float nearZ, float logFN, u32 slot,
+             VkBuffer volParams, VkDeviceSize volOffset, VkDeviceSize volSize, VkImageView depthPrev)
 {
     if (!Enabled()) return;
     if (slot >= kFramesInFlight) slot = 0;
@@ -348,7 +346,7 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, float nearZ, float logFN,
     if (stats) ReportStats(slot);
 
     {
-        Bound want{ consts, s_sh.GetHandle(), irrV, depV };
+        Bound want{ consts, s_sh.GetHandle(), irrV, depV, depthPrev, Swapchain.m_DepthGeneration, DDGI::Generation() };
         if (memcmp(&want, &s_bound[slot], sizeof(Bound)) != 0) {
             VK::DescriptorWriter(s_sets[slot])
                 .UniformBuffer(0, consts)
@@ -358,6 +356,8 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, float nearZ, float logFN,
                 .StorageImage(4, s_l0View)
                 .StorageImage(5, s_l1View)
                 .StorageBuffer(6, s_stats.GetHandle())
+                .UniformBuffer(7, volParams, volSize, volOffset)
+                .ImageSampler(8, depthPrev, ShadowMap::GetSampler())
                 .Flush();
             s_bound[slot] = want;
         }

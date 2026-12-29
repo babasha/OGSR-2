@@ -27,7 +27,7 @@ struct FrameContext;
 // Range at which an FLOD container starts drawing its billboard instead of
 // relying on the full mesh. Shared, NOT file-local, because CTreeManager's
 // r_tree_dist cut keys off it: dropping a tree's mesh BEFORE its imposter kicks
-// in makes the tree vanish, so TreeFlodCutDist() floors itself at this value.
+// in makes the tree vanish, so both read this: the larger of r_tree_dist and r_tree_mesh_dist.
 // Far enough that the flatness reads as distant haze, not a low-poly pop-in.
 // Where the full tree mesh hands over to the FLOD billboard. A RUNTIME value now (console r_tree_mesh_dist) so the
 // handover can be A/B'd on the console; the defaults are the old constants: 250 m on PC; the Switch preset sets 40 m (was 80 m in v71).
@@ -98,6 +98,7 @@ private:
     // Atlas (level_lods) descriptor. The atlas lives in $level$, not
     // $game_textures$, so it's loaded directly (not via WorldMaterialCache).
     CVulkanTexture*       m_AtlasTex   = nullptr;
+    CVulkanTexture*       m_NormalTex  = nullptr;   // level_lods_nm
     VkDescriptorSetLayout m_DescLayout = VK_NULL_HANDLE;
     VkDescriptorPool      m_DescPool   = VK_NULL_HANDLE;
     VkDescriptorSet       m_DescSet    = VK_NULL_HANDLE;

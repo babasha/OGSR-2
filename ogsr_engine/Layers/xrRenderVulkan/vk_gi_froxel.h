@@ -70,7 +70,8 @@ bool Enabled();
 // MUST be called outside any rendering scope. `nearZ`/`logFN` are the fog grid's
 // own exp-Z parameters — passed in rather than re-derived, so the two grids cannot
 // disagree about which slice a metre lands in.
-void Execute(VkCommandBuffer cmd, const ProjTerms& pt, float nearZ, float logFN, u32 slot);
+void Execute(VkCommandBuffer cmd, const ProjTerms& pt, float nearZ, float logFN, u32 slot,
+             VkBuffer volParams, VkDeviceSize volOffset, VkDeviceSize volSize, VkImageView depthPrev);
 
 // The BVH and the probe field describe a world that is going away.
 void OnLevelUnload();
@@ -85,15 +86,10 @@ float Weight();
 // The medium-directionality dial (r_gi_froxel_dir), as a multiplier on the phase
 // function's own mean cosine. 0 = isotropic ambient, 1 = the band-1 term at full.
 float DirWeight();
-// r_gi_froxel_gain — the field's scale against the analytic fill it displaces. The
-// two are not the same quantity (the probes integrate the SH9 sky at the surface
-// receivers' scale; a medium's flat fill is the weather's ambient colour), so the
-// calibration is a measurement, not a constant. See NoteFlatFill.
-float Gain();
 // What the consumer's OWN analytic fill is worth, as a luminance — handed in so the
 // self-audit can print the field's answer and the constant it replaced on ONE line.
 // A verdict that needs two log lines from two modules is a verdict nobody reads.
-void  NoteFlatFill(float luminance, float effectiveGain);
+void  NoteFlatFill(float luminance);
 
 VkImageView L0View();       // rgb = mean radiance, a = field weight
 VkImageView L1View();       // rgb = the band-1 (directional) vector, luminance

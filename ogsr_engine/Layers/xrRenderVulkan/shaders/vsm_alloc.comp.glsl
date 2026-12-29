@@ -5,6 +5,9 @@
 // table entry, and append it to the render list. Per-level counters give a
 // distribution diagnostic. PHASE 1B: fresh alloc each frame (no caching yet — the
 // page table is cleared to UNMAPPED before this runs). See vk_vsm.cpp.
+// One dispatch per clipmap level, finest first, with a barrier between them: when
+// more pages are needed than the atlas holds, the loss falls on the coarsest
+// levels (far shadows of moving things), not on whichever thread came last.
 #include "vsm_common.glsl"
 
 layout(local_size_x = 64) in;
@@ -13,10 +16,11 @@ layout(set = 0, binding = 0) buffer Needed    { uint needed[]; };     // per-lev
 layout(set = 0, binding = 1) buffer PageTable { uint pageTable[]; };  // virtual page -> physical slot / UNMAPPED
 layout(set = 0, binding = 2) buffer PageList  { uvec4 pageList[]; };  // slot -> (level, px, py, _)
 layout(set = 0, binding = 3) buffer AllocInfo { uint allocInfo[]; };  // [0]=count, [1..VSM_LEVELS]=per-level
+layout(push_constant) uniform Push { uint firstPage; } pc;           // this level's first virtual page
 
 void main()
 {
-    uint t = gl_GlobalInvocationID.x;
+    uint t = pc.firstPage + gl_GlobalInvocationID.x;
     if (t >= uint(VSM_PAGE_COUNT)) return;
     if (needed[t] == 0u) return;
 

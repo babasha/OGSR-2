@@ -35,7 +35,7 @@
 #include "wrc_common.glsl"
 
 layout(push_constant) uniform PC {
-    uvec4 range;   // x = first slot of this frame's slice, y = slots in it, z = TTL (frames), w unused
+    uvec4 range;   // x = first slot of this frame's slice, y = slots in it, z = TTL (frames), w = evict / prepare / publish
 } pc;
 
 layout(local_size_x = 64) in;
@@ -44,6 +44,38 @@ void main()
 {
     const uint gid = gl_GlobalInvocationID.x;
     if (gid >= pc.range.y) return;
+
+    if (pc.range.w == 1u) {
+        // Reserve pending cells for the entire dispatch. A neighbour
+        // request must never overwrite the sample we are about to shade.
+        if (gid >= wrcCtrl.shadedLast) return;
+        uint idx = wrcList[gid];
+        if (idx <= wrc.ctl.x && wrcCell[idx].key != 0u)
+            wrcCell[idx].touch = wrc.ctl.y;
+        else
+            idx = WRC_NO_UPDATE;
+        wrcList[wrc.ctl.z + gid] = idx;
+        return;
+    }
+    if (pc.range.w == 2u) {
+        if (gid == 0u) wrcCtrl.secondary = min(wrcCtrl.listCount, wrc.ctl.z);
+        if (gid >= wrcCtrl.shadedLast) return;
+        uint idx = wrcList[wrc.ctl.z + gid];
+        if (idx > wrc.ctl.x) return;
+        wrcCell[idx].rad = wrcList[2u * wrc.ctl.z + gid];
+        wrcCell[idx].shaded = wrc.ctl.y + 1u;
+        return;
+    }
+    // Eviction is independent of the counters. A barrier separates
+    // this rollover from both the stats copy and the prepare dispatch.
+    if (gid == 0u) {
+        wrcCtrl.shadedLast = min(wrcCtrl.listCount, wrc.ctl.z);
+        wrcCtrl.listCount = wrcCtrl.overflow = 0u;
+        wrcCtrl.queries = wrcCtrl.hits = wrcCtrl.inserts = wrcCtrl.lost = 0u;
+        wrcCtrl.screenWins = wrcCtrl.deltaSum = wrcCtrl.deltaCount = 0u;
+        wrcCtrl.clampSeen = wrcCtrl.clampCovered = wrcCtrl.clampBitten = 0u;
+        wrcCtrl.clampBudgetM = wrcCtrl.clampSpendM = 0u;
+    }
 
     const uint i = (pc.range.x + gid) & wrc.ctl.x;
     if (wrcCell[i].key == 0u) return;

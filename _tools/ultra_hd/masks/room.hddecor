@@ -1,0 +1,168 @@
+; Cordon room floor. Remove the matching refuge_planks placement from level.decor.
+[refuge_floor]
+mesh = cordon_hd\refuge_boards
+position = -169.270, -18.894, -130.378
+rotation = 0, 0, 0
+category = structural
+lod_group = interior_floor
+cast_shadow = true
+ray_tracing = true
+mode = REPLACE
+mask = floor
+material = worn_boards
+target_texture = wood\wood_plank7
+target_lightmap = lmap#8_2
+target_min = -172.223,-20.0127,-132.490
+target_max = -166.318,-20.0127,-128.370
+tolerance = 0.010
+legacy_mesh = cordon_hd\refuge_planks
+
+[window_trim]
+mode = ADD
+mesh = cordon_hd\refuge_trim
+position = -169.270, -18.894, -130.378
+category = architectural
+
+[refuge_desk_0]
+mode = ADD
+category = furniture
+mesh = cordon_hd\refuge_desk
+rt_proxy = cordon_hd\refuge_desk_rt
+position = -171.293,-19.62,-128.825
+rotation = 0,0.0,0
+
+[oil_lamp_1]
+mode = ADD
+category = props
+mesh = cordon_hd\oil_lamp
+rt_proxy = cordon_hd\oil_lamp_rt
+position = -171.493,-19.2347,-128.655
+rotation = 0,0.0,0
+
+[kitchen_krujka_2]
+mode = ADD
+category = props
+mesh = cordon_hd\kitchen_krujka
+rt_proxy = cordon_hd\kitchen_krujka_rt
+position = -170.613,-19.2357,-128.912
+rotation = 0,24.0,0
+
+[refuge_cot_3]
+mode = ADD
+category = furniture
+mesh = cordon_hd\refuge_cot
+rt_proxy = cordon_hd\refuge_cot_rt
+position = -169.234,-19.669,-128.955
+rotation = 0,0.0,0
+
+[refuge_throw_4]
+mode = ADD
+category = furniture
+mesh = cordon_hd\refuge_throw
+rt_proxy = cordon_hd\refuge_throw_rt
+position = -169.7,-19.59,-128.958
+rotation = 0,0.0,0
+
+[stul_wood_01_5]
+mode = ADD
+category = furniture
+mesh = cordon_hd\stul_wood_01
+rt_proxy = cordon_hd\stul_wood_01_rt
+position = -171.79,-20.005,-129.795
+rotation = 0,-12,0
+
+[stul_wood_01_6]
+mode = ADD
+category = furniture
+mesh = cordon_hd\stul_wood_01
+rt_proxy = cordon_hd\stul_wood_01_rt
+position = -166.8,-20.005,-130.46
+rotation = 0,-75,0
+
+[taburet_wood_01_7]
+mode = ADD
+category = furniture
+mesh = cordon_hd\taburet_wood_01
+rt_proxy = cordon_hd\taburet_wood_01_rt
+position = -170.74,-20.005,-129.69
+rotation = 0,16,0
+
+[teapot_1_8]
+mode = ADD
+category = props
+mesh = cordon_hd\teapot_1
+rt_proxy = cordon_hd\teapot_1_rt
+position = -171.12,-19.226,-128.963
+rotation = 0,-6,0
+
+[kitchen_krujka_9]
+mode = ADD
+category = props
+mesh = cordon_hd\kitchen_krujka
+rt_proxy = cordon_hd\kitchen_krujka_rt
+position = -171.468,-19.226,-129.045
+rotation = 0,-53,0
+
+[priemnik_gorizont_0]
+mode = ADD
+mesh = physics\decor\priemnik_gorizont
+category = props
+position = -171.846,-19.2347,-128.936
+rotation = 0,-11.0,0
+
+[refuge_gear_0]
+mode = ADD
+mesh = cordon_hd\refuge_gear
+category = props
+position = -171.852,-19.162,-128.721
+rotation = 0,0.0,0
+
+[refuge_notes_0]
+legacy_mesh = cordon_hd\refuge_notes
+mode = OVERLAY
+overlay_normal = 0,1,0
+overlay_point = -171.421,-19.236,-128.975
+mesh = cordon_hd\desk_paper
+category = clutter
+position = -171.421,-19.561,-128.975
+rotation = 0,0.0,0
+ray_tracing = false
+
+[refuge_notes_1]
+mode = ADD
+mesh = cordon_hd\desk_tins
+category = props
+position = -171.421,-19.561,-128.975
+rotation = 0,0.0,0
+
+[refuge_stove_0]
+mode = ADD
+mesh = cordon_hd\refuge_stove
+category = furniture
+position = -166.919,-18.708,-128.854
+rotation = 0,0.0,0
+
+[refuge_logs_0]
+mode = ADD
+mesh = cordon_hd\refuge_logs
+category = props
+position = -167.197,-19.842,-129.351
+rotation = 0,0.0,0
+
+[refuge_litter_0]
+mode = ADD
+mesh = cordon_hd\refuge_litter
+category = clutter
+position = -169.28,-19.988,-130.298
+rotation = 0,0.0,0
+ray_tracing = false
+
+[window_corner]
+mode = REPLACE
+mask = corner
+legacy_mesh = cordon_hd\refuge_patch
+position = -167.632,-18.823,-128.343
+
+[second_house]
+mode = REPLACE
+mask = second

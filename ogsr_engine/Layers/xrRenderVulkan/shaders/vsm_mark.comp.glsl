@@ -7,6 +7,10 @@
 // page it would sample as NEEDED. A unique-page counter (atomicOr-first-wins) gives
 // a cheap "how many pages are visible this frame" for diagnostics. See vk_vsm.cpp.
 #include "vsm_common.glsl"
+#ifdef VSM_DDGI
+#define DDGI_SET 1
+#include "ddgi_demand.glsl"
+#endif
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -25,7 +29,7 @@ layout(push_constant) uniform Push {
     mat4 invViewProj;   // clip -> world (inverse of the scene view*proj)
     vec4 screen;        // xy = pixel dims, zw = 1/dims
     uint markStep;      // 1 = full-res, 2 = half-res (4x fewer threads + atomicOr)
-    uint lodBias;       // throttle (r_vsm_throttle): mark N levels COARSER than the finest
+    uint lodBias;       // throttle (r_vsm_throttle): sixteenths of a level COARSER than the finest
                         // containing one — each +1 quarters the marked-page count (the only
                         // lever that reduces raster FILL, not just vertices). Receivers need
                         // no bias: they walk to the finest MAPPED level (vsm_resolve fallback).
@@ -36,6 +40,28 @@ layout(push_constant) uniform Push {
 
 void main()
 {
+    // Hands and held items are missing from the depth prepass. Reserve
+    // their near-camera footprint even when looking out through a doorway.
+    // One workgroup, one lane per page. Respect the world LOD budget.
+    if (all(equal(gl_WorkGroupID.xy, uvec2(0)))) {
+        vec4 eye = pc.invViewProj * vec4(0, 0, 0, 1);
+        vec2 center = (vsm.view * vec4(eye.xyz / eye.w, 1)).xy;
+        int level = min(int((pc.lodBias + 8u) >> 4), VSM_LEVELS - 1);
+        float side = vsm.level[level].z / float(VSM_PAGES_AXIS);
+        vec2 local = (center - vsm.level[level].xy) / side;
+        ivec2 page = ivec2(floor(local)) + ivec2(gl_LocalInvocationID.xy) - 3;
+        vec2 delta = max(abs(vec2(page) + .5 - local) - .5, vec2(0)) * side;
+        if (dot(delta,delta) <= 1.0) {
+            uint i = uint(vsmPageIndex(level, page));
+            if (atomicOr(needed[i], 1u) == 0u) atomicAdd(uniquePages, 1u);
+            if (pc.rmaskOn != 0u) {
+                atomicOr(rmask[2u*i], ~0u);
+                atomicOr(rmask[2u*i+1u], ~0u);
+            }
+            if (pc.gazeOn != 0u) atomicAdd(pageHits[i], 1u);
+        }
+    }
+
     // Half-res (markStep=2): one thread per 2x2 block samples one pixel. Adjacent pixels almost
     // always map to the SAME clipmap page (128 virtual texels) so 1-of-4 sampling rarely misses a
     // page; the page-boundary cases are covered by neighbouring blocks.
@@ -50,6 +76,9 @@ void main()
     vec4 clip  = vec4(uv.x * 2.0 - 1.0, 1.0 - 2.0 * uv.y, zndc, 1.0);
     vec4 world = pc.invViewProj * clip;
     world.xyz /= world.w;
+#ifdef VSM_DDGI
+    if (((px.x | px.y) & 3) == 0) markReceiver(world.xyz);
+#endif
 
     // World -> sun light space, then pick the finest clipmap level/page.
     vec3 lp = (vsm.view * vec4(world.xyz, 1.0)).xyz;
@@ -60,7 +89,7 @@ void main()
     // Throttle LOD bias: promote to a coarser level. A point inside level L is inside
     // every coarser window too (camera-centred nested clipmap), so the promotion is a
     // straight re-projection; clamp guards the page-snapped window edges.
-    int Lb = min(L + int(pc.lodBias), VSM_LEVELS - 1);
+    int Lb = min(L + int((pc.lodBias + uint((page.x * 5 + page.y * 3) & 15)) >> 4), VSM_LEVELS - 1);
     if (Lb != L) {
         luv  = (lp.xy - vsm.level[Lb].xy) / vsm.level[Lb].z;
         page = clamp(ivec2(floor(luv * float(VSM_PAGES_AXIS))), ivec2(0), ivec2(VSM_PAGES_AXIS - 1));

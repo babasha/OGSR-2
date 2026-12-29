@@ -1,6 +1,6 @@
 # Сборка Vulkan-рендера (xrEngine_VK.exe)
 
-Инструкция, как собрать ветку `vulkan-renderer` и запустить её на своей игре.
+Инструкция, как собрать ветку `main` и запустить её на своей игре.
 Рендер **форвардный** (свет/тени/HDR/SSAO/погода считаются прямо в forward-шейдерах),
 deferred-путь из R4 (`uber_deffer`) сюда НЕ портировался и не нужен.
 
@@ -26,9 +26,8 @@ deferred-путь из R4 (`uber_deffer`) сюда НЕ портировался
 ## 1. Склонировать и подтянуть зависимости
 
 ```bat
-git clone <repo-url> OGSR-Engine
-cd OGSR-Engine
-git checkout vulkan-renderer
+git clone --branch main https://github.com/babasha/OGSR-2.git OGSR-2
+cd OGSR-2
 
 REM подтянуть исходники сторонних либ (DirectXTex/Math, VMA, lz4, zstd, mimalloc, ...)
 Update_Components.cmd
@@ -185,3 +184,15 @@ msbuild Engine.sln /p:Configuration=Debug /p:Platform=x64 /m
 ## Проверка VSM
 
 Обновляй EXE и шейдеры VSM одновременно, включая новый `vsm_bin_work.comp.spv`. Для сравнения производительности складывай `World/VSMmark`, `World/VSMrender` и `World/VSMresolve`. В новом логе их сумма называется `VSMtotal`, и на неё ориентируется `r_vsm_throttle_budget`. Раньше бюджет учитывал только отрисовку атласов. Подробные счётчики биннинга доступны с `r_vsm_debug 1`.
+
+## Automated runs in the background
+
+Set the environment variable `XROS_BACKGROUND=1` before starting the game. The
+window keeps its usual size but sits to the right of every monitor, without the
+focus, without a taskbar button and without the splash. The engine draws as if it
+were active. It does not confine the cursor, acquire the mouse or keyboard, or
+read system-wide key states. Drive it through `XROS_CLIENT_CONSOLE`. Without the
+variable nothing changes.
+
+Checked on 15 December 2026 over 10 minutes of captures: the game never became
+the foreground window (0 of 1703 samples) and never confined the cursor.

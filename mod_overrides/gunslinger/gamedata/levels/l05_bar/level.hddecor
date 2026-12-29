@@ -1,0 +1,13 @@
+; The level bakes this rifle in with the UVs of an older model. The world model
+; that belongs to wpn_svd.dds takes its place. It is a repair, so it is marked to
+; stay on when HD interiors are switched off.
+[rack_svd]
+mode = REPLACE
+mesh = level_props\wpn_svd_rack
+category = architectural
+lod_group = exterior
+target_texture = wpn\wpn_svd
+target_min = 222.0655, -3.7159, 130.6309
+target_max = 222.1245, -3.5243, 131.6543
+position = 222.0977, -3.7202, 131.4073
+rotation = 0.657, 180, 0

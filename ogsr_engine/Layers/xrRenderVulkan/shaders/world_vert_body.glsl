@@ -61,7 +61,8 @@ layout(push_constant) uniform PushConstants {
     float dynHemi;
     float dmi0, dmi1, dmi2;   // model row i (X basis, carries uniform scale)
     float dmj0, dmj1, dmj2;   // model row j (Y basis)
-    float dmc0, dmc1, dmc2;   // model translation
+    float dmc0, dmc1;
+    layout(offset = 124) float dmc2; // 116 and 120 belong to the fragment shader
 } pc;
 
 // Slot assignment differs per variant — must stay in lockstep with the matching
@@ -75,6 +76,8 @@ layout(location = 4) out vec3  vWorldPos;     // statics are world-space (identi
 layout(location = 5) out vec3  vNormal;       // world-space normal (dynamic lights)
 layout(location = 7) out float vBakedHemi;    // NORMAL.a = baked sky access (see header)
 #else
+#include "hd_patch.glsl"
+layout(location=6) out vec4 vPatchShape;
 layout(location = 2) out vec2 vLmapUV;
 layout(location = 3) out vec3 vWorldPos;   // level statics are world-space (identity model)
 layout(location = 4) out vec3 vNormal;     // world-space normal (dynamic lights)
@@ -88,7 +91,9 @@ layout(location = 5) flat out uint vFadeBits;   // cull-packed LOD fades (via fi
 #endif
 #endif
 
-#ifdef INSTANCED
+#ifdef HD_INSTANCED
+layout(location=9) flat out uint vInstanceSurface;
+#elif defined(INSTANCED)
 // Host-driven instanced scene (vk_instance_gpu): the model matrix arrives as four
 // INSTANCE-rate vertex attributes (binding 1) instead of push constants, so ONE
 // indirect draw covers every instance of a mesh. The X-Ray Fmatrix is row-major,
@@ -113,7 +118,12 @@ void main()
     // shadow, dynamic lights, wetness/snow) read MODEL-space coords: props got the
     // fog of the LEVEL ORIGIN (washed-out "glow" that ignores the surroundings) and
     // rotated objects were sun-lit from the wrong side (unrotated normals).
-#ifdef INSTANCED
+#ifdef HD_INSTANCED
+    pos=hdPosition(pos);
+    nrm=hdRotation()*nrm;
+    gl_Position=pc.mvp*vec4(pos,1.);
+    vInstanceSurface=hdI.w;
+#elif defined(INSTANCED)
     // Unconditional: every draw on this pipeline is instanced. All FOUR rows are
     // real here, where the push-constant path below only carried i/j and had to
     // rebuild k as i×j — so non-uniform scale and mirroring survive intact.
@@ -137,7 +147,11 @@ void main()
     vec2 uv     = inUV_short + vec2(inTangent.a, inBinormal.a);
     vUV         = uv * pc.uvScale;
 #ifdef WORLD_BINDLESS
-    vMatId      = worldEntryMat[uint(gl_InstanceIndex) & 0xFFFFFu];   // the cull's entry id -> this draw's material
+#ifdef HD_INSTANCED
+    vMatId = hdC.w; // material travels with the compacted row across MDI commands
+#else
+    vMatId      = worldEntryMat[uint(gl_InstanceIndex) & 0xFFFFFu];
+#endif   // the cull's entry id -> this draw's material
 #endif
     vDetailUV   = vUV * WORLD_DETAIL_SCALE;
 
@@ -145,9 +159,14 @@ void main()
     // D3DCOLOR memory order is BGRA; swizzle .bgr to recover real RGB.
     vBakedColor = inColor.bgr;
     vSunMask    = inColor.a;
-    vBakedHemi  = inNormal.a;   // hemi rides in the normal's alpha, not in the colour
+#ifdef HD_INSTANCED
+    vBakedHemi=hdSky();
+#else
+    vBakedHemi  = inNormal.a;
+#endif   // hemi rides in the normal's alpha, not in the colour
 #else
     // Lightmap UV scale is 1/32768 (range +-1) - different from base UV's 1/1024.
+    vPatchShape = hdPatchShape(uvec3(round(inTangent.rgb*255.)), uvec3(round(inBinormal.rgb*255.)));
     vLmapUV     = inLmapUV_short * (1.0 / 32768.0);
 #endif
     // -nx_bisect2 "(S: off-screen verts)" (Switch, vk_world_gpu DrawColor pushes dynHemi -10; dynamics use [-2,-1]):

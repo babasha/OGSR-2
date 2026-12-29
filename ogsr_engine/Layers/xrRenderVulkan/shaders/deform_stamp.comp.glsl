@@ -22,7 +22,7 @@ layout(push_constant) uniform PC {
     mat4 rainVP;      // world -> rain ndc (terrain-height gate)
     vec4 p0;          // x=kSize, y=decay (dt/life), z=kWorld (m), w=stampCount
     vec4 p1;          // xy=movement dir (world XZ), z=berm max (frac), w=ground gate (m)
-    vec4 p2;          // x=rain eyeY, y=rain zRange, z=rough, w=unused
+    vec4 p2;          // x=rain eyeY, y=rain zRange, z=rough, w=reset field
     vec4 p3;          // xy=cam window min (camXZ-kHalf), zw=prev cam window min
 } pc;
 
@@ -66,7 +66,8 @@ void main() {
     bool entered = (abs(wxz.x - wprev.x) > kWorld * 0.5) || (abs(wxz.y - wprev.y) > kWorld * 0.5);
 
     // Newly-scrolled-in texels start clean; the rest keep their stored press and decay it.
-    float prev = entered ? 0.0 : imageLoad(uField, cell).r;
+    float prev = 0.0;
+    if (pc.p2.w == 0.0 && !entered) prev = imageLoad(uField, cell).r;
     const float dec = pc.p0.y;
     prev = (prev > 0.0) ? max(prev - dec, 0.0) : min(prev + dec, 0.0);
 

@@ -113,8 +113,7 @@ void CSoundRender_Core::update(const Fvector& P, const Fvector& D, const Fvector
     }
     lap(P_EMIT_VIRT);
 
-    // ⚠the first update's dt is minus the time since the manager was made (fTimer_Value is read before
-    // Timer.Start) -- ~-350000 s; the new parts get a sane step
+    // Bound the HDR smoothing step across long frames.
     const float dt_safe = _min(_max(dt_sec, 0.f), .25f);
     hdr_update(dt_safe);
 

@@ -72,7 +72,7 @@ void main()
         // read as a gentle ramp — the one thing this view exists to tell apart.
         const ivec2 ts = textureSize(uAge, 0);
         const ivec2 p  = clamp(ivec2(uv * vec2(ts)), ivec2(0), ts - 1);
-        const float n  = texelFetch(uAge, p, 0).r;
+        const float n  = mod(texelFetch(uAge, p, 0).r, 2048.0);   // the rest counts dark frames (gather_resolve)
         const float k  = clamp((n - 1.0) / max(pc.age.x - 1.0, 1.0), 0.0, 1.0);
         const vec3  c  = (k < 0.5) ? mix(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), k * 2.0)
                                    : mix(vec3(0.0, 1.0, 0.0), vec3(1.0), (k - 0.5) * 2.0);

@@ -7,9 +7,12 @@
 
 // xrRenderVulkan — RT world built from the RENDER geometry. See vk_rt_world.h.
 #include "stdafx.h"
+#include "vk_hd_decor.h"
 #include "vk_rt_world.h"
 #include "vk_world_gpu.h"
 #include "vk_world_material.h"
+#include "vk_name_traits.h"
+#include "vk_terrain_cache.h"   // TerrainMask::GetParams
 #include "vk_TreeManager.h"     // the forest: instanced geometry no other RT source has
 #include "CRender_Vulkan.h"     // RImplementation.Trees
 #include "vk_cluster_stream.h"
@@ -23,6 +26,7 @@
 #include "HW_Vulkan.h"
 
 #include <unordered_map>
+#include <DirectXPackedVector.h>
 
 extern float ps_r_rt_lod;      // RT LOD error scale — the cut's "how fine, how far"
 extern float ps_r_rt_tree_range;   // foliage-only bubble half-extent (m); 0 = the full bubble
@@ -58,19 +62,24 @@ struct RtGroup {
                        // trees 1/2048, so the gather applies it and writes the
                        // attribute as a half2 — the hit shader then needs to know
                        // nothing about where the triangle came from.
-    u32   _pad[3];
+    u32   leafMat;    // tree instance class 2, same texture descriptor as mat
+    u32   _pad[2];
 };
 static_assert(sizeof(RtGroup) == 48, "RtGroup must match the std430 layout in rt_gather.comp.glsl");
 
 constexpr u32 kGrpIB32 = 1u << 0;
 constexpr u32 kGrpAT   = 1u << 1;
+constexpr u32 kGrpEntryMaterial = 1u << 3;
 
-struct GatherPush { u32 jobCount; u32 triCap; u32 flags; u32 _pad; };
+struct GatherPush { u32 jobCount; u32 triCap; u32 flags; u32 entryMaterials; };
 constexpr u32 kPushHaveBits = 1u << 0;   // the residency bits bound are the real ones
 
 bool s_built  = false;
 bool s_failed = false;
 u32  s_groupCount = 0;
+xr_vector<u32> s_hdSlots;
+xr_vector<u8> s_hdEntries; // indexed by WorldGPU cull entry
+bool s_hdReported = false;
 u32  s_matCount   = 0;
 
 // Tree groups live in the same table, after the world's. A span says which run
@@ -103,6 +112,7 @@ VkDescriptorSetLayout s_texLayout = VK_NULL_HANDLE;
 VkDescriptorPool      s_texPool   = VK_NULL_HANDLE;
 VkDescriptorSet       s_texSets[kSets] = {};
 u32                   s_texGen[kSets]  = {};   // which publication each set holds
+u32                   s_publishedSlots[kSets] = {};
 u32                   s_texCur  = 0;
 u32                   s_texGenCur = 1;         // bumped when a view moves under us
 
@@ -133,7 +143,11 @@ xr_vector<Job>     s_worldJobs;     // opaque first, then the alpha-tested ones
 xr_vector<Job>     s_worldJobsAT;   // staging for the second pass (see Select)
 xr_vector<TreeJob> s_treeJobs;
 CVulkanBuffer      s_treeJobBuf;
+struct SunSlot { CVulkanBuffer jobs, positions, attributes; };
+SunSlot s_sun[kSets];
+CVulkanBuffer s_positions, s_attributes;
 u32                s_opaqueTris = 0;   // the split point in the soup
+xr_vector<u32> s_selectBits; // Immutable until the selection worker has joined.
 
 VkDeviceAddress BufAddr(VkBuffer b)
 {
@@ -156,16 +170,6 @@ bool EnsureHostBuffer(CVulkanBuffer& b, VkDeviceSize need, VkBufferUsageFlags us
     b.Destroy();
     b.Create(need, usage, VMA_MEMORY_USAGE_AUTO_PREFER_HOST, false);
     return b.IsValid();
-}
-
-bool WriteHost(CVulkanBuffer& b, const void* src, size_t bytes)
-{
-    void* dst = b.Map();
-    if (!dst) return false;
-    memcpy(dst, src, bytes);
-    b.Flush();
-    b.Unmap();
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +264,7 @@ void PublishTexSet(u32 slot)
     w.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo      = infos.data();
     vkUpdateDescriptorSets(VulkanHW.m_Device, 1, &w, 0, nullptr);
+    s_publishedSlots[slot] = (u32)s_slots.size();
     s_texGen[slot] = s_texGenCur;
 }
 
@@ -268,9 +273,9 @@ bool CreateGatherPipeline()
     if (s_gatherPipe != VK_NULL_HANDLE) return true;
 
     // 0 metas, 1 page slot bases, 2 stream bits, 3 groups, 4 jobs, 5 out positions,
-    // 6 out attributes.
+    // 6 out attributes, 7 raster material index per cull entry.
     constexpr auto kSSBO = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    if (!VK::MakeDescriptorSets({ kSSBO, kSSBO, kSSBO, kSSBO, kSSBO, kSSBO, kSSBO },
+    if (!VK::MakeDescriptorSets({ kSSBO, kSSBO, kSSBO, kSSBO, kSSBO, kSSBO, kSSBO, kSSBO },
                                 kSets, s_gatherLayout, s_gatherPool, s_gatherSets,
                                 VK_SHADER_STAGE_COMPUTE_BIT, "RTWorld.Gather"))
         return false;
@@ -305,6 +310,86 @@ void CreateTreePipeline()
 // ---------------------------------------------------------------------------
 //  Build — resolve the group table and the material table for this level.
 // ---------------------------------------------------------------------------
+bool AppendLocalHits(xr_vector<Fvector4>& albedo, bool collision)
+{
+    // Local hits carry a 14-bit placement and 17-bit primitive. A hit only
+    // needs the triangle cross product in model space, never its translation.
+    // Two vec4 per face, packed UV/part and unnormalised normal. Keep per-
+    // placement material aliases separate so rotation and wear can differ.
+    const auto& places = HDDecor::Placements();
+    const u32 colourRows = u32(albedo.size());
+    if (!places.empty()) {
+        if (places.size() > 16384) { Msg("! [HD RT] placement limit 16384"); return false; }
+        for(auto& h:HDDecor::houseMemory) h.hits=0;
+        HDDecor::Owner(0).hits=16;
+        const u32 headers = colourRows;
+        albedo.resize(headers + 3 * places.size());
+        std::unordered_map<size_t,u32> offsets;
+        size_t material = 0;
+        for (size_t j=0; j<places.size(); ++j) {
+            const auto& obj = places[j];
+            const auto& mesh = HDDecor::LevelScene().meshes[obj.model];
+            const auto& source = HDDecor::LevelScene().meshes[obj.source];
+            auto [it, fresh] = offsets.emplace(obj.model, u32(albedo.size()));
+            if (fresh) {
+                for (size_t k=0;k<mesh.parts.size();++k) {
+                    const auto& part=mesh.parts[k];
+                    if (!HDDecor::OpaqueRT(part.surface.id)) continue;
+                    auto order=HDDecor::RayOrder(part,source.parts.at(k));
+                    for (size_t n=0;n<order.size();n+=3) {
+                        u32 data[4]={u32(k),0,0,0}, masks=0;
+                        Fvector pt[3];
+                        for (int h=0;h<3;++h) {
+                            const auto& vert=part.vertices.at(order[n+h]);
+                            const u32 shape=std::uint16_t(vert.lightmap[0]);
+                            if(!h) data[0]|=shape<<16;
+                            else masks|=shape<<(16*(h-1));
+                            pt[h].set(vert.position[0],vert.position[1],vert.position[2]);
+                            auto uv=[&](int axis,u32 basis) {
+                                return u32(DirectX::PackedVector::XMConvertFloatToHalf(
+                                    (float(vert.uv[axis])+float(basis>>24)/255.f)/1024.f));
+                            };
+                            data[h+1]=uv(0,vert.tangent)|(uv(1,vert.binormal)<<16);
+                        }
+                        Fvector x,y,z;
+                        z.crossproduct(x.sub(pt[1],pt[0]),y.sub(pt[2],pt[0]));
+                        Fvector4 packed,normal;
+                        memcpy(&packed,data,sizeof(data));
+                        normal.set(z.x,z.y,z.z,0.f);
+                        memcpy(&normal.w,&masks,sizeof(masks));
+                        albedo.push_back(packed);
+                        albedo.push_back(normal);
+                    }
+                }
+                if (albedo.size()-it->second > 2u*131072u) {
+                    Msg("! [HD RT] model exceeds 131072 faces: %s",mesh.path.c_str()); return false;
+                }
+            }
+            HDDecor::Owner(obj.streamBit).hits+=48+16*mesh.parts.size()+
+                (fresh ? (albedo.size()-it->second)*16 : 0);
+            const u32 slots=u32(albedo.size());
+            for (size_t k=0;k<mesh.parts.size();++k) {
+                Fvector4 row;
+                row.set(collision ? 0.f : float(s_hdSlots.at(material++)),0,0,0);
+                albedo.push_back(row);
+            }
+            Fmatrix m,tilt;
+            m.rotateY(deg2rad(obj.rotation[1]));
+            m.mulB_43(tilt.rotateX(deg2rad(obj.rotation[0])));
+            m.mulB_43(tilt.rotateZ(deg2rad(obj.rotation[2])));
+            for (int k=0;k<3;++k)
+                albedo[headers+3*j+k].set(m.m[0][k],m.m[1][k],m.m[2][k],float(k ? slots : it->second));
+        }
+        Fvector4 end;
+        end.set(float(headers),0,0,0);
+        albedo.push_back(end);
+        Msg("[HD RT] models=%u placements=%u shared_bytes=%llu",u32(offsets.size()),u32(places.size()),
+            (unsigned long long)((albedo.size()-headers)*sizeof(Fvector4)));
+    }
+
+    return true;
+}
+
 bool Build()
 {
     if (s_built)  return true;
@@ -328,29 +413,7 @@ bool Build()
     const VkSampler      defSamp = WorldMaterialCache::GetSampler();
 
     u32 noAddr = 0, overflow = 0, textured = 0;
-    for (u32 g = 0; g < nGroups; ++g) {
-        VkBuffer vb = VK_NULL_HANDLE, ib = VK_NULL_HANDLE;
-        u32 stride = 0, entryOffset = 0, entryCount = 0, tcOffset = 24;
-        VkIndexType iType = VK_INDEX_TYPE_UINT16;
-        bool at = false;
-        const WorldMaterial* mat = nullptr;
-        RtGroup& r = groups[g];
-        memset(&r, 0, sizeof(r));
-        if (!WorldGPU::GetGroupShadow(g, vb, ib, stride, iType, entryOffset, entryCount, at, &mat, &tcOffset))
-            continue;
-
-        const VkDeviceAddress va = BufAddr(vb), ia = BufAddr(ib);
-        if (!va || !ia || stride < 16) { ++noAddr; continue; }   // r.mat stays 0 and the entry is skipped
-        PutAddr(r.vbAddr, va);
-        PutAddr(r.ibAddr, ia);
-        r.stride   = stride;
-        r.tcOffset = tcOffset;
-        r.uvScale  = 1.0f / 1024.0f;   // level statics' SHORT2 quantisation
-        r.flags    = (iType == VK_INDEX_TYPE_UINT32 ? kGrpIB32 : 0u) | (at ? kGrpAT : 0u);
-
-        if (mat && mat->isTerrain && stride == 32 && tcOffset == 24)
-            r.flags |= 4u; // terrain base UV fractions in tangent and binormal alpha
-
+    auto registerMaterial = [&](const WorldMaterial* mat) -> u32 {
         // Material slot: one per distinct WorldMaterial, shared by every group
         // that draws with it.
         u32 slot = 0;
@@ -375,26 +438,78 @@ bool Build()
                 const float aref = (mat && mat->alphaRef >= 0.f) ? mat->alphaRef : -1.f;
                 // Textured slots reserve y for wet response and z for self-lit surfaces.
                 // 0 unknown, 1 soil, 2 asphalt, 3 concrete, 4 metal, 5 vegetation.
-                const char* name = mat && mat->name.size() ? mat->name.c_str() : "";
-                const auto has = [name](const char* tag) { return strstr(name, tag) != nullptr; };
+                namespace NT = VK::NameTraits;   // the texture-name rules
+                const u8 traits = mat ? mat->nameTraits : u8(0);
                 float surface = 0.f;
-                if (has("metal") || has("mtl_") || has("iron") || has("metall")) surface = 4.f;
-                else if (has("asphalt") || has("asfalt") || has("asph") || has("road")) surface = 2.f;
-                else if (has("beton") || has("concrete") || has("brick") || has("plita")) surface = 3.f;
-                else if (has("grass") || has("leaves")) surface = 5.f;
+                if (traits & NT::TexMetal) surface = 4.f;
+                else if (traits & NT::TexAsphalt) surface = 2.f;
+                else if (traits & NT::TexConcrete) surface = 3.f;
+                else if (traits & NT::TexVegetation) surface = 5.f;
                 else if (mat && mat->isTerrain)
                     surface = mat->terrainChannel == 1 ? 2.f : mat->terrainChannel == 0 ? 5.f : 1.f;
-                else if (has("mud") || has("ground") || has("grnd") || has("earth")) surface = 1.f;
-                const float emissive = has("window_light") || has("windows_light") || has("lamp_light")
-                    || has("glow") || has("light_window") ? 1.f : 0.f;
-                albedo.push_back(haveTex ? Fvector4().set(aref, surface, emissive, float(slot))
+                else if (traits & NT::TexSoil) surface = 1.f;
+                const float emissive = (traits & NT::TexGlow) ? 1.f : 0.f;
+                // Both negative values are opaque to rtAlphaAccept. Only -2 marks
+                // ordinary textured world surfaces for the balanced material trial.
+                const bool opaqueWorld = mat && !mat->isTerrain && mat->alphaRef == -1.f && emissive == 0.f;
+                albedo.push_back(haveTex ? Fvector4().set(opaqueWorld ? -2.f : aref, surface, emissive, float(slot))
                                          : Fvector4().set(0.30f, 0.29f, 0.28f, -1.f));
                 if (haveTex) ++textured;
                 matSlot.insert({ mat, slot });
             }
         }
-        r.mat = slot;
+        return slot;
+    };
+    // Preserve the raster indices as the RT table prefix. A bindless group's
+    // first material is arbitrary and must never shade the entire group.
+    const u32 entryMaterials = WorldGPU::BindlessMaterialCount();
+    if (entryMaterials && !WorldGPU::EntryMaterialBuffer()) return false;
+    for (u32 i = 0; i < entryMaterials; ++i) {
+        const u32 slot = registerMaterial(WorldGPU::BindlessMaterial(i));
+        if (i < kMaxMaterials && slot != i) {
+            Msg("![VK RTWorld] inconsistent material index %u -> %u", i, slot);
+            return false;
+        }
     }
+    Msg("[VK RTWorld] per-entry material slots: %u", entryMaterials);
+    for (u32 g = 0; g < nGroups; ++g) {
+        VkBuffer vb = VK_NULL_HANDLE, ib = VK_NULL_HANDLE;
+        u32 stride = 0, entryOffset = 0, entryCount = 0, tcOffset = 24;
+        VkIndexType iType = VK_INDEX_TYPE_UINT16;
+        bool at = false;
+        const WorldMaterial* mat = nullptr;
+        RtGroup& r = groups[g];
+        memset(&r, 0, sizeof(r));
+        if (!WorldGPU::GetGroupShadow(g, vb, ib, stride, iType, entryOffset, entryCount, at, &mat, &tcOffset))
+            continue;
+
+        const VkDeviceAddress va = BufAddr(vb), ia = BufAddr(ib);
+        if (!va || !ia || stride < 16) { ++noAddr; continue; }   // r.mat stays 0 and the entry is skipped
+        PutAddr(r.vbAddr, va);
+        PutAddr(r.ibAddr, ia);
+        r.stride   = stride;
+        r.tcOffset = tcOffset;
+        r.uvScale  = 1.0f / 1024.0f;   // level statics' SHORT2 quantisation
+        r.flags    = (iType == VK_INDEX_TYPE_UINT32 ? kGrpIB32 : 0u) | (at ? kGrpAT : 0u);
+
+        if (mat && mat->isTerrain && stride == 32 && tcOffset == 24)
+            r.flags |= 4u; // terrain base UV fractions in tangent and binormal alpha
+
+        // Omitted HD parts may also be cutouts. Their shared vertices are model-local.
+        if (mat && mat->hdStatic && (!at || mat->omitWorldBLAS)) {
+            if (s_hdEntries.empty()) s_hdEntries.resize(WorldGPU::HostMeta().size(), 0);
+            for (u32 j = 0; j < entryCount; ++j) s_hdEntries.at(entryOffset + j) = mat->omitWorldBLAS ? 2 : 1;
+            if (stride == 32 && tcOffset == 24) r.flags |= 4u;
+        }
+        if (WorldGPU::GroupUsesEntryMaterials(g))
+            r.flags |= kGrpEntryMaterial;
+        r.mat = registerMaterial(mat);
+    }
+
+    s_hdSlots.clear();
+    for(const auto& place:HDDecor::Placements())
+        for(auto* mat:place.materials)
+            s_hdSlots.push_back(registerMaterial(mat));
 
     // ---- TREES ------------------------------------------------------------
     // A forest is tens of thousands of INSTANCES of a handful of meshes, drawn
@@ -460,7 +575,7 @@ bool Build()
     for (u32 i = 0; i < materialCount; ++i) {
         const WorldMaterial* mat = s_slots[i].mat;
         if (!mat || !mat->isTerrain || albedo[i].w < 0.f || mat->detailScale <= 0.f) continue;
-        if (s_slots.size()+5 > kMaxMaterials) break;
+        if (s_slots.size()+9 > kMaxMaterials) break;
         bool valid = true;
         for (auto view : mat->wetMaps) if (!view) valid = false;
         if (!valid) continue;
@@ -475,11 +590,133 @@ bool Build()
         }
         ++terrainCount;
     }
-    Msg("[VK RTWorld] wet terrain: %u material(s) with mask and four height maps", terrainCount);
+    Msg("[VK RTWorld] terrain: %u material(s) with mask, four height and four colour maps", terrainCount);
+
+    // Raster albedo is 2*base*detail, and few detail maps average to the neutral
+    // 0.5. A ray that reads the base alone bounces the wrong amount of the wrong
+    // colour. Pack the detail slot above the diffuse slot in w: both stay below
+    // kMaxMaterials, so a float holds the pair exactly. Zero means no detail.
+    {
+        std::unordered_map<VkImageView, u32> detailSlot;
+        const VkImageView neutral = def ? def->view_detail : VK_NULL_HANDLE;
+        u32 detailed = 0;
+        for (u32 i = 0; i < materialCount; ++i) {
+            const WorldMaterial* mat = s_slots[i].mat;
+            if (!mat || mat->isTerrain || (mat->hdMaterial & 255u) || albedo[i].w < 0.f) continue;
+            if (mat->view_detail == VK_NULL_HANDLE || mat->view_detail == neutral) continue;
+            auto it = detailSlot.find(mat->view_detail);
+            if (it == detailSlot.end()) {
+                if (s_slots.size() >= kMaxMaterials) break;
+                it = detailSlot.emplace(mat->view_detail, (u32)s_slots.size()).first;
+                MatSlot extra{};
+                extra.terrainView = &mat->view_detail;
+                extra.view = mat->view_detail;
+                extra.sampler = defSamp;
+                s_slots.push_back(extra);
+            }
+            albedo[i].w += float(kMaxMaterials) * float(it->second);
+            ++detailed;
+        }
+        Msg("[VK RTWorld] detail colour: %u material(s), %u map(s)", detailed, (u32)detailSlot.size());
+    }
     if (albedo.empty()) albedo.push_back(Fvector4().set(0.30f, 0.29f, 0.28f, -1.f));
 
+    // Wind class belongs to an instance, not a draw group. Append an
+    // alternate metadata row per textured tree atlas. Its .w still indexes
+    // the original sampler, so neither descriptors nor terrain indices move.
+    std::unordered_map<u32, u32> leaves;
+    for (u32 i = s_treeGroupBase; i < (u32)groups.size(); ++i) {
+        RtGroup& group = groups[i];
+        group.leafMat = group.mat;
+        if (group.mat >= materialCount || albedo[group.mat].w < 0.f || s_slots[group.mat].mat) continue;
+        auto result = leaves.emplace(group.mat, (u32)albedo.size());
+        if (result.second) {
+            Fvector4 row = albedo[group.mat];
+            row.y = 6.f; // reserved for per-instance foliage, distinct from static vegetation (5)
+            albedo.push_back(row);
+            ++textured;
+        }
+        group.leafMat = result.first->second;
+    }
+
+    std::unordered_map<u32, u32> hdMapPairs;
+    // HD headers follow all ordinary material and leaf rows. x <= -3 encodes
+    // an offset, keeping the base sampler in w and preserving wet tags y/z.
+    for (u32 i = 0; i < materialCount; ++i)
+    {
+        const WorldMaterial* mat = s_slots[i].mat;
+        if (!mat || !(mat->hdMaterial & 255u) || albedo[i].w < 0.f) continue;
+        Fvector4 response, layers, meta;
+        if (!WorldMaterialCache::RayMaterial(mat->hdMaterial, response, layers, meta)) continue;
+        const auto row = mat->hdMaterial & 255u;
+        auto found = hdMapPairs.find(row);
+        if (found != hdMapPairs.end())
+            meta.w = float(found->second);
+        else if (s_slots.size()+2 > kMaxMaterials)
+        {
+            Msg("! [HDMaterial] RT texture table full, base diffuse only");
+            break;
+        }
+        else
+        {
+            hdMapPairs.emplace(row, u32(s_slots.size()));
+            meta.w = float(s_slots.size());
+            for (const auto* map : {&mat->view_detail, &mat->view_bump})
+            {
+                MatSlot extra{};
+                extra.terrainView = map;
+                extra.view = *map;
+                extra.sampler = defSamp;
+                s_slots.push_back(extra);
+            }
+        }
+        albedo[i].x = -float(albedo.size()+3);
+        albedo.push_back(response);
+        albedo.push_back(layers);
+        albedo.push_back(meta);
+    }
+
+    // Keep the 52-byte triangle stream and its slot ABI. An alias only carries
+    // instance parameters in the hit table; descriptors stay per material.
+    size_t cursor = 0;
+    for (const auto& placement : HDDecor::Placements())
+    {
+        for (u32 key : placement.surfaces)
+        {
+            auto& slot = s_hdSlots.at(cursor++);
+            const Fvector4 tab = albedo.at(slot);
+            if (tab.x > -3.f || !(key & 255u)) continue;
+            Fvector4 response, layers, meta;
+            if (!WorldMaterialCache::RayMaterial(key, response, layers, meta)) continue;
+            meta.w = albedo.at(u32(-tab.x)-1u).w;
+            slot = u32(albedo.size());
+            albedo.push_back(tab);
+            albedo.back().x = -float(slot+4);
+            albedo.push_back(response);
+            albedo.push_back(layers);
+            albedo.push_back(meta);
+        }
+        if (placement.surfaces.empty()) cursor += placement.materials.size();
+    }
+
+    // The baked splat mask is addressed in world space (terrainMaskUV). Its affine
+    // is the last row, and opaque terrain keeps x in (-2,-1] with the row in the fraction.
+    if (terrainCount) {
+        const float tag = -1.f - float(albedo.size()) / 65536.f;
+        if (albedo.size() < 65536)
+            for (u32 i = 0; i < materialCount; ++i)
+                if (albedo[i].y < 0.f && albedo[i].x == -1.f) albedo[i].x = tag;
+        Fvector4 affine;
+        TerrainMask::GetParams(&affine.x);
+        albedo.push_back(affine);
+    }
+
+    const u32 colourRows=u32(albedo.size());
+    if(!AppendLocalHits(albedo,false)) return false;
     const size_t gBytes = groups.size() * sizeof(RtGroup);
+    if (!hdMapPairs.empty()) Msg("[hddecor] RT map pairs=%u", u32(hdMapPairs.size()));
     const size_t aBytes = albedo.size() * sizeof(Fvector4);
+    if (s_albedoBuf.IsValid() && s_albedoBuf.GetSize()!=aBytes) s_albedoBuf.Destroy(); // exact footer
     const u32    zero[2] = { 0, 0 };
     if (!EnsureHostBuffer(s_groupBuf,  gBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
         !EnsureHostBuffer(s_albedoBuf, aBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
@@ -493,7 +730,7 @@ bool Build()
     }
 
     s_groupCount = (u32)groups.size();
-    s_matCount   = materialCount;
+    s_matCount   = colourRows;
     s_built      = true;
     ++s_texGenCur;
     for (u32 i = 0; i < kSets; ++i) s_texGen[i] = 0;   // every set is now stale
@@ -514,12 +751,16 @@ void OnLevelUnload()
     s_built = false;
     s_failed = false;
     s_groupCount = 0;
+    s_hdEntries.clear();
+    s_hdSlots.clear();
+    s_hdReported = false;
     s_matCount = 0;
     s_slots.clear();
     s_treeSpan.clear();
     s_treeGroupCount = 0;
     s_worldJobs.clear();
     s_treeJobs.clear();
+    s_selectBits.clear();
     ++s_texGenCur;
     for (u32 i = 0; i < kSets; ++i) s_texGen[i] = 0;
 }
@@ -529,6 +770,12 @@ void Destroy()
     OnLevelUnload();
     s_groupBuf.Destroy(); s_albedoBuf.Destroy(); s_jobBuf.Destroy(); s_zeroBuf.Destroy();
     s_treeJobBuf.Destroy();
+    s_positions.Destroy(); s_attributes.Destroy();
+    for (auto& slot : s_sun) {
+        slot.jobs.Destroy();
+        slot.positions.Destroy();
+        slot.attributes.Destroy();
+    }
     if (s_gatherPipe)       { vkDestroyPipeline(VulkanHW.m_Device, s_gatherPipe, nullptr); s_gatherPipe = VK_NULL_HANDLE; }
     if (s_gatherPipeLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, s_gatherPipeLayout, nullptr); s_gatherPipeLayout = VK_NULL_HANDLE; }
     if (s_gatherPool)       { vkDestroyDescriptorPool(VulkanHW.m_Device, s_gatherPool, nullptr); s_gatherPool = VK_NULL_HANDLE; }
@@ -557,6 +804,36 @@ VkDescriptorSet       TexSet()
 }
 VkBuffer              AlbedoBuffer() { return s_albedoBuf.IsValid() ? s_albedoBuf.GetHandle() : VK_NULL_HANDLE; }
 u32                   AlbedoCount()  { return s_matCount; }
+
+static bool Published(u32 slot)
+{
+    return s_texGen[s_texCur] != 0 && slot < s_publishedSlots[s_texCur];
+}
+// Append only. Never rewrite a descriptor set while an older frame reads it.
+// A new texture becomes eligible after FrameTick publishes the next set.
+u32 DynamicTexture(const void* material)
+{
+    auto* mat = static_cast<const WorldMaterial*>(material);
+    if (!Ready() || !mat || !mat->view) return ~0u;
+    for (u32 i = 0; i < s_slots.size(); ++i)
+        if (s_slots[i].mat == mat)
+            return Published(i) ? i : ~0u;
+    if (s_slots.size() < kMaxMaterials) {
+        s_slots.push_back({mat, mat->view, mat->sampler});
+        ++s_texGenCur;
+    }
+    return ~0u;
+}
+
+u32 DynamicTexture(const void* material, u32& hint)
+{
+    if (hint >= s_slots.size() || s_slots[hint].mat != material) {
+        const u32 at = DynamicTexture(material);
+        if (at != ~0u) hint = at;
+        return at;
+    }
+    return Ready() && Published(hint) ? hint : ~0u;
+}
 
 void FrameTick()
 {
@@ -587,6 +864,13 @@ void FrameTick()
 //   * HARD CUT, NO CROSSFADE. The raster's dithered band exists to hide a LOD pop
 //     on screen; two overlapping LOD levels in a BVH are just double geometry.
 // ---------------------------------------------------------------------------
+void SnapshotResidency()
+{
+    const u32* bits = ClusterStream::HostBits();
+    const size_t words = (WorldGPU::HostMeta().size() + 15) / 16;
+    if (bits) s_selectBits.assign(bits, bits + words);
+    else s_selectBits.clear();
+}
 SelectStats s_stats = {};
 const SelectStats& LastSelect() { return s_stats; }
 
@@ -609,7 +893,7 @@ u32 Select(const Fvector& center, float half, u32 maxTris)
     const xr_vector<WorldGPU::GpuMeshMeta>& meta = WorldGPU::HostMeta();
     const u32 n = (u32)meta.size();
 
-    const u32* bits = ClusterStream::HostBits();
+    const u32* bits = s_selectBits.empty() ? nullptr : s_selectBits.data();
 
     // The bubble is a BOX in the collision path; a sphere that contains it keeps
     // the test to one dot product and never drops geometry the box would have kept.
@@ -619,7 +903,23 @@ u32 Select(const Fvector& center, float half, u32 maxTris)
 
     u32 tris = 0;
     out.reserve(4096);
+    // Reserve resident HD leaves in range before the ordinary LOD cut.
+    for (u32 e = 0; e < s_hdEntries.size(); ++e) {
+        if (s_hdEntries[e] != 1) continue;
+        const auto& m = meta[e];
+        if (center.distance_to(m.sphere_P) - m.sphere_R > reach) continue;
+        ++s_stats.inRange;
+        const u32 count = m.index_count / 3u;
+        if (count > maxTris - tris) { ++s_stats.capped; continue; }
+        out.push_back({e, count});
+        tris += count;
+    }
+    if (tris && !s_hdReported) {
+        Msg("[hddecor] RTWorld selected %u opaque triangles in %u entries", tris, (u32)out.size());
+        s_hdReported = true;
+    }
     for (u32 e = 0; e < n; ++e) {
+        if (!s_hdEntries.empty() && s_hdEntries[e]) continue;
         const WorldGPU::GpuMeshMeta& m = meta[e];
         const float d = center.distance_to(m.sphere_P);
         if (d - m.sphere_R > reach) continue;
@@ -695,11 +995,95 @@ u32 Select(const Fvector& center, float half, u32 maxTris)
     return base;
 }
 
+
 u32 OpaqueTris() { return s_opaqueTris; }
 
 // ---------------------------------------------------------------------------
 //  RECORD GATHER — copy the selected triangles into the RT soup (render thread)
 // ---------------------------------------------------------------------------
+struct SunPush { GatherPush gather; Fvector4 params, setup, anim; Fmatrix tiles; };
+static_assert(sizeof(SunPush) == 128);
+
+void BeginSunFrame(bool enabled)
+{
+    auto& slot = s_sun[CommandManager.GetCurrentFrame() % kSets];
+    slot.positions.Destroy();
+    slot.attributes.Destroy();
+    if (!enabled) {
+        slot.jobs.Destroy();
+        slot.positions.AdoptFrom(s_positions);
+        slot.attributes.AdoptFrom(s_attributes);
+    }
+}
+
+bool SunWindLayout(ComputeProgram& wind, VkDescriptorSet* sets, u32 count)
+{
+    constexpr auto buf = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    return wind.Sets({buf, buf, buf, buf, buf, buf, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, buf},
+                     count, sets, VK_SHADER_STAGE_COMPUTE_BIT, "Sun.Wind") && wind.Layout(sizeof(SunPush));
+}
+
+bool GatherSun(VkCommandBuffer cmd, SunGeometry& out, const ComputeProgram& wind, VkDescriptorSet set,
+               const Fmatrix& tiles, VkBuffer field, u32 offset)
+{
+    auto* tm = RImplementation.Trees;
+    if (!tm || !tm->IsReady() || !Ready() || !tm->RTMetaBuffer() || !tm->RTXformBuffer()) return false;
+    SunPush push{};
+    VkImageView flow{};
+    VkSampler sampler{};
+    if (!tm->SunWind(push.params, push.setup, push.anim, flow, sampler)) return false;
+    static xr_vector<TreeJob> jobs;
+    jobs.clear();
+    const auto& meta = tm->RTHostMeta();
+    u32 tris = 0, casters = 0;
+    for (const TreeSpan& sp : s_treeSpan) {
+        const u32 end = _min((u32)meta.size(), sp.meshOffset + sp.meshCount);
+        for (u32 i = sp.meshOffset; i < end; ++i) {
+            if (!tm->SunCaster(i)) continue;
+            // A workgroup per 64 triangles keeps large meshes from serializing the gather.
+            const u32 count = meta[i].index_count / 3;
+            for (u32 first = 0; first < count; first += 64) jobs.push_back({i, tris, sp.group, first});
+            ++casters;
+            tris += count;
+        }
+    }
+    // Never withdraw a caster from the atlas if its group was missing.
+    if (casters != tm->SunCount() || jobs.size() > 65535) return false;
+    const u32 cur = CommandManager.GetCurrentFrame() % kSets;
+    auto& slot = s_sun[cur];
+    const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    const VkDeviceSize count = _max(1u, tris);
+    // The graphics queue consumes the previous frame's AS and attributes before overwriting them.
+    VK::MemoryBarrier(cmd,
+        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+        VK_ACCESS_2_SHADER_WRITE_BIT);
+    if (s_positions.GetSize() < count * 36) slot.positions.AdoptFrom(s_positions);
+    if (s_attributes.GetSize() < count * 16) slot.attributes.AdoptFrom(s_attributes);
+    const VkDeviceSize alloc = s_positions.IsValid() ? count : count + count / 8;
+    if (!EnsureBuffer(s_positions, alloc * 36, usage | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true) ||
+        !EnsureBuffer(s_attributes, alloc * 16, usage, true)) return false;
+    out = {s_positions.GetHandle(), s_attributes.GetHandle(), s_positions.GetDeviceAddress(), tris};
+    if (!tris) return true;
+    const size_t bytes = jobs.size() * sizeof(TreeJob);
+    if (!out.address || !EnsureHostBuffer(slot.jobs, bytes, usage) || !WriteHost(slot.jobs, jobs.data(), bytes)) return false;
+    VK::DescriptorWriter(set)
+        .StorageBuffer(0, tm->RTMetaBuffer()).StorageBuffer(1, tm->RTXformBuffer())
+        .StorageBuffer(2, s_groupBuf.GetHandle()).StorageBuffer(3, slot.jobs.GetHandle())
+        .StorageBuffer(4, out.positions).StorageBuffer(5, out.attributes).ImageSampler(6, flow, sampler)
+        .StorageBuffer(7, field, VK_WHOLE_SIZE, offset).Flush();
+    push.tiles = tiles;
+    push.gather = {u32(jobs.size()), tris, 0u, 0u};
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wind.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, wind.layout, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cmd, wind.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd, u32(jobs.size()), 1, 1);
+    return true;
+}
+
 bool RecordGather(VkCommandBuffer cmd, u32 tris, VkBuffer outPos, VkBuffer outAttr)
 {
     const xr_vector<Job>& jobs = s_worldJobs;
@@ -737,6 +1121,7 @@ bool RecordGather(VkCommandBuffer cmd, u32 tris, VkBuffer outPos, VkBuffer outAt
         .StorageBuffer(4, s_jobBuf.GetHandle())
         .StorageBuffer(5, outPos)
         .StorageBuffer(6, outAttr)
+        .StorageBuffer(7, WorldGPU::BindlessMaterialCount() ? WorldGPU::EntryMaterialBuffer() : s_zeroBuf.GetHandle())
         .Flush();
 
     // The page installs of THIS frame were recorded (as transfer copies into the
@@ -751,7 +1136,7 @@ bool RecordGather(VkCommandBuffer cmd, u32 tris, VkBuffer outPos, VkBuffer outAt
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_gatherPipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_gatherPipeLayout, 0, 1,
                                 &s_gatherSets[s_gatherCur], 0, nullptr);
-        GatherPush push{ (u32)jobs.size(), tris, pushFlags, 0u };
+        GatherPush push{ (u32)jobs.size(), tris, pushFlags, _min(kMaxMaterials, WorldGPU::BindlessMaterialCount()) };
         vkCmdPushConstants(cmd, s_gatherPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         vkCmdDispatch(cmd, (u32)jobs.size(), 1, 1);
     }

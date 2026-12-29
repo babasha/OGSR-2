@@ -57,6 +57,8 @@ void RenderQueue::Push(const DrawItem& item)
     // Lightplanes carriers register their synthesized beam for Pass_LightCones
     // every frame (the xform tracks moving carriers). The fake sheets themselves
     // are never drawn — the cone replaces them (see FlushGlass).
+    if (m_SideEffects && it.lateGlass && it.vis && it.vis->m_bEmissiveAdd && it.vis->emitters)
+        SynthCones::Submit(it.vis, it.xform);
     if (m_SideEffects && it.lateGlass && it.vis && it.vis->m_SynthBeams.count
         && it.vis->m_pWorldMaterial && it.vis->m_pWorldMaterial->isLitBlend)
         SynthCones::Submit(it.vis, it.xform);
@@ -97,6 +99,35 @@ void RenderQueue::Clear()
 void RenderQueue::ClearGlass()
 {
     m_GlassItems.clear();
+}
+
+void RenderQueue::FlushGlassFrames(VkCommandBuffer cmd, const Fmatrix& viewProj)
+{
+    VkPipelineLayout layout = PipelineCache::GetDepthATLayout();
+    if (layout == VK_NULL_HANDLE) return;
+    struct { Fmatrix mvp; float uvScale[2]; float aref; float _pad; } push{};   // shadow_depth_at.{vert,frag}
+    push.uvScale[0] = push.uvScale[1] = 1.0f / 1024.0f;
+    VkPipeline lastPipe = VK_NULL_HANDLE;
+    for (const DrawItem& it : m_GlassItems)
+    {
+        auto* fv = static_cast<vkFVisual*>(it.vis);
+        const WorldMaterial* mat = fv ? fv->m_pWorldMaterial : nullptr;
+        if (!mat || mat->frameAref <= 0.0f || mat->set == VK_NULL_HANDLE || !fv->m_mesh.IsValid()
+            || !fv->m_mesh.p_rm_Vertices || !fv->m_mesh.p_rm_Indices) continue;
+        VkPipeline pipe = PipelineCache::GetDepthATPipeline(fv->m_mesh.vStride, fv->m_mesh.tcOffset, false);
+        if (pipe == VK_NULL_HANDLE) continue;
+        if (pipe != lastPipe) { VK::Prof::CountPipelineBind(); vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); lastPipe = pipe; }
+        VK::Prof::CountDescriptorBind(); vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &mat->set, 0, nullptr);
+        push.mvp.mul(viewProj, it.xform);
+        push.aref = mat->frameAref;
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+        VkBuffer vb = fv->m_mesh.p_rm_Vertices->GetHandle();
+        VkDeviceSize o = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &o);
+        vkCmdBindIndexBuffer(cmd, fv->m_mesh.p_rm_Indices->GetHandle(), 0, fv->m_mesh.iType);
+        VK::Prof::CountDraw(1, 0); vkCmdDrawIndexed(cmd, it.iCountOverride ? it.iCountOverride : fv->m_mesh.iCount, 1,
+                                                    it.iCountOverride ? it.iBaseOverride : fv->m_mesh.iBase, (s32)fv->m_mesh.vBase, 0);
+    }
 }
 
 void RenderQueue::FlushGlass(FrameContext& ctx)
@@ -153,6 +184,12 @@ void RenderQueue::SortByKey()
 {
     std::sort(m_Items.begin(), m_Items.end(),
               [](const DrawItem& a, const DrawItem& b) { return a.sortKey < b.sortKey; });
+}
+
+// Level geometry alone: a moving object may carry a mirrored matrix.
+static bool OneSided(const DrawItem& it, const WorldMaterial* mat)
+{
+    return PipelineCache::StaticOneSided(mat) && 0 == memcmp(&it.xform, &Fidentity, sizeof(Fmatrix));
 }
 
 void RenderQueue::Flush(FrameContext& ctx)
@@ -235,12 +272,13 @@ void RenderQueue::Flush(FrameContext& ctx)
         // MVP push below: dynamic visuals carry their own world matrix.
         const bool dynXform = 0 != memcmp(&it.xform, &Fidentity, sizeof(Fmatrix));
 
-        const bool terrain = mat && mat->isTerrain
+        const VkPipeline terrainPipe = mat && mat->isTerrain
                           && mat->terrainSet != VK_NULL_HANDLE
-                          && PipelineCache::GetTerrainPipeline() != VK_NULL_HANDLE;
-        if (terrain) {
+            ? PipelineCache::GetTerrainPipeline() : VK_NULL_HANDLE;
+        if (mat && mat->isTerrain && !terrainPipe && PipelineCache::LoadScreen()) continue;   // still building
+        if (terrainPipe) {
             ++nTerrain;
-            pipe   = PipelineCache::GetTerrainPipeline();
+            pipe   = terrainPipe;
             layout = PipelineCache::GetTerrainLayout();
             set    = mat->terrainSet;
             // Composite cache (r_terra_cache): remember the terrain material +
@@ -261,6 +299,7 @@ void RenderQueue::Flush(FrameContext& ctx)
             k.fs        = lmap ? PipelineCache::WorldLmapFS() : PipelineCache::WorldVlitFS();
             k.depthTest = true;
             k.wmark     = mat && mat->isWmark;   // baked decal: blend + bias + no z-write
+            k.glass     = k.wmark && mat->isGlass;
             k.emis      = mat && mat->isEmisAdd; // glow/selflight: ADDITIVE + unlit (aref -3)
             // Uber-FS variant (Inc 1): POM bit only for materials with a real `#` height;
             // flat materials bake the POM-off pipeline (no march + no march VGPRs). The
@@ -283,10 +322,11 @@ void RenderQueue::Flush(FrameContext& ctx)
             const bool prepassItem = !dynXform && !k.wmark && !k.emis && !k.tess;
             k.atEqual  = m_ATEqual  && prepassItem && mat && mat->alphaRef >= 0.0f;
             k.noZWrite = m_PrepassZ && prepassItem;
+            k.oneSided = OneSided(it, mat);
             if (k.wmark) ++nWmark;
             else if (k.emis) ++nEmis;
             else if (mat && mat->alphaRef >= 0.0f) ++nAT;
-            pipe   = PipelineCache::Get(k);
+            pipe   = PipelineCache::Get(k, !it.lateGlass);
             layout = PipelineCache::GetLayout();
             set    = mat ? mat->set : VK_NULL_HANDLE;
         }
@@ -316,6 +356,8 @@ void RenderQueue::Flush(FrameContext& ctx)
             // flush; re-pushed per flip because a layout change formally
             // invalidates push-constant state.
             vkCmdPushConstants(cmd, layout, kStages, kTessOffset, sizeof(TessBlock), &tessBlock);
+            const u32 defaults[2] = {}; // HD material and model Z
+            vkCmdPushConstants(cmd, layout, kStages, 120, sizeof(defaults), defaults);
         }
 
         // Per-item MVP (push-constant offset 0). Dynamic visuals carry their own
@@ -334,10 +376,12 @@ void RenderQueue::Flush(FrameContext& ctx)
             // tessellates (SetAllowTess(false)) and statics never read it (their
             // dynHemi tail float stays >= 0, see the encode below).
             if (dynXform) {
-                const float rows[9] = { it.xform.i.x, it.xform.i.y, it.xform.i.z,
+                const float rows[8] = { it.xform.i.x, it.xform.i.y, it.xform.i.z,
                                         it.xform.j.x, it.xform.j.y, it.xform.j.z,
-                                        it.xform.c.x, it.xform.c.y, it.xform.c.z };
+                                        it.xform.c.x, it.xform.c.y };
                 vkCmdPushConstants(cmd, layout, kStages, kTessOffset, sizeof(rows), rows);
+                // Skip the two material IDs at 116 and 120.
+                vkCmdPushConstants(cmd, layout, kStages, 124, sizeof(float), &it.xform.c.z);
             }
             lastXform = it.xform;
             haveXform = true;
@@ -355,6 +399,8 @@ void RenderQueue::Flush(FrameContext& ctx)
         if (set != VK_NULL_HANDLE && set != lastMatSet) {
             VK::Prof::CountDescriptorBind(); vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     layout, 0, 1, &set, 0, nullptr);
+            const u32 hd = mat ? mat->ShaderMaterial() : 0;
+            vkCmdPushConstants(cmd, layout, kStages, 120, sizeof(hd), &hd);
             lastMatSet = set;
             ++nMatBind;
         }
@@ -433,7 +479,7 @@ void RenderQueue::Flush(FrameContext& ctx)
 
 void RenderQueue::FlushDepth(VkCommandBuffer cmd, const Fmatrix& lightVP, bool skipAlphaTested,
                             bool alphaTestedOnly, bool displaceTerrain, const CFrustum* cull,
-                            bool mvTarget)
+                            bool mvTarget, bool screen)
 {
     if (m_Items.empty() || cmd == VK_NULL_HANDLE) return;
     VkPipelineLayout layoutSolid = PipelineCache::GetDepthLayout();
@@ -517,7 +563,7 @@ void RenderQueue::FlushDepth(VkCommandBuffer cmd, const Fmatrix& lightVP, bool s
                    || mat->set == VK_NULL_HANDLE)) continue;
 
         VkPipeline pipe = at ? PipelineCache::GetDepthATPipeline(fv->m_mesh.vStride, fv->m_mesh.tcOffset, mvTarget)
-                             : PipelineCache::GetDepthPipeline(fv->m_mesh.vStride, mvTarget);
+                             : PipelineCache::GetDepthPipeline(fv->m_mesh.vStride, mvTarget, screen && OneSided(it, mat));
         if (pipe == VK_NULL_HANDLE) continue;
         VkPipelineLayout layout = at ? layoutAT : layoutSolid;
 
@@ -614,8 +660,8 @@ void RenderQueue::FlushNormals(VkCommandBuffer cmd, const Fmatrix& vp)
 
         const bool lmap = PipelineCache::HasNormalLightmap(mat, fv->m_mesh.vStride, fv->m_mesh.tcOffset);
         const bool textured = at || lmap;
-        VkPipeline pipe = textured ? PipelineCache::GetNormalATPipeline(fv->m_mesh.vStride, fv->m_mesh.tcOffset)
-                             : PipelineCache::GetNormalPipeline(fv->m_mesh.vStride);
+        VkPipeline pipe = textured ? PipelineCache::GetNormalATPipeline(fv->m_mesh.vStride, fv->m_mesh.tcOffset, false, OneSided(it, mat))
+                             : PipelineCache::GetNormalPipeline(fv->m_mesh.vStride, OneSided(it, mat));
         if (pipe == VK_NULL_HANDLE) continue;
         VkPipelineLayout layout = textured ? layoutAT : layoutSolid;
 

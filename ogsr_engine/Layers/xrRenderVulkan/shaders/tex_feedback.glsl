@@ -1,5 +1,5 @@
 // Texture-streaming GPU feedback ("sampler feedback lite", UE-VT style).
-// Set 1 binding 30 — device-local u32[TXFB_SLOTS] owned by vk_texture_stream.
+// EnvLight binding 30 (world set 1, skinned set 2) — device-local u32[TXFB_SLOTS] owned by vk_texture_stream.
 // The frame refills it with 0xFFFFFFFF ("not sampled"); world fragment shaders
 // atomicMin the encoded LOD they actually wanted for their base diffuse. The CPU
 // reads it back (3-frame latency) and streams mips from FACT of visibility.
@@ -13,7 +13,7 @@
 #define TXFB_SLOTS 8192u
 #endif
 
-layout(set = 1, binding = 30) buffer TexFeedbackSSBO { uint uTxFeedback[]; };
+layout(set = ENV_SET, binding = 30) buffer TexFeedbackSSBO { uint uTxFeedback[]; };
 
 // Report from 1 of every 4x4 pixels — a per-texture MIN needs coverage, not
 // density, and this keeps the atomic traffic ~6% of full rate.

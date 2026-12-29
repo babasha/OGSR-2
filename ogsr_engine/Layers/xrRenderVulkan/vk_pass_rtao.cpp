@@ -9,10 +9,12 @@
 #include "stdafx.h"
 #include "vk_render_view.h"
 #include "vk_pass_rtao.h"
+#include <cmath>
 #include "vk_rt_dyn.h"             // RTDyn::TLAS — static instances + this frame's skeletons
 #include "vk_rt_scene.h"
 #include "vk_rt_world.h"
 #include "CRender_Vulkan.h"
+#include "vk_TreeManager.h"     // how far the wind moves the drawn leaves
 #include "vk_DetailManager.h"
 #include "vk_buffer.h"
 #include "vk_descriptors.h"     // VK::MakeDescriptorSets
@@ -33,6 +35,7 @@ extern float ps_r_rtao_radius;
 extern float ps_r_rtao_dist;
 extern float ps_r_rtao_bias;
 extern float ps_r_rtao_power;
+extern float ps_r_rtao_temporal;
 extern int   ps_r_rtao_adaptive;
 extern int   ps_r_rtao_alpha;
 extern float ps_r_rtao_falloff;    // (1 - t/R)^k hit weight; 0 = binary
@@ -129,8 +132,8 @@ bool Init(VkDescriptorSetLayout resolveLayout, VkFormat fullFormat)
 
     // Target 0: MIN blend — the darker of (GTAO already in the attachment, RTAO
     // from this draw) survives, which is the compose rule stated in the header
-    // and costs nothing (fixed-function). Target 1 (SSIL): write mask 0, the
-    // attachment exists only because the layout is shared with the GTAO pipeline.
+    // and costs nothing (fixed-function). Target 1 (SSIL): alpha only, the
+    // visibility past moving objects. The colour belongs to the GTAO pipeline.
     VkPipelineColorBlendAttachmentState minBlend{};
     minBlend.colorWriteMask      = Fullscreen::OpaqueAttachment().colorWriteMask;
     minBlend.blendEnable         = VK_TRUE;
@@ -143,12 +146,12 @@ bool Init(VkDescriptorSetLayout resolveLayout, VkFormat fullFormat)
 
     const VkFormat fmts[2] = { kAOFormat, kILFormat };
     {
-        const VkPipelineColorBlendAttachmentState blends[2] = { minBlend, Fullscreen::OpaqueAttachment(0) };
+        const VkPipelineColorBlendAttachmentState blends[2] = { minBlend, Fullscreen::OpaqueAttachment(VK_COLOR_COMPONENT_A_BIT) };
         s_pipeMin = Fullscreen::CreatePipelineMRT(vs, fs, fmts, 2, s_layout, blends, "RTAO");
     }
     {
         const VkPipelineColorBlendAttachmentState blends[2] = {
-            Fullscreen::OpaqueAttachment(), Fullscreen::OpaqueAttachment(0) };
+            Fullscreen::OpaqueAttachment(), Fullscreen::OpaqueAttachment(VK_COLOR_COMPONENT_A_BIT) };
         s_pipeOver = Fullscreen::CreatePipelineMRT(vs, fs, fmts, 2, s_layout, blends, "RTAOdbg");
     }
     if (s_pipeMin == VK_NULL_HANDLE || s_pipeOver == VK_NULL_HANDLE) { s_failed = true; return false; }
@@ -259,8 +262,10 @@ void Overlay(VkCommandBuffer cmd, VkImageView aoView, VkImageView ilView, VkExte
     push.zp[1] = pt.p43;
     push.zp[2] = float(_max(1, _min(16, ps_r_rtao_rays)));
     push.zp[3] = ps_r_rtao_bias;
-    push.res[0] = float(extent.width);
-    push.res[1] = float(extent.height);
+    // Independent additive rotations for elevation and range. Keep spatial mode fixed.
+    const double frame = ps_r_rtao_temporal > 0.f ? double(RV().frameIndex) : 0.0;
+    push.res[0] = float(std::fmod(frame * std::sqrt(2.0), 1.0));
+    push.res[1] = float(std::fmod(frame * std::sqrt(3.0), 1.0));
     push.res[2] = 1.f / float(extent.width);
     push.res[3] = 1.f / float(extent.height);
     push.camPos[0] = RV().vCameraPosition.x;
@@ -274,6 +279,9 @@ void Overlay(VkCommandBuffer cmd, VkImageView aoView, VkImageView ilView, VkExte
     push.params[3] = float((render && ps_r_rtao_alpha ? 1 : 0) | (ps_r_rtao_adaptive ? 2 : 0) |
         (render ? 4 : 0) | (dyn ? 8 : 0) | (render && ps_r_rtao_backface ? 16 : 0) |
         (ps_r_rtao_multiscale ? 32 : 0));
+    // How far the wind may hold a drawn leaf from its place in the ray world, cm.
+    if (RImplementation.Trees)
+        push.params[3] += 64.f * float(_min(iCeil(RImplementation.Trees->WindReach() * 100.f), 0xFFFF));
     push.shape[0]  = _max(0.f, ps_r_rtao_falloff);
     // The consumer applies pow(ao, SSAOPass::Strength() * r_ssao_strength) — the
     // shader writes pow(ao, 1/that) so the traced term arrives linear. Strength 0

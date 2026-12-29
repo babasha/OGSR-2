@@ -35,6 +35,12 @@ layout(push_constant) uniform PC {
     uint  baseBone;  // offset 68: this skeleton's first bone slot in bones[]
     uint  boneCount; // offset 72: this skeleton's bone count (for index clamp)
     float hudMode;   // offset 76: 1 = first-person HUD (read by the fragment shader)
+    float hemi;
+    uint surfaceKind;
+    uint profile;
+    float originU, originV;
+    float offsetX, offsetY, offsetZ;
+    vec4 projection;
 } pc;
 
 // All skeletons' bone matrices concatenated; this skeleton's start = pc.baseBone
@@ -51,6 +57,10 @@ layout(push_constant) uniform PC {
 // its bindings 0/1/4/5 to the vertex stage for the R1 crowns/grass already (nx_sun_shadow.glsl).
 #define ENV_SET 2
 #include "light_ubo.glsl"
+#include "ddgi_field.glsl"
+layout(location = 4) out vec4 v_hudGI; // xyz doubles as bind-space coordinates outside the HUD
+layout(location = 5) out vec4 v_marks;    // edge, base, seam, traffic
+layout(location = 6) out vec4 v_deposits; // residue, stain, soil, leak
 #include "shadow_math.glsl"
 #include "nx_sun_shadow.glsl"
 layout(location = 3) out float v_hudSun;   // the sun visibility of a HUD vertex (1 when unused)
@@ -68,6 +78,15 @@ void main()
     v_uv   = a_TexCoordExt.xy;
     v_nrm  = normalize(mat3(S) * nrm);
     v_wpos = sp.xyz;
+    // Probe spacing exceeds the size of a hand. Interpolate the same
+    // diffuse field as foliage; keep direct lights and specular per pixel.
+    v_marks = a_Tangent;
+    v_deposits = a_Binormal;
+    v_hudGI = vec4(pos, 0.0);
+    if (pc.surfaceKind >= 2u)
+        v_hudGI.xyz += vec3(pc.offsetX,pc.offsetY,pc.offsetZ);
+    if (pc.hudMode > 0.5)
+        v_hudGI = ddgiFieldWeighted(sp.xyz + L.eye_pos.xyz, v_nrm, normalize(-sp.xyz));
     v_hudSun = 1.0;
     if (pc.hudMode > 1.5) {
         // the HUD renders "camera at origin": v_wpos is camera-relative there (skinned.frag's hudWp, same three cases)

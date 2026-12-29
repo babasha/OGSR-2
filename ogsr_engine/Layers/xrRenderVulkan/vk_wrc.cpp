@@ -9,6 +9,8 @@
 #include "stdafx.h"
 #include "vk_render_view.h"
 #include "vk_wrc.h"
+#include "vk_ddgi.h"
+#include "vk_pipeline_cache.h"
 #include "vk_rt_world.h"      // set 1 = the RT diffuse array (per-texel albedo + cutout alpha)
 #include "vk_buffer.h"
 #include "vk_descriptors.h"
@@ -21,6 +23,12 @@
 
 #include "../../xr_3da/device.h"
 
+extern int ps_r_profiler;
+extern int ps_r_gi_balance;
+extern int ps_r_gi_debug, ps_r_gi_patch;
+extern float ps_r_gather_near_sun;
+extern float ps_r_gi_escape;
+extern int   ps_r_gi_escape_mask;
 extern float ps_r_wrc;            // master weight: 0 = off, 1 = the cache answers
 extern float ps_r_wrc_cell;       // level-0 cell size (m)
 extern float ps_r_wrc_lod;        // cell metres per metre of distance (the LOD slope)
@@ -37,6 +45,11 @@ extern int   ps_r_wrc_skyvis;     // hemisphere-visibility rays per CELL shade (
 extern float ps_r_wrc_skyvis_len; // how far one of those rays reaches (m)
 extern int   ps_r_wrc_sky_field;  // 1 = the cell reads the probe field instead of rolling its own rays (the idTech 8 cell); 2 = cache-to-cache (covered cells bounce off the cache, no field)
 extern float ps_r_wrc_field_clamp; // ceiling on that field read: k x the cell's own measured injection (0 = off)
+extern float ps_r_wrc_bounce;
+extern float ps_r_wrc_window;
+extern float ps_r_wrc_window_focus;
+extern float ps_r_gather_origin;
+extern int ps_r_wrc_response;
 extern float ps_r_wrc_ema_up;      // EMA multiplier on BRIGHTENING re-shades (1 = symmetric) — the anti-shot-noise asymmetry
 extern int   ps_r_gi_probe;        // the GI pixel debugger keeps the clamp audit line flowing
 
@@ -55,7 +68,7 @@ constexpr u32 kCellSize       = 32;
 // is zero and wrcQuery returns on its first line.
 constexpr u32 kIdleCells      = 1024;
 constexpr u32 kDecaySlices    = 8;     // fraction of the table swept per frame
-constexpr u32 kCtrlWords      = 15;    // ⚠ must match WrcCtrl in wrc_common.glsl (10..14 = the field-clamp audit)
+constexpr u32 kCtrlWords      = 16;    // ⚠ must match WrcCtrl in wrc_common.glsl (10..14 = field audit, 15 = queued by shade)
 
 // ⚠ Mirrors WrcConstsBlock in shaders/wrc_common.glsl EXACTLY (std140: four
 // 16-byte rows, no padding needed because every member is already a vec4/uvec4).
@@ -67,14 +80,16 @@ struct Consts {
     float params2[4];  // x = sky-vis ray reach (m); y = sky-vis 2nd-bounce weight; z = sky_field mode; w = field-clamp k (0 = off)
     // Tail append (same contract as the tails in vk_ddgi.cpp's Consts): only
     // recompiled consumers see it, every offset above stays put.
-    float params3[4];  // x = r_wrc_ema_up (EMA multiplier on BRIGHTENING re-shades; 1 = symmetric), y/z/w reserved
+    float params3[4];  // x = r_wrc_ema_up (EMA multiplier on BRIGHTENING re-shades; 1 = symmetric), y = window sky weight, z = transient response, w = aperture focus
+    float params4[4];  // x = r_gather_near_sun (m; 0 = off), y = r_gi_escape (m), z = escape mask (bits 0..2) + clamp audit (bit 3), w = r_gather_origin (m)
 };
-static_assert(sizeof(Consts) == 96, "must match WrcConstsBlock");
+static_assert(sizeof(Consts) == 112, "must match WrcConstsBlock");
 
-struct DecayPush { u32 range[4]; };   // first slot, slots, TTL, unused
+struct DecayPush { u32 range[4]; };   // first slot, slots, TTL, queue pass
 
 bool s_inited = false;
 bool s_failed = false;
+std::atomic<bool> s_building{false};    // the background job owns the pipelines and s_failed
 
 CVulkanBuffer s_cells;
 CVulkanBuffer s_list;
@@ -87,6 +102,7 @@ u32  s_listMax   = 0;      // entries in the shade queue
 u32  s_gen       = 0;
 bool s_needClear = true;
 u32  s_frame     = ~0u;
+float s_lightingResponse = 0.f;
 u32  s_slot      = 0;
 u32  s_decayCur  = 0;      // where the next eviction slice starts
 u32  s_liveCells = 0;      // last known occupancy estimate (from the stats readback)
@@ -109,7 +125,7 @@ VkPipeline            s_decayPipe = VK_NULL_HANDLE;
 // Same rule as every other RT consumer in this renderer.
 struct BoundShade {
     VkAccelerationStructureKHR tlas;
-    VkBuffer    verts, mats, alb, ddgi, sh, lights, consts, cells, list, ctrl;
+    VkBuffer    verts, mats, alb, ddgi, sh, lights, consts, cells, list, ctrl, openings;
     VkImageView cube, irr, dep;
 };
 BoundShade s_boundShade[kFramesInFlight] = {};
@@ -141,9 +157,34 @@ void DestroyBuffers()
 // console-driven, so this runs on a change and never per frame.
 bool EnsureBuffers()
 {
+    // Only the bounce views need a parallel RGB9E5 plane. The first
+    // three queue regions retain their normal layout and publish barriers.
+    static int balance = -1;
+    if (balance != ps_r_gi_balance) {
+        balance = ps_r_gi_balance;
+        s_needClear = true;
+    }
+    static bool split = false;
+    // The diagnostic plane has temporal history. Never blend GP06 sun
+    // with the normal first-bounce split, even when both use scene albedo.
+    static bool sunOnly = false;
+    const bool wantSunOnly = ps_r_gi_debug == 3 && ps_r_gi_patch == 6;
+    if (sunOnly != wantSunOnly) {
+        sunOnly = wantSunOnly;
+        s_needClear = true;
+    }
+    static bool white = false;
+    if (white != (ps_r_gi_debug == 8 || (ps_r_gi_debug == 3 && (ps_r_gi_patch == 2 || ps_r_gi_patch == 4)))) {
+        white = !white;
+        s_needClear = true;
+    }
+    // The same per-cell plane carries the cell's reflected sun in normal play
+    // when Gather replaces it on short rays (r_gather_near_sun). 4 B a cell.
+    const bool wantSplit = ps_r_gi_debug == 3 || ps_r_gi_debug == 4 || ps_r_gi_debug == 9 ||
+                           (ps_r_gi_debug == 0 && ps_r_gather_near_sun > 0.f);
     const u32 wantCap  = WantCapacity();
     const u32 wantList = _max(64u, u32(_max(1024, _min(1 << 18, ps_r_wrc_shade_max))));
-    if (s_cells.IsValid() && wantCap == s_capacity && wantList == s_listMax) return true;
+    if (s_cells.IsValid() && wantCap == s_capacity && wantList == s_listMax && split == wantSplit) return true;
 
     // The old buffers may still be referenced by frames in flight, and this only
     // runs on a console change or the first frame, so a full idle is the honest
@@ -153,7 +194,8 @@ bool EnsureBuffers()
 
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     s_cells.Create(VkDeviceSize(wantCap) * kCellSize, storage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
-    s_list.Create(VkDeviceSize(wantList) * sizeof(u32), storage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+    // Per entry: next request, immutable input, staged RGB9E5 result.
+    s_list.Create((VkDeviceSize(wantList) * 3 + (wantSplit ? wantCap : 0)) * sizeof(u32), storage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
     s_ctrl.Create(kCtrlWords * sizeof(u32), storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
     if (!s_cells.IsValid() || !s_list.IsValid() || !s_ctrl.IsValid()) {
@@ -165,6 +207,7 @@ bool EnsureBuffers()
 
     s_capacity = wantCap;
     s_listMax  = wantList;
+    split = wantSplit;
     s_decayCur = 0;
     s_needClear = true;
     ++s_gen;
@@ -236,6 +279,7 @@ void ReportStats(u32 slot)
     }
     if (!base) return;
 
+    Msg("[VK WRC] next: %u secondary, %u total requests, %u input cells", v[15], v[0], v[9]);
     const double q = double(_max(1u, v[2]));
     // Reads per cell is THE number for a cache: shading a cell that two rays read
     // is worse than not caching at all, and no hit-rate percentage shows that.
@@ -266,15 +310,16 @@ void ReportStats(u32 slot)
 // rather than diagnosed afterwards.
 bool Wanted() { return ps_r_wrc > 0.f || ps_r_wrc_debug != 0; }
 
-bool Enabled() { return Wanted() && s_inited && !s_failed && s_cells.IsValid() && s_capacity > kIdleCells; }
+bool Enabled() { return Wanted() && s_inited && !s_building.load() && !s_failed && s_cells.IsValid() && s_capacity > kIdleCells; }
 
+float LightingResponse() { return Enabled() && s_frame == RV().frameIndex ? s_lightingResponse : 0.f; }
 VkBuffer ConstsBuffer() { return s_consts[s_slot].GetHandle(); }
 VkBuffer CellsBuffer()  { return s_cells.GetHandle(); }
 VkBuffer ListBuffer()   { return s_list.GetHandle(); }
 VkBuffer CtrlBuffer()   { return s_ctrl.GetHandle(); }
 u32      Generation()   { return s_gen; }
 
-bool Init()
+static bool CreateResources()
 {
     if (s_inited) return !s_failed;
     s_inited = true;
@@ -289,7 +334,7 @@ bool Init()
 
     // 0 TLAS, 1 verts, 2 per-tri attributes, 3 albedo table, 4 DDGI constants,
     // 5 sky SH9, 6 sky cube, 7/8 the probe atlases (the bounce term), 9 the RT
-    // light list, 10 WRC constants, 11 cells, 12 queue, 13 control.
+    // light list, 10 WRC constants, 11 cells, 12 queue, 13 control, 14 level openings.
     if (!VK::MakeDescriptorSets({ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -301,6 +346,7 @@ bool Init()
                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                   VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER },
@@ -325,13 +371,6 @@ bool Init()
     s_decayPipeLayout = VK::MakePipelineLayout({ s_decaySetLayout }, sizeof(DecayPush));
     if (!s_shadePipeLayout || !s_decayPipeLayout) { s_failed = true; return false; }
 
-    s_shadePipe = VK::CreateComputePipeline("wrc_shade.comp.spv", s_shadePipeLayout, "WrcShade");
-    s_decayPipe = VK::CreateComputePipeline("wrc_decay.comp.spv", s_decayPipeLayout, "WrcDecay");
-    if (!s_shadePipe || !s_decayPipe) {
-        Msg("![VK WRC] compute pipeline create failed — world radiance cache off");
-        s_failed = true; return false;
-    }
-
     for (u32 i = 0; i < kFramesInFlight; ++i) {
         s_consts[i].Create(sizeof(Consts), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                            VMA_MEMORY_USAGE_AUTO_PREFER_HOST, false);
@@ -350,13 +389,30 @@ bool Init()
         if (void* z = s_stats[i].Map()) { memset(z, 0, kCtrlWords * sizeof(u32)); s_stats[i].Flush(); s_stats[i].Unmap(); }
     }
 
-    Msg("[VK WRC] init OK (world radiance cache: cell #2 of the chain, shaded once per cell per few frames)");
     return true;
 }
+
+bool Init()
+{
+    if (s_building.load() || !CreateResources()) return false;
+    if (s_decayPipe) return true;       // the job's last one; missing after StopBuilds() dropped the job
+
+    PipelineCache::RequestBuild(s_building, [] {
+        s_shadePipe = VK::CreateComputePipeline("wrc_shade.comp.spv", s_shadePipeLayout, "WrcShade");
+        s_decayPipe = VK::CreateComputePipeline("wrc_decay.comp.spv", s_decayPipeLayout, "WrcDecay");
+        s_failed = !s_shadePipe || !s_decayPipe;
+        Msg(s_failed ? "![VK WRC] compute pipeline create failed — world radiance cache off"
+                     : "[VK WRC] init OK (world radiance cache: cell #2 of the chain, shaded once per cell per few frames)");
+    });
+    return !s_building.load() && !s_failed;
+}
+
+bool Building() { return s_building.load(); }
 
 void Destroy()
 {
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
+    if (s_building.load()) PipelineCache::StopBuilds();
     DestroyBuffers();
     for (u32 i = 0; i < kFramesInFlight; ++i) { s_consts[i].Destroy(); s_stats[i].Destroy(); }
     if (s_shadePipe) { vkDestroyPipeline(VulkanHW.m_Device, s_shadePipe, nullptr); s_shadePipe = VK_NULL_HANDLE; }
@@ -392,6 +448,7 @@ void Update(VkCommandBuffer cmd, const ShadeInputs& in)
     // the answer the first one had just written, silently doubling the EMA.
     if (RV().frameIndex == s_frame) return;
     s_frame = RV().frameIndex;
+    s_lightingResponse = 0.f;
     s_slot  = CommandManager.GetCurrentFrame() % kFramesInFlight;
 
     const int zone = VK::Prof::ZoneBegin(cmd, "WRC");
@@ -444,7 +501,7 @@ void Update(VkCommandBuffer cmd, const ShadeInputs& in)
     c.ctl2[3]   = u32(_max(0, _min(64, ps_r_wrc_skyvis)));
     c.params2[0] = _max(0.5f, _min(64.f, ps_r_wrc_skyvis_len));
     // ...and what one that HITS brings back: the cache asking the cache (2nd bounce).
-    c.params2[1] = 1.f;
+    c.params2[1] = ps_r_wrc_bounce;
     // r_wrc_sky_field: retire the per-cell hemisphere entirely and read the probe
     // field instead — the idTech 8 cell (direct + previous frame's volumes). The
     // MC loop above stays reachable at 0 as the A/B and the fallback.
@@ -466,7 +523,47 @@ void Update(VkCommandBuffer cmd, const ShadeInputs& in)
     // r_wrc_ema_up: how fast a cell may BRIGHTEN relative to how fast it darkens.
     // The anti-shot-noise asymmetry — see the EMA store in wrc_shade.comp.glsl.
     c.params3[0] = _max(0.01f, _min(1.f, ps_r_wrc_ema_up));
-    c.params3[1] = c.params3[2] = c.params3[3] = 0.f;
+    c.params4[0] = _max(0.f, _min(4.f, ps_r_gather_near_sun));
+    c.params4[1] = _max(0.f, _min(512.f, ps_r_gi_escape));
+    c.params4[2] = float((ps_r_gi_escape_mask & 7) | ((StatsWanted() || ps_r_gi_probe) ? 8 : 0));
+    c.params4[3] = _max(0.f, _min(0.2f, ps_r_gather_origin));
+    // The scheduler uploads its table after the first WRC pass. Use
+    // ordinary hemisphere sampling until a previous upload is available.
+    const VkBuffer openings = DDGI::OpeningBuffer();
+    c.params3[1] = openings && !ps_r_gi_balance ? _max(0.f, _min(4.f, ps_r_wrc_window)) : 0.f;
+    c.params3[3] = (openings || !ps_r_gi_balance) ? ps_r_wrc_window_focus : 0.f;
+
+    // Compare with the last significant change so slow weather transitions
+    // accumulate. Ignore sun motion below the horizon and tiny colour jitter.
+    static Fvector lastSun{}, lastSky{}, lastDirection{};
+    static float lastWindow = 0.f, lastFocus = 0.f, lastBounce = 1.f;
+    static u32 remaining = 0;
+    const float window = c.params2[2] > 1.5f && c.ctl2[3] && in.levelGuiding ? c.params3[1] : 0.f;
+    const bool changed = _abs(lastBounce - c.params2[1]) > 0.001f || _abs(window - lastWindow) > 0.01f ||
+        ((window > 0.f || ps_r_gi_balance) && (_abs(lastFocus - c.params3[3]) > 0.01f ||
+            lastSky.distance_to_sqr(in.skyRGB) > 0.0025f ||
+            lastSun.distance_to_sqr(in.sunRGB) > 0.01f ||
+            (in.sunDir.y > 0.f && in.sunRGB.square_magnitude() > 0.01f &&
+                lastDirection.distance_to_sqr(in.sunDir) > 0.0012f)));
+    if (s_needClear || changed) {
+        lastSun = in.sunRGB;
+        lastSky = in.skyRGB;
+        lastDirection = in.sunDir;
+        lastBounce = c.params2[1];
+        lastWindow = window;
+        lastFocus = c.params3[3];
+        remaining = s_needClear ? 0u : 48u;
+    }
+    if (!ps_r_wrc_response) remaining = 0;
+    // Peak near-cell refresh, then ease cache and gather back into normal history.
+    c.params3[2] = _min(2.f, float(remaining) / 16.f);
+    s_lightingResponse = _min(1.f, c.params3[2]);
+    if (remaining) --remaining;
+    // After a camera cut the first cells are lit by probes that still stand elsewhere.
+    // Until each has had its next turn a shade replaces the cell instead of joining it.
+    static u32 relight = 0;
+    if (!DDGI::Settled()) relight = c.ctl[3];
+    if (relight) { --relight; c.params[3] = c.params3[0] = 1.f; }
     if (void* dst = s_consts[s_slot].Map()) {
         memcpy(dst, &c, sizeof(c));
         s_consts[s_slot].Flush();
@@ -534,17 +631,11 @@ void Update(VkCommandBuffer cmd, const ShadeInputs& in)
     {
         VkBufferCopy region{ 0, 0, kCtrlWords * sizeof(u32) };
         vkCmdCopyBuffer(cmd, ctrlBuf, s_stats[s_slot].GetHandle(), 1, &region);
-        // The clamp-audit words (10..14) are written by the SHADE pass below —
-        // inside this Update, unlike the query counters the rays fill later in
-        // the frame — so they are cleared here, right after the copy that
-        // preserved the previous shade's numbers. The end-of-Update fill only
-        // touches 0..8 and would wipe them between the shade and the next copy.
-        vkCmdFillBuffer(cmd, ctrlBuf, 10 * sizeof(u32), 5 * sizeof(u32), 0);
-        VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        // Decay consumes the old count and resets the counters after readback.
+        VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                           VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     }
-
     // ---- descriptors ------------------------------------------------------
     {
         BoundDecay want{ constsBuf, cellsBuf, listBuf, ctrlBuf };
@@ -560,7 +651,7 @@ void Update(VkCommandBuffer cmd, const ShadeInputs& in)
     }
     {
         BoundShade want{ in.tlas, in.verts, in.mats, in.albedo, in.ddgiConsts, in.skySH, in.lights,
-                         constsBuf, cellsBuf, listBuf, ctrlBuf, in.skyCube, in.irr, in.dep };
+                         constsBuf, cellsBuf, listBuf, ctrlBuf, openings, in.skyCube, in.irr, in.dep };
         if (memcmp(&s_boundShade[s_slot], &want, sizeof(want)) != 0) {
             VkWriteDescriptorSetAccelerationStructureKHR asInfo{};
             asInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
@@ -590,6 +681,7 @@ void Update(VkCommandBuffer cmd, const ShadeInputs& in)
                 .StorageBuffer(11, cellsBuf)
                 .StorageBuffer(12, listBuf)
                 .StorageBuffer(13, ctrlBuf)
+                .StorageBuffer(14, openings ? openings : in.verts)
                 .Flush();
             s_boundShade[s_slot] = want;
         }
@@ -617,6 +709,23 @@ void Update(VkCommandBuffer cmd, const ShadeInputs& in)
     }
     VK::ComputeBarrier(cmd);
 
+    // Snapshot before any secondary ray can append. Publish after all
+    // neighbour reads, so every bounce sees one generation of radiance.
+    const bool profileQueue = ps_r_profiler >= 2;
+    auto queuePass = [&](u32 mode) {
+        const int qZone = profileQueue ? VK::Prof::ZoneBegin(cmd, mode == 1 ? "WRC/Snap" : "WRC/Publish") : -1;
+        DecayPush dp{};
+        dp.range[1] = s_listMax;
+        dp.range[3] = mode;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_decayPipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_decayPipeLayout, 0, 1,
+                                &s_decaySets[s_slot], 0, nullptr);
+        vkCmdPushConstants(cmd, s_decayPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dp), &dp);
+        vkCmdDispatch(cmd, (s_listMax + 63) / 64, 1, 1);
+        VK::ComputeBarrier(cmd);
+        if (profileQueue) VK::Prof::ZoneEnd(cmd, qZone);
+    };
+    queuePass(1);
     // ---- shade ------------------------------------------------------------
     // The queue built by LAST frame's rays. Dispatched at its cap rather than
     // indirectly off the counter: the threads past the real count read one uint
@@ -631,18 +740,8 @@ void Update(VkCommandBuffer cmd, const ShadeInputs& in)
         VK::Prof::ZoneEnd(cmd, z);
     }
 
-    // ---- reset the queue for THIS frame's rays -----------------------------
-    // Words 0..8 only: `shadedLast` (9) was just written by the dispatch above and
-    // is read back next frame.
-    VK::MemoryBarrier(cmd,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    vkCmdFillBuffer(cmd, ctrlBuf, 0, 9 * sizeof(u32), 0);
-    VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-
+    VK::ComputeBarrier(cmd);
+    queuePass(2);
     VK::Prof::ZoneEnd(cmd, zone);
 
     // Say what changed, once, when it changes. Without it "the cache is on" and

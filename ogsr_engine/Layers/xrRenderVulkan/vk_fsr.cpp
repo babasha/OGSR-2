@@ -5,6 +5,7 @@
 #include "stdafx.h"
 #include "vk_render_view.h"
 #include "vk_fsr.h"
+#include "vk_fsr_dll.h"   // the same upscaler (and FSR 4) from AMD's DLLs, when they are there
 
 #ifndef _WIN32
 // The FidelityFX SDK is only built for Windows here (_build_ffx_sdk.bat → the two .lib
@@ -17,6 +18,7 @@ void Shutdown() {}
 bool Inited() { return false; }
 bool Available() { return false; }
 bool Enabled() { return false; }
+Held Holding() { return Held::None; }
 void GetRenderExtent(u32 displayW, u32 displayH, u32& outW, u32& outH) { outW = displayW; outH = displayH; }
 bool Upscaling() { return false; }
 void OnFrameBegin(u32, u32) {}
@@ -37,12 +39,18 @@ bool DescribeState(char*, u32) { return false; }
 }} // namespace VK::Fsr
 #else
 
+#include "vk_fsr1.h"
+#include "vk_pipeline_cache.h"   // PipelineCache::LoadScreen
 #include "vk_dlss.h"        // Dlss::Upscaling() — the two upscalers are mutually exclusive
 #include "HW_Vulkan.h"
 #include "vk_image.h"       // VK::CreateImage2D / CreateImageView
 #include "vk_barriers.h"    // ImageBarrier
 #include "vk_vram_stats.h"  // VK::Vram::DestroyImage - our accounted allocator
 #include "../../xr_3da/device.h"
+
+#include <atomic>
+#include <chrono>
+#include <future>
 
 #include <FidelityFX/host/ffx_fsr3upscaler.h>
 #include <FidelityFX/host/backends/vk/ffx_vk.h>
@@ -57,8 +65,11 @@ bool DescribeState(char*, u32) { return false; }
 #pragma comment(lib, "ffx_backend_vk_x64.lib")
 
 extern int   ps_r_fsr;
+extern int   ps_r_prewarm_async;
 extern int   ps_r_fsr_quality;
 extern int   ps_r_fsr_avail;
+extern int   ps_r_fsr4;
+extern int   ps_r_fsr4_avail;
 extern float ps_r_fsr_sharp;
 extern int   ps_r_fsr_debug;
 
@@ -68,12 +79,14 @@ namespace {
 
 // ---- backend + context ------------------------------------------------------
 bool                    s_inited      = false;
-bool                    s_failed      = false;   // a real error; do not retry every frame
+std::atomic<bool>       s_failed{ false };   // a real error; do not retry every frame
 FfxInterface            s_iface       = {};
 FfxDevice               s_device      = nullptr;
 void*                   s_scratch     = nullptr;
 FfxFsr3UpscalerContext  s_context     = {};
 bool                    s_ctxLive     = false;
+bool                    s_evalChain   = false;   // history-reset detector, see TakeHistoryReset
+u32                     s_ctxDll      = 0;   // 0 = the built-in context above, 3 / 4 = FSR 3.x / 4.x from the DLL
 u32                     s_ctxRenderW  = 0, s_ctxRenderH = 0;   // maxRenderSize the context was built for
 u32                     s_ctxDisplayW = 0, s_ctxDisplayH = 0;
 
@@ -93,6 +106,12 @@ VmaAllocation   s_outAlloc = VK_NULL_HANDLE;
 u32             s_outW = 0, s_outH = 0;
 constexpr VkFormat kOutFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
 
+// ---- context build off the render thread --------------------------------------
+std::future<bool> s_building;            // while valid, the context state above belongs to it
+std::atomic<bool> s_waiting{ false };    // FSR does not run: its context is being built
+std::atomic<Held> s_held{ Held::None };
+Held              s_before = Held::None; // what ran while FSR was not asked for
+
 // ---- per-frame state --------------------------------------------------------
 bool   s_resolved   = false;    // this frame's dispatch actually wrote the output
 float  s_jitterPixX = 0.f, s_jitterPixY = 0.f;
@@ -105,7 +124,6 @@ float  s_exposure   = 1.0f;
 // same reason: FSR reprojects its own previous OUTPUT through this frame's motion
 // vectors, which is only meaningful while those vectors describe the change.
 u32     s_lastEvalFrame = 0;
-bool    s_evalChain     = false;
 Fvector s_lastCamPos    = {};
 bool    s_camPosValid   = false;
 constexpr float kCamCutDistSq = 25.f * 25.f;   // a 25 m step is a teleport, not a walk
@@ -133,10 +151,19 @@ void OnMessage(FfxMsgType type, const wchar_t* message)
 void DestroyContext()
 {
     if (s_ctxLive) {
-        ffxFsr3UpscalerContextDestroy(&s_context);
+        if (s_ctxDll) VK::FsrDll::Destroy();
+        else ffxFsr3UpscalerContextDestroy(&s_context);
         s_ctxLive = false;
         s_sharedLive = false;   // the shared resources live in the backend's effect context
+        s_evalChain = false;    // whatever is built next starts without history
     }
+}
+
+// Which DLL upscaler the settings ask for, 0 = none offered (the built-in one).
+u32 WantedDll()
+{
+    if (ps_r_fsr4 && VK::FsrDll::Has(4)) return 4;
+    return VK::FsrDll::Has(3) ? 3u : 0u;
 }
 
 // (Re)build the upscaler context for these maximum dimensions. FSR wants the
@@ -156,7 +183,9 @@ bool EnsureContext(u32 displayW, u32 displayH)
     // returned FFX_ERROR_BACKEND_API_ERROR as collateral, which read as "FSR does not
     // work on this GPU". Keyed on the display size the context is built ONCE and a
     // quality change costs nothing.
-    if (s_ctxLive && displayW == s_ctxDisplayW && displayH == s_ctxDisplayH)
+    u32 dll = WantedDll();
+    ps_r_fsr4_avail = VK::FsrDll::Has(4);
+    if (s_ctxLive && dll == s_ctxDll && displayW == s_ctxDisplayW && displayH == s_ctxDisplayH)
         return true;
 
     // A dimension change tears the context down. ⚠The GPU may still be reading
@@ -167,6 +196,17 @@ bool EnsureContext(u32 displayW, u32 displayH)
         VK_DeviceWaitIdleLocked();
         DestroyContext();
     }
+
+    // The DLL first; each refusal drops one of its versions, the built-in context is the floor.
+    for (; dll; dll = WantedDll()) {
+        if (!VK::FsrDll::Create(dll, displayW, displayH, ps_r_fsr_debug != 0)) continue;
+        s_ctxLive = true; s_sharedLive = true; s_ctxDll = dll;
+        s_ctxRenderW = displayW; s_ctxRenderH = displayH;
+        s_ctxDisplayW = displayW;  s_ctxDisplayH = displayH;
+        return true;
+    }
+    ps_r_fsr4_avail = VK::FsrDll::Has(4);
+    s_ctxDll = 0;
 
     FfxFsr3UpscalerContextDescription desc = {};
     desc.backendInterface       = s_iface;
@@ -273,14 +313,21 @@ bool Init()
     const FfxVersionNumber v = ffxFsr3UpscalerGetEffectVersion();
     Msg("[VK FSR] FidelityFX Super Resolution %u.%u.%u ready (Vulkan backend, %.1f KB scratch)",
         (v >> 22) & 0x3FFu, (v >> 12) & 0x3FFu, v & 0xFFFu, double(scratchSize) / 1024.0);
+    VK::FsrDll::Load();
+    ps_r_fsr4_avail = VK::FsrDll::Has(4);
     return true;
 }
 
 void Shutdown()
 {
     if (!s_inited) return;
+    if (s_building.valid()) s_building.get();
+    s_waiting = false;
+    s_held = Held::None;
     VK_DeviceWaitIdleLocked();
     DestroyContext();
+    VK::FsrDll::Unload();
+    ps_r_fsr4_avail = 0;
     if (s_outView) { vkDestroyImageView(VulkanHW.m_Device, s_outView, nullptr); s_outView = VK_NULL_HANDLE; }
     if (s_outImg)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_outImg, s_outAlloc); s_outImg = VK_NULL_HANDLE; s_outAlloc = VK_NULL_HANDLE; }
     s_outW = s_outH = 0;
@@ -293,12 +340,14 @@ void Shutdown()
 bool Inited()    { return s_inited; }
 bool Available() { return s_inited && !s_failed; }
 
-// ⚠MUTUALLY EXCLUSIVE WITH DLSS, and DLSS wins. Both write a display-res output
+// ⚠MUTUALLY EXCLUSIVE WITH DLSS (in every mode, DLAA included), and DLSS wins. Both write a display-res output
 // and both own the jitter sequence; running them together would apply two jitters
 // to one frame and leave the tonemap picking a base colour by luck. On the machine
 // this was written for the question never arises (NGX cannot init on AMD), but a
 // laptop with both a dGPU and an iGPU can flip between them across restarts.
-bool Enabled() { return ps_r_fsr != 0 && Available() && !VK::Dlss::Upscaling(); }
+static bool Asked() { return ps_r_fsr != 0 && Available() && !VK::Dlss::Enabled(); }
+bool Enabled()      { return Asked() && !s_waiting; }
+Held Holding()      { return s_held; }
 
 void GetRenderExtent(u32 displayW, u32 displayH, u32& outW, u32& outH)
 {
@@ -414,6 +463,34 @@ bool Evaluate(VkCommandBuffer cmd, const Img& color, const Img& depth, const Img
     if (!OutputReady()) return false;
     if (color.image == VK_NULL_HANDLE || depth.image == VK_NULL_HANDLE || mv.image == VK_NULL_HANDLE) return false;
 
+    // Both backends import the output as GENERAL. Discard it after the previous readers.
+    ImageBarrier(cmd, s_outImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    // Near/far out of the projection actually rendered with (see the built-in path below).
+    const float p33 = RV().mProject._33, p43 = RV().mProject._43;
+    const bool  projOk = (p33 > 1.0001f) && (p43 < 0.f);
+    const float cameraNear = projOk ? (-p43 / p33) : VIEWPORT_NEAR;
+    const float cameraFar  = projOk ? (-p43 / (p33 - 1.0f)) : 1000.0f;
+
+    if (s_ctxDll) {
+        VK::FsrDll::Frame f = {};
+        f.color  = { color.image, color.format, renderW, renderH };
+        f.depth  = { depth.image, depth.format, renderW, renderH };
+        f.motion = { mv.image, mv.format, renderW, renderH };
+        f.output = { s_outImg, kOutFmt, displayW, displayH };
+        f.jitterX = s_jitterPixX; f.jitterY = s_jitterPixY;
+        f.sharpness  = ps_r_fsr_sharp;
+        f.frameMs    = RV().fTimeDelta * 1000.0f;
+        f.cameraNear = cameraNear; f.cameraFar = cameraFar;
+        f.fovY  = deg2rad(RV().fFOV);
+        f.reset = reset;
+        return VK::FsrDll::Dispatch(cmd, f);   // a failure makes OnFrameBegin build another context
+    }
+
     // ⭐⭐THE STATE WE DECLARE HERE IS THE STATE WE GET BACK. The VK backend records
     // each app resource's `initialState` on register and UnregisterResourcesVK
     // (called at the end of every dispatch, ffx_fsr3upscaler.cpp:1174) walks them
@@ -496,10 +573,8 @@ bool Evaluate(VkCommandBuffer cmd, const Img& color, const Img& depth, const Img
     // that can silently disagree with the depth buffer FSR is about to linearize.
     // D3D-style perspective (this engine has NO reversed-Z): _33 = f/(f-n),
     // _43 = -n*f/(f-n)  =>  n = -_43/_33,  f = -_43/(_33-1).
-    const float p33 = RV().mProject._33, p43 = RV().mProject._43;
-    const bool  projOk = (p33 > 1.0001f) && (p43 < 0.f);
-    d.cameraNear       = projOk ? (-p43 / p33) : VIEWPORT_NEAR;
-    d.cameraFar        = projOk ? (-p43 / (p33 - 1.0f)) : 1000.0f;
+    d.cameraNear       = cameraNear;
+    d.cameraFar        = cameraFar;
     d.cameraFovAngleVertical = deg2rad(RV().fFOV);
     d.viewSpaceToMetersFactor = 1.0f;   // this engine's world unit IS a metre
     d.flags = 0;
@@ -524,7 +599,24 @@ bool Evaluate(VkCommandBuffer cmd, const Img& color, const Img& depth, const Img
 // teardown here cannot invalidate it the way one from Evaluate did.
 void OnFrameBegin(u32 displayW, u32 displayH)
 {
-    if (!Available() || ps_r_fsr == 0) return;
+    s_held = Held::None;   // Asked() and s_before are about the settings alone
+    const bool asked = Asked();
+    if (!asked) s_before = VK::Dlss::Enabled() ? Held::Dlss : VK::Fsr1::Enabled() ? Held::Fsr1 : Held::None;
+
+    // A cold driver cache makes the context cost most of a second: build it beside the frame.
+    if (asked && !s_building.valid() && !s_ctxLive && ps_r_prewarm_async && !PipelineCache::LoadScreen())
+        s_building = std::async(std::launch::async, [=] { return EnsureContext(displayW, displayH); });
+    if (s_building.valid()) {
+        s_waiting = s_building.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        if (s_waiting) { if (asked) s_held = s_before; return; }
+        s_building.get();
+    }
+
+    if (!asked) {
+        // Switched away (DLSS, FSR 1, off): the context would only hold ~200 MB of VRAM.
+        if (s_ctxLive) { VK_DeviceWaitIdleLocked(); DestroyContext(); }
+        return;
+    }
     if (!EnsureContext(displayW, displayH)) return;
     EnsureOutput(displayW, displayH);
 }
@@ -534,8 +626,8 @@ bool DescribeState(char* buf, u32 bufSize)
     if (!buf || bufSize == 0) return false;
     if (!Available()) { xr_sprintf(buf, bufSize, "FSR not available on this device"); return false; }
     static const char* kMode[5] = { "NativeAA (1.0x)", "Quality (1.5x)", "Balanced (1.7x)", "Performance (2.0x)", "Ultra performance (3.0x)" };
-    xr_sprintf(buf, bufSize, "r_fsr %d, %s, sharpen %.2f | render %ux%u -> display %ux%u | resolved=%d",
-               ps_r_fsr, kMode[(int)QualityMode()], ps_r_fsr_sharp,
+    xr_sprintf(buf, bufSize, "r_fsr %d (%s), %s, sharpen %.2f | render %ux%u -> display %ux%u | resolved=%d",
+               ps_r_fsr, s_ctxDll == 4 ? "FSR 4 DLL" : s_ctxDll == 3 ? "FSR 3 DLL" : "built-in", kMode[(int)QualityMode()], ps_r_fsr_sharp,
                s_ctxRenderW, s_ctxRenderH, s_ctxDisplayW, s_ctxDisplayH, (int)s_resolved);
     return true;
 }

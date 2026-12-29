@@ -58,13 +58,14 @@ void main()
         // in on — one visual carries every pool on the level. Same call, same
         // answer, in every stage that touches the wave.
         float fetch = waterLocalFetch(wp.xz, pc.basin.x);
-        vec4 f = waterField(wp.xz, dist, fetch, calm);
+        vec4 spectrum;
+        vec4 f = waterField(wp.xz, dist, fetch, calm, spectrum);
         wp.y += f.x * W.p5.w * fade * fade;
         // CHOPPINESS. The one thing this stage could never do before: the crest
         // is sharp because the water either side of it moves INWARD, and that is
         // a horizontal move of the vertex, not a taller vertical one. Faded with
         // the same square as the height so the LOD seam stays invisible.
-        wp.xz += waterFFTChop(wp.xz, fetch, calm) * (fade * fade);
+        wp.xz += spectrum.xz * W.p12.w * (fade * fade);
     }
 
     vWorldPos   = wp;

@@ -31,23 +31,23 @@ layout(binding=9) writeonly buffer StaticPairs { uint staticPairs[]; };
 layout(binding=10) readonly buffer Dirty { uint dirty[]; };
 layout(binding=11) buffer StaticCount { uint staticCount[]; };
 struct GrassBounds { vec4 center; vec4 extent; };
-layout(binding=12) readonly buffer Work { uint args[40]; GrassBounds bounds[]; };
+layout(binding=12) readonly buffer Work { uint args[72]; GrassBounds bounds[]; };
 
 layout(push_constant) uniform Push {
     uint sectionSize;   // per-type stride in VisibleSSBO (instances)
     uint typeCount;
     uint pairSection;   // per-type pair-arena capacity (per-mode buffer)
     uint mode;          // 0 = hybrid | 1 = static L1..L2 dirty | 2 = dyn L0..L2 (no-hybrid fallback)
-    vec4 camRange;      // xyz = camera world pos, w = max cast distance (near cull)
+    vec4 camRange;      // xyz = camera world pos, abs(w) = max cast distance, negative enables fade
     uint staticSection, diagnostics;
 } pc;
 
 void main()
 {
     uint group = gl_WorkGroupID.x;
-    // Upper bound on the 32 prefix offsets. Empty types have equal offsets.
+    // Upper bound on the 64 prefix offsets. Empty types have equal offsets.
     uint type = 0u;
-    for (uint step = 16u; step != 0u; step >>= 1u)
+    for (uint step = 32u; step != 0u; step >>= 1u)
         if (args[6u + type + step] <= group) type += step;
     uint local = (group - args[6u + type]) * 64u + gl_LocalInvocationIndex;
     if (local >= min(indirect[type * 5u + 1u], pc.sectionSize)) return;
@@ -57,6 +57,11 @@ void main()
     vec3 center = vec3(di.row0.w, di.row1.w, di.row2.w);
     vec3 delta = center - pc.camRange.xyz;
     if (dot(delta, delta) > pc.camRange.w * pc.camRange.w) return;
+    if (pc.camRange.w < 0.0) {
+        // World-locked dither, shared by dynamic and cached pages. Never use frame noise here.
+        float pick = fract(52.982 * fract(dot(center.xz, vec2(0.06711056, 0.00583715))));
+        if (pick < smoothstep(VSM_GRASS_FADE_NEAR, VSM_GRASS_FADE_FAR, length(delta))) return;
+    }
     if (diag && pc.mode != 1u) atomicAdd(stats[4], 1u);   // diag: candidates past the count+distance culls (count once)
 
     // Append a pair for EVERY accepted page the tuft's light-space footprint

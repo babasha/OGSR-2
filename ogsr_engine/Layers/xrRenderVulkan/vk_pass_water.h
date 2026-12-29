@@ -42,6 +42,7 @@ float       Water_LevelMapOriginZ();
 float       Water_LevelMapSize();
 bool        Water_LevelMapReady();
 
+    void Water_OnLevelUnload();
     void Pass_Water(FrameContext& ctx);
     void Water_Destroy();
 }

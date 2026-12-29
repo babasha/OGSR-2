@@ -22,6 +22,7 @@
 namespace VK {
     void Pass_CapsuleShadows(FrameContext& ctx);
 // RENDER_THREAD_PLAN step 8: sun probes + character gather, PREPARE phase (extract side).
-void CapsuleShadows_Extract();
+    bool CapsuleShadows_Enabled();
+    void CapsuleShadows_Extract();
     void CapsuleShadows_Destroy();
 }

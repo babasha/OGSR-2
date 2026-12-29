@@ -32,6 +32,12 @@ struct WorldMaterial
     // shared 1×1 grey fallback. detailScale = 0 disables UV scaling, the
     // grey fallback's 0.5 sample makes `2 * base * 0.5 = base` a no-op.
     VkImageView     view_detail  = VK_NULL_HANDLE;
+    bool hdStatic = false;
+    bool omitWorldBLAS = false;
+    bool overlay = false;
+    bool instanceCaster = false; // spare byte before hdMaterial, legacy shadow geometry only
+    static constexpr u32 OverlayKey = 1u << 31; // CPU cache discriminator only
+    u32 hdMaterial = 0;
     float           detailScale  = 0.0f;
 
     // Lightmap (set 0, binding 2). Bound only on lmap-style materials
@@ -70,6 +76,8 @@ struct WorldMaterial
     VkDescriptorSet set      = VK_NULL_HANDLE;
     float           alphaRef = -1.0f;
     shared_str      name;          // diffuse texture name (for classification, e.g. tree trunk vs crown)
+    u16             nameTraits = 0; // VK::NameTraits::Texture bits of `name`, set with it
+    u8              surfaceKind = 0; // surface_reflect.glsl: 0 plain, 1 metal, 2 glaze; needs a gloss map
 
     // GPU-feedback slot of the base diffuse (TextureStreamer::GetFeedbackSlot).
     // Pushed to the world FS at offset 116; 0xFFFFFFFF = no feedback (shader skips).
@@ -98,6 +106,10 @@ struct WorldMaterial
     // in the LATE glass flush (Pass_WorldGlass) — after the whole opaque world,
     // else later-drawn geometry behind the pane overwrites the blended pixels.
     bool            isGlass    = false;
+    // > 0: a window with an opaque painted frame, its texels from this alpha up. They write
+    // depth before the panes blend (RenderQueue::FlushGlassFrames), so the fog is laid over
+    // the frame at its own distance and not at that of the street behind it.
+    float           frameAref  = 0.0f;
 
     // Emissive-additive (level `effects\glow` halos, `selflight` model parts;
     // marked by alphaRef == -3): additive blend, unlit FS output, drawn in the
@@ -115,12 +127,25 @@ struct WorldMaterial
     // a water plane must not occlude its own bottom, nor cast a shadow onto it.
     bool            isWater    = false;
 
-    // Non-owning terrain set mirrors, in mask / grass / asphalt / soil / gravel order.
-    VkImageView wetMaps[5]{};
+    // What the shaders read as hdMaterial. Its low byte is the HD row; an ordinary
+    // material has none and carries its surface kind above it (r_surface_reflect).
+    u32 ShaderMaterial() const;
+
+    // Non-owning terrain set mirrors for rays: the splat mask, then four heights and
+    // four colour details, each in grass / asphalt / soil / gravel order.
+    VkImageView wetMaps[9]{};
 
 };
 
+extern bool reliefMeshEnabled, reliefMeshRequested;
 namespace WorldMaterialCache {
+void RegisterReliefMesh(u32 id,const void* vertices,const u16* indices,u32 count);
+VkBuffer ReliefCommands(u32 id,VkDeviceAddress& address);
+VkBuffer HDTable();
+bool RayMaterial(u32 key, Fvector4& response, Fvector4& layers, Fvector4& meta);
+std::string HDMapStem(u32 key);
+std::string HDLegacyBump(const std::string& name);
+u32 ResolveHD(const std::string& request, const std::string& tex, u32 tag, const std::string& instance);
 
 bool Init();
 void Destroy();
@@ -148,7 +173,8 @@ void SetLevelTag(const char* tag);
 // keyed per shader — without it every region blends all four details evenly
 // ("каша" ground on mask-less maps like pripyat_full).
 WorldMaterial* GetOrCreate(const char* diffuse_name, const char* lmap_name, float alphaRef, bool wmark = false,
-                           const char* shader_name = nullptr);
+                           const char* shader_name = nullptr, bool hdStatic = false, u32 hdMaterial = 0, bool omitWorldBLAS = false);
+WorldMaterial* GetOrCreate(const char*, const char*, float, bool, const char*, bool, u32, bool, u32* instanceSurface);
 
 
 // Kick off the parallel texture prefetch for this level (VK::TexPrefetch). Pass
@@ -165,6 +191,7 @@ VkDescriptorSetLayout GetSetLayout();
 VkDescriptorSetLayout GetTerrainSetLayout();   // 7-binding terrain splat set
 VkSampler             GetSampler();
 WorldMaterial*        GetDefault();
+void AccountHD(const WorldMaterial* mat, u32 group);
 void                  SetViews(const WorldMaterial* m, VkImageView out[5]);   // r_world_bindless: WriteSet's five views
 
 // Per-frame tick (called from CRender::Begin, after the frame fence, before any

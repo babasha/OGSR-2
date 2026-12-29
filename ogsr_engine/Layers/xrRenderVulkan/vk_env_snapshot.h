@@ -37,6 +37,7 @@ struct EnvSnapshot
 {
     const EnvDescSnap* CurrentEnv = nullptr;
     const EnvDescSnap* Current[2] = {nullptr, nullptr};
+    u32 loadGeneration = 0;
     float wetness_factor = 0.f;
     Fvector3 wind_anim{};
     bool thunderActive = false;

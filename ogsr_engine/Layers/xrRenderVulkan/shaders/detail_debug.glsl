@@ -5,10 +5,11 @@
 // reads is declared — the grass varyings (vWPos, vHeight, vCoverage, vHemi, vSunOcc),
 // the shared push block (detail_gfx_push.glsl), light_ubo's L, the VSM direct
 // taps (vsm_sample.glsl with VSM_GRASS_DIRECT) and sunShadow1. Debug-only
-// code: when the grass grows a world-state variant mask (tree_variants.glsl
-// pattern), everything here goes behind the debug term in one cut.
+// code, compiled only into the pipeline that r_grass_debug binds.
 #ifndef DETAIL_DEBUG_GLSL
 #define DETAIL_DEBUG_GLSL
+
+layout(constant_id = 0) const bool SPEC_GRASS_DEBUG = false;
 
 // r_grass_debug 1..11 (L.spot_params.z): paint the GRASS ONLY with one isolated
 // lighting component, greyscale — the rest of the scene renders normally, so a
@@ -44,7 +45,7 @@ vec3 grassDebugColor(int gdbg)
     if (gdbg == 10) return dynLightsFoliage(vWPos);
     if (gdbg == 11) {
         float dynHit = 0.0;
-        float lit = (L.shadow_params.w > 0.5) ? vsmSunShadowGrassDirectDbg(vWPos, L.spot_params.w, dynHit)
+        float lit = (L.shadow_params.w > 0.5) ? vsmSunShadowGrassDirectDbg(vWPos, abs(vLeaf.w)>0. ? min(L.spot_params.w,.035) : L.spot_params.w, dynHit)
                                               : sunShadow1(vWPos);
         return mix(vec3(mix(0.25, 1.0, lit)), vec3(1.0, 0.0, 0.0), dynHit);
     }

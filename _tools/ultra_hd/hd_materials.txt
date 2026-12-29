@@ -1,0 +1,51 @@
+# stable_name source metres roughness metal height_m dirt wear dust moisture damage bits
+AgedWood wood/wood_plank7#70,60,80,860 .48 .67 0 .0007 .32 .32 .21 .19 .32 31
+PaintedWood wood/wood_paint_iov02 1.4 .56 0 .0017 .27 .48 .20 .14 .44 31
+OldWallpaper wall/wall_wallpaper_01 2 .86 0 .0005 .35 .27 .15 .12 .32 31
+RustedMetal mtl/mtl_rja_iov_01 1 .57 1 .001 .27 .4 .25 .19 .4 31
+Ceramic tile/tile_plitka_qllab#51,51,30,30 .09 .28 0 .00006 .16 .14 .08 .17 .18 31
+Fabric prop/prop_brezent .65 .87 0 .0006 .19 .24 .13 .14 .24 31
+Brick ston/ston_bricks10 2 .84 0 .006 .43 .34 .29 .29 .32 31
+Plaster crete/crete_stuccowall_iov 2 .81 0 .002 .35 .35 .17 .22 .37 31
+Glass prop/prop_muz_avtomat_glass .55 .14 0 .00004 .07 .09 .06 .22 .08 31
+Flame - 1 1 0 0 0 0 0 0 0 0
+Paper - 1 .88 0 0 0 0 0 0 0 0
+FloorPlanks wood/wood_plank7 2 .67 0 .0038 .32 .32 .21 .19 .32 31 native_normal
+GlazedTile tile/tile_plitka_qllab .8 .28 0 .0004 .16 .14 .08 .17 .18 31
+# exact diffuse and legacy tile fallback
+@ worn_boards AgedWood
+@ cordon_hd/porch_floor AgedWood
+@ cordon_hd/porch_panel PaintedWood
+@ cordon_hd/porch_damask OldWallpaper
+@ cordon_hd/porch_zinc RustedMetal
+@ cordon_hd/porch_linen Fabric
+@ cordon_hd/seat Fabric
+@ cordon_hd/mug Ceramic
+@ cordon_hd/pot Ceramic
+@ cordon_hd/oak AgedWood
+@ wood/wood_stolb_iov AgedWood
+@ mtl/mtl_bunkertruba RustedMetal
+@ mtl/mtl_bochka_01 RustedMetal
+@ mtl/mtl_bochka_02 RustedMetal
+@ prop/prop_blind01 Fabric
+@ act/act_ryukzak Fabric
+@ item/item_gazmask1 Fabric
+@ prop/prop_book_list Paper
+@ prop/prop_map Paper
+@ grnd/grnd_leaves Paper
+@ ston/ston_beton_iov_dirt_01 Plaster
+@ tag1 AgedWood
+@ tag2 Fabric
+@ tag3 RustedMetal
+@ tag4 Ceramic
+@ tag5 Ceramic
+@ tag6 Glass
+@ tag7 Flame
+@ tag8 Glass
+@ tag9 AgedWood
+@ tag10 PaintedWood
+@ tag11 OldWallpaper
+@ tag12 Fabric
+@ tag13 RustedMetal
+@ prop/prop_iten4 PaintedWood
+@ hd_pbr/linen Fabric

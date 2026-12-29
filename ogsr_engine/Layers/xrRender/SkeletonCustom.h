@@ -34,6 +34,23 @@ public:
     };
     DEFINE_VECTOR(WMFace, WMFacesVec, WMFacesVecIt);
     WMFacesVec m_Faces; // 16
+    // Vulkan: the corners once and the triangles over them, a dense head is thousands of triangles.
+    struct Corner
+    {
+        Fvector3 vert;
+        Fvector2 uv;
+        float weight[3];
+        float reach; // how much of the mark gets here, 0 = none
+        u16 bone_id[4];
+    };
+    struct Tri
+    {
+        u32 corner[3];
+        bool soft; // r_blood 1: some of its corners are reached
+        bool faced; // r_blood 0 takes a face as a whole: turned to the hit and near it
+    };
+    xr_vector<Corner> m_Corners;
+    xr_vector<Tri> m_Tris;
 public:
     Fsphere m_Bounds{}; // 16		world space
 public:
@@ -41,7 +58,7 @@ public:
     ~CSkeletonWallmark() {}
 
     IC CKinematics* Parent() const { return m_Parent; }
-    IC u32 VCount() { return m_Faces.size() * 3; }
+    IC u32 VCount() { return u32(m_Faces.size() + m_Tris.size()) * 3; }
     IC bool Similar(const ref_shader& sh, const Fvector& cp, const float eps) { return (m_Shader == sh) && m_ContactPoint.similar(cp, eps); }
     IC float TimeStart() { return m_fTimeStart; }
     IC const Fmatrix* XFORM() { return m_XForm; }

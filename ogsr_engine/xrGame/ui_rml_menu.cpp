@@ -1023,6 +1023,10 @@ void build_option(Rml::Element* row)
         return;
     }
 
+    // The same row may have been hidden by the previous selection.
+    if (!need.empty())
+        row->RemoveProperty(Rml::PropertyId::Display);
+
     Rml::Element* slot = nullptr;
     for (int i = 0; i < row->GetNumChildren() && !slot; ++i)
         if (row->GetChild(i)->IsClassSet("ctl"))
@@ -1095,7 +1099,16 @@ void build_option(Rml::Element* row)
                     continue;
                 const size_t bar = item.find('|');
                 const xr_string val = item.substr(0, bar);
-                const xr_string cap = (bar == xr_string::npos) ? val : item.substr(bar + 1);
+                xr_string cap = (bar == xr_string::npos) ? val : item.substr(bar + 1);
+                // A third field is data-need for this one item: "fsr31|FSR 3.1|r_fsr_avail".
+                const size_t flag = cap.find('|');
+                if (flag != xr_string::npos)
+                {
+                    const xr_string itemNeed = cap.substr(flag + 1);
+                    cap.resize(flag);
+                    if (!Console->GetCommand(itemNeed.c_str()) || !Console->GetBool(itemNeed.c_str()))
+                        continue;
+                }
                 if (same_value(cur.c_str(), val.c_str()))
                     selected = int(ctl->items.size());
                 ctl->items.emplace_back(val, cap);
@@ -1644,9 +1657,38 @@ void build_all_options()
     s_pending_opts.clear();
 }
 
+// ⚠The Switch preset shades the world with the R1 twins (r_world_flat 1), and those read the sun CASCADES only, never
+// the VSM atlas -- while turning VSM on switches the cascades off. A shadow tier picked under Switch therefore cost
+// ~1.6 ms and took the live sun shadows away (19-12-2026). Nor is it a restart matter: the preset sets r_world_flat on
+// every start. So such a pick is refused with a box that names the way out, and Switch keeps its own cheap shadows.
+bool flat_world_refuses_vsm(const xr_string& entry, const xr_string& value)
+{
+    int lo = 0, hi = 0;
+    if (Console->GetInteger("r_world_flat", lo, hi) == 0)
+        return false;
+    if (entry == "r_shadows")
+        return 0 != _stricmp(value.c_str(), "Off") && 0 != _stricmp(value.c_str(), "Custom");
+    if (entry == "r_vsm")
+        return atoi(value.c_str()) != 0 || 0 == _stricmp(value.c_str(), "on");
+    return false;
+}
+
 void options_accept()
 {
-    bool vid = false, snd = false;
+    bool vid = false, snd = false, refusedVsm = false;
+    for (auto itRefuse = s_pending_opts.begin(); itRefuse != s_pending_opts.end();)
+    {
+        if (flat_world_refuses_vsm(itRefuse->first, itRefuse->second))
+        {
+            Msg("~ [rml] options: '%s %s' refused -- the Switch world shaders do not read VSM", itRefuse->first.c_str(), itRefuse->second.c_str());
+            itRefuse = s_pending_opts.erase(itRefuse);
+            refusedVsm = true;
+        }
+        else
+            ++itRefuse;
+    }
+    if (refusedVsm)
+        message_box("ui_mm_switch_no_vsm", "", false, MbIcon::Red);
     for (const auto& kv : s_pending_opts)
     {
         string512 cmd;
@@ -2309,13 +2351,26 @@ void do_action(const xr_string& a)
         // whole renderer, `r_shadows` drives the VSM block. Both are console
         // commands taking one token, so one line runs either.
         const xr_string entry = a.substr(11);
+        // The RT preset also flips r_linear_color, which is latched per process:
+        // that one entry does need a restart, so say so only when it moved.
+        int lo = 0, hi = 0;
+        const int linearBefore = Console->GetInteger("r_linear_color", lo, hi);
         auto it = s_pending_opts.find(entry);
+        bool refusedVsm = false;
         if (it != s_pending_opts.end())
         {
-            Console->Execute((entry + " " + it->second).c_str());
+            refusedVsm = flat_world_refuses_vsm(entry, it->second);
+            if (refusedVsm)
+                Msg("~ [rml] options: '%s %s' refused -- the Switch world shaders do not read VSM", entry.c_str(), it->second.c_str());
+            else
+                Console->Execute((entry + " " + it->second).c_str());
             s_pending_opts.erase(it);
         }
-        build_all_options();
+        build_all_options();   // also puts a refused row back on what the console really holds
+        if (refusedVsm)
+            message_box("ui_mm_switch_no_vsm", "", false, MbIcon::Red);
+        if (Console->GetInteger("r_linear_color", lo, hi) != linearBefore)
+            message_box("ui_mm_need_restart", "", false, MbIcon::Red);
         // ⚠The old dialog put a "needs a restart" box up here and the box was
         // telling the truth about the DX presets: they set shadow-map sizes and
         // tessellation, which the device is built around. The Vulkan presets

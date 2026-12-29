@@ -87,8 +87,9 @@ void main()
     uv.y    = 1.0 - uv.y;
     const bool inMap = (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && n.z > 0.0 && n.z < 1.0);
     float topZ = 1.0;
-    // Outside the ground map there is nothing to compare against: keep the
-    // water rather than punching a hole in the field.
+    // Only the temporary pool mask may assume water outside the cached ground map.
+    // The level map accumulates with MAX and cannot undo an unchecked height.
+    if (!inMap && pc.tile.w > 0.5) discard;
     if (inMap) {
         topZ = textureLod(uGround, uv, 0.0).r;
         // Bigger depth = lower, so `topZ < n.z` means that surface is ABOVE the

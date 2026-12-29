@@ -53,6 +53,7 @@ public:
 
     // tessellationShader device feature (world heightmap tessellation, R4 TESS_HM)
     bool m_bTessellationSupported = false;
+    bool m_bDualSourceBlend = false;   // blood dims each colour of what is under it by its own factor
     // Exact samples-passed in occlusion queries (VK_QUERY_CONTROL_PRECISE_BIT).
     // Diagnostics only — the tree ledger's fill counter and r_fsinv_split.
     bool m_bOcclusionQueryPrecise = false;

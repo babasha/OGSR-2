@@ -9,6 +9,7 @@
 // forward pass already wrote.
 
 layout(location = 0) in vec3  aPos;
+#include "detail_leaf.glsl"
 layout(location = 1) in vec2  aUV;
 layout(location = 2) in float aHeight;
 layout(location = 3) in vec4  aInstRow0;
@@ -45,14 +46,14 @@ void main()
         vec3(aInstRow0.w, aInstRow1.w, aInstRow2.w));
     vec3 base = inst * vec4(aPos, 1.0);   // world position BEFORE wind (wind sample point)
 
-    vec3 curWorld = grassPose(base, aHeight, aPos.y * aInstRow1.y, pc.wind_params, pc.wsetup_grass,
+    vec3 curWorld = grassPose(base, aHeight, (isLeaf(aUV) ? .38 : 1.) * aPos.y * aInstRow1.y, pc.wind_params, pc.wsetup_grass,
                               pc.wind_anim, pc.wind_params.w, 0);
-    vec3 prevWorld = grassPose(base, aHeight, aPos.y * aInstRow1.y, pc.wind_params_prev, pc.wsetup_grass,
+    vec3 prevWorld = grassPose(base, aHeight, (isLeaf(aUV) ? .38 : 1.) * aPos.y * aInstRow1.y, pc.wind_params_prev, pc.wsetup_grass,
                                pc.wind_anim_prev, pc.wind_params.w, 1);
     vWPos = curWorld;
     vCutout = pc.jitter.zw;
     vCurClip    = pc.curVP  * vec4(curWorld,  1.0);   // unjittered → clean MV
     vPrevClip   = pc.prevVP * vec4(prevWorld, 1.0);
     gl_Position = foliageRasterVP(pc.curVP, pc.jitter.xy) * vec4(curWorld, 1.0);
-    vUV         = aUV;
+    vUV         = leafUV(aUV);
 }

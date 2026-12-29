@@ -15,6 +15,8 @@
 
 #pragma once
 #include "vk_core.h"
+#include <atomic>
+#include <functional>
 #include "vk_authorship.h"   // build-identity tokens folded into the key hash below
 
 namespace VK {
@@ -80,9 +82,29 @@ bool PrewarmWeatherVariants(u32 budget);
 // queue is dry there is nothing left for them to warm.
 bool PrewarmPending();
 
-// Move the pipelines the prewarm worker finished into the live cache. Render
-// thread only, once a frame -- Get() reads the map this writes.
-void PrewarmDrain();
+// Pipeline builds on worker threads (r_prewarm_async 1; the rules are at BuiltOrQueue).
+// The job builds the pipeline and stores it under its owner's lock.
+void QueueBuild(std::function<void()> job);
+// The same for one owner's own set, or at once with r_prewarm_async 0. `busy` stays true until the job
+// has run or StopBuilds() has dropped it; the owner reads what the job wrote, or asks again, only after that.
+void RequestBuild(std::atomic<bool>& busy, std::function<void()> job);
+// What to draw with when the variant for `mask` is not built yet; `gated` = the bits
+// the shader also tests at run time. `find` returns a built variant (null = none),
+// `queue` starts one, `build` makes one here. All run under the owner's lock.
+VkPipeline BuiltOrQueue(u8 mask, u8 gated, const std::function<VkPipeline(u8)>& find,
+                        const std::function<void(u8)>& queue, const std::function<VkPipeline(u8)>& build);
+// The world pass is about to gain (`guides`) or lose the Ray Reconstruction attachments,
+// and every pipeline exists per attachment list. Queues the other twin of each colour
+// pipeline built so far, for the current frame mask; true = nothing left to wait for.
+bool PrepareGuides(bool guides);
+// Is the frame hidden by the load screen? Then a Get may return null: skip the draw.
+bool LoadScreen();
+// End of the world pass: behind the load screen, wait for everything queued.
+void WaitLoadBuilds();
+// Drop the queue and join the workers. Call before freeing what a job uses.
+void StopBuilds();
+// Number of StopBuilds calls so far: an owner that tracks its own queued keys forgets them when it changes.
+u32 BuildStops();
 
 struct Key
 {
@@ -143,6 +165,11 @@ struct Key
     // r_world_bindless (10-09): the GPU world's material-agnostic groups -- the *_bl twin of vs/fs (world_bindless.glsl),
     // laid out on GetLayoutBindless() (set 0 = the bindless material set). vs/fs stay the BASE modules in the key.
     bool            bindless     = false;
+    // Drop back faces (StaticOneSided). The depth and normal prepass must agree.
+    bool            oneSided     = false;
+    // Window glass (WorldMaterial::isGlass, always with wmark): the world_*_glass twin of fs. Its own module keeps
+    // the glass code out of every opaque world pipeline and tests depth early, so panes behind walls are not shaded.
+    bool            glass        = false;
 
     bool operator==(const Key& o) const noexcept
     {
@@ -152,7 +179,7 @@ struct Key
             && specMask == o.specMask
             && instanced == o.instanced && atEqual == o.atEqual
             && noZWrite == o.noZWrite && rrGuides == o.rrGuides
-            && bindless == o.bindless;
+            && bindless == o.bindless && oneSided == o.oneSided && glass == o.glass;
     }
 };
 
@@ -163,7 +190,7 @@ void Destroy();
 
 // Lazy-creates the VkPipeline for `key` if absent, returns the cached handle.
 // Returns VK_NULL_HANDLE on failure (logged).
-VkPipeline Get(const Key& key);
+VkPipeline Get(const Key& key, bool allowGuides = true);
 
 // Shared by all draws — same push range, no descriptor sets.
 VkPipelineLayout GetLayout();
@@ -199,6 +226,11 @@ VkShaderModule WorldVlitFS();
 // are absent, in which case the host scene stays on the CPU RenderQueue.
 VkShaderModule WorldLmapInstVS();
 VkShaderModule WorldVlitInstVS();
+VkShaderModule HDVS();
+VkShaderModule HDFS();
+VkPipeline HDDepth(bool mv);
+VkPipeline HDNormal();
+VkPipeline HDCutout(bool normal, bool mv, bool bindless);
 VkShaderModule WorldLmapFadeVS();
 VkShaderModule WorldLmapFadeFS();
 VkShaderModule WorldVlitFadeVS();
@@ -243,10 +275,17 @@ VkPipeline       GetTerrainDepthPipeline(bool mv = false);
 // prepass: these same pipelines are the sun shadow casters, whose scopes have no
 // colour attachment.
 VkPipelineLayout GetDepthLayout();
-VkPipeline       GetDepthPipeline(u32 stride, bool mv = false);
+// True for solid level geometry on screen: it shows its front faces only, as in the
+// original renderer. Its winding is uniform (clockwise on screen), and a level hides
+// helper sheets behind that rule: the white box around the Bar cellar showed through
+// the stairs. Cutouts, decals, glow, glass, water,
+// terrain and HD models stay two-sided. Shadow maps
+// and the ray scene keep every face, or light would leak through single-sheet walls.
+bool             StaticOneSided(const WorldMaterial* mat);
+VkPipeline       GetDepthPipeline(u32 stride, bool mv = false, bool oneSided = false);
 // Solid depth + crossfade dither FS (cluster-LOD transitions) — same layout/state
 // as GetDepthPipeline; vk_world_gpu::DrawDepth swaps to it when r_cluster_fade > 0.
-VkPipeline       GetDepthFadePipeline(u32 stride, bool mv = false);
+VkPipeline       GetDepthFadePipeline(u32 stride, bool mv = false, bool oneSided = false);
 
 // Alpha-tested shadow caster variant (bushes, grates): VS passes the base UV,
 // FS samples the material diffuse (set 0 = WorldMaterial set) and discards
@@ -266,11 +305,11 @@ VkPipeline       GetDepthATPipeline(u32 stride, u32 tcOffset, bool mv = false);
 // the dynamic-prop model rows (.w = uvScale), misc.x = alphaRef, misc.y = "the
 // rows are real". VK_NULL_HANDLE when world_normal*.spv are missing.
 VkPipelineLayout GetNormalLayout();
-VkPipeline       GetNormalPipeline(u32 stride);
+VkPipeline       GetNormalPipeline(u32 stride, bool oneSided = false);
 bool             HasNormalLightmap(const WorldMaterial* mat, u32 stride, u32 tcOffset);
 VkPipelineLayout GetNormalATLayout();
 VkPipelineLayout GetNormalBindlessLayout();
-VkPipeline       GetNormalATPipeline(u32 stride, u32 tcOffset, bool bindless = false);
+VkPipeline       GetNormalATPipeline(u32 stride, u32 tcOffset, bool bindless = false, bool oneSided = false);
 
 // Push block of both statics-normal pipelines (mirrors world_normal.vert).
 struct NormalPush
@@ -307,6 +346,8 @@ struct hash<VK::PipelineCache::Key>
         h ^= std::hash<bool>{}(k.noZWrite)            + 0x517cc1b7 + (h << 6) + (h >> 2);
         h ^= std::hash<bool>{}(k.rrGuides)            + 0x27d4eb2f + (h << 6) + (h >> 2);
         h ^= std::hash<bool>{}(k.bindless)            + 0x85ebca6b + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>{}(k.oneSided)            + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>{}(k.glass)               + 0x9e3779b9 + (h << 6) + (h >> 2);
         return h;
     }
 };

@@ -78,18 +78,19 @@ float       Strength();        // ao_params.z for the Lighting UBO (0 disables i
 
 // Independent indirect light (MRT target 1), null when SSIL is disabled.
 VkImageView GetILResultView();
+VkExtent2D  GetILExtent();
+// Alpha = RTAO visibility past moving objects, null without RTAO.
+VkImageView GetMovingAOView();
 
 // Capture THIS frame's lit scene (half-res, linear HDR) into the history buffer
-// the NEXT frame samples for IL. Blits `srcImage` (the composited HDR
-// scene, SHADER_READ) down to the half-res prev-colour target. Called from the
-// tonemap pass after the scene is complete. No-op when nothing wants the history.
-void CapturePrevColor(VkCommandBuffer cmd, VkImage srcImage, VkExtent2D srcExtent);
+// the NEXT frame samples for IL. Gather takes the opaque attachment after
+// sky, SSIL takes the composited shader-readable scene at tonemap.
+void CapturePrevColor(VkCommandBuffer cmd, VkImage srcImage, VkExtent2D srcExtent, bool opaque = false);
 
 // The history buffer itself — SSIL is no longer its only reader. The final
 // gather uses it as a SCREEN-SPACE RADIANCE CACHE: a hit that was on screen last
 // frame reads the lit pixel instead of interpolating the probe lattice. Null
-// until EnsureTargets; SHADER_READ_ONLY (cleared black before the first capture,
-// so it is always safe to sample even if nothing has been captured yet).
+// until the first clear or full capture puts the image in SHADER_READ_ONLY.
 VkImageView GetPrevColorView();
 
 // NPC normal G-buffer (full-res RGBA8). The skinned normal pass renders into it

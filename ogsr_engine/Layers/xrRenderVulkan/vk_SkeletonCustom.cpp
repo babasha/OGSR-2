@@ -29,6 +29,8 @@
 // Patched copy of xrRender/SkeletonCustom.cpp — only the CSkeletonX-child
 // handling is adapted for the vkFVisual-based vkSkeletonX_* leaves (see the .inl
 // header). Everything else is OGSR's own bone/animation logic verbatim.
+namespace VK { namespace Wallmarks { float Soak(u16 material, float unknown); } }   // vk_wallmarks.h
+extern int ps_r_blood;
 #include "../../xrCore/load_prof.h"   // per-spawn breakdown (kin.*)
 #include "../../xrCore/pinned_worker.h"   // r_wm_async: blood decals on core 2
 #include "vk_SkeletonCustom_shared.inl"
@@ -59,6 +61,8 @@ namespace {
     // rewrites while this frame is still being recorded. The record side only copies the prepared vertices.
     struct SkelWMSlot {
         xr_vector<intrusive_ptr<CSkeletonWallmark>> marks;
+        struct Place { float sky, soak, age; };
+        xr_vector<Place>    places;     // for each mark: the sky the body sees, how much the place drinks, seconds since the hit
         xr_vector<FVF::LIT> verts;      // all marks back to back
         xr_vector<u32>      first;      // first vertex of mark i in verts
     };
@@ -130,17 +134,32 @@ void CRender::append_SkeletonWallmark(const intrusive_ptr<CSkeletonWallmark>& wm
 // Per-visual wallmark tick — called from CRender::add_Visual for every visible
 // dynamic visual (CalculateWallmarks self-guards per frame; ages TTL and
 // appends visible marks via append_SkeletonWallmark above).
-void VK_SkelWM_Calculate(IRenderVisual* V, bool hud)
+void VK_SkelWM_Calculate(IRenderVisual* V, bool hud, float hemi)
 {
     if (CKinematics* K = smart_cast<CKinematics*>(V))
         K->CalculateWallmarks(hud);
+    SkelWMSlot& s = SWM();
+    for (u32 i = (u32)s.places.size(); i < s.marks.size(); ++i)
+    {
+        CSkeletonWallmark& wm = *s.marks[i];
+        float soak = 1.f;
+        if (wm.Parent() && !wm.m_Corners.empty())
+        {
+            // A living body is one material from head to foot: skin is the head and the hands, the rest is dressed.
+            const u16 bone = wm.m_Corners.front().bone_id[0];
+            const char* name = wm.Parent()->LL_BoneName(bone);
+            const bool skin = name && (strstr(name, "head") || strstr(name, "jaw") || strstr(name, "hand") || strstr(name, "finger"));
+            soak = VK::Wallmarks::Soak(wm.Parent()->LL_GetData(bone).game_mtl_idx, skin ? 0.75f : 1.f);
+        }
+        s.places.push_back({ hemi, soak, Device.fTimeGlobal - wm.TimeStart() });
+    }
 }
 
 // Extract side: a new frame starts with no marks in its slot (a frame whose record never ran must not leave them).
 void VK_SkelWM_BeginExtract()
 {
     SkelWMSlot& s = SWM();
-    s.marks.clear(); s.verts.clear(); s.first.clear();
+    s.marks.clear(); s.places.clear(); s.verts.clear(); s.first.clear();
 }
 
 // PREPARE phase (main thread, after Skin/bones): skin every queued mark against the pose of THIS frame into the slot.
@@ -157,10 +176,9 @@ void VK_SkelWM_Prepare()
     {
         s.first.push_back(u32(cursor - s.verts.data()));
         if (wm->Parent())
-            wm->Parent()->RenderWallmark(wm, cursor);   // advances cursor by VCount
-        else
-            cursor += wm->VCount();
+            wm->Parent()->RenderWallmark(wm, cursor);   // at most VCount: only what faces the eye
     }
+    s.first.push_back(u32(cursor - s.verts.data()));   // the end of the last one
 }
 
 // Render side (vk_wallmarks.cpp): reads the slot of the frame being recorded; everything is already built.
@@ -174,12 +192,15 @@ const char* VK_SkelWM_Texture(u32 i)
     s_skelWMLock.Leave();
     return r;
 }
-u32 VK_SkelWM_VCount(u32 i) { return SWM().marks[i]->VCount(); }
+u32 VK_SkelWM_VCount(u32 i) { const SkelWMSlot& s = SWM(); return i + 1 < s.first.size() ? s.first[i + 1] - s.first[i] : 0; }
+float VK_SkelWM_Sky(u32 i)      { return i < SWM().places.size() ? SWM().places[i].sky : 1.f; }
+float VK_SkelWM_Age(u32 i)      { return i < SWM().places.size() ? SWM().places[i].age : 1e3f; }
+float VK_SkelWM_Soak(u32 i)     { return i < SWM().places.size() ? SWM().places[i].soak : 1.f; }
 void VK_SkelWM_Fill(u32 i, FVF::LIT*& V)
 {
     SkelWMSlot& s = SWM();
-    const u32 vc = s.marks[i]->VCount();
-    if (i < s.first.size() && s.first[i] + vc <= s.verts.size())
+    const u32 vc = VK_SkelWM_VCount(i);
+    if (vc)
         std::memcpy(V, s.verts.data() + s.first[i], size_t(vc) * sizeof(FVF::LIT));
     V += vc;
 }
@@ -187,7 +208,7 @@ void VK_SkelWM_EndFrame()
 {
     SkelWMSlot& s = SWM();   // this role's slot: the record side clears the frame it recorded
     s_skelWMLock.Enter();
-    s.marks.clear(); s.verts.clear(); s.first.clear();
+    s.marks.clear(); s.places.clear(); s.verts.clear(); s.first.clear();
     s_skelWMLock.Leave();
 }
 
@@ -198,3 +219,19 @@ void VK_SkelWM_EndFrame()
 // vk_Visual.cpp. CKinematics derives FHierrarhyVisual : vkRender_Visual, so the
 // upcast is valid.
 vkRender_Visual* vkCreateKinematics() { return xr_new<CKinematics>(); }
+
+// Centre of the glowing glass of a skeletal fixture, in its bind pose. False when
+// the model draws no such part (an oil lamp is lit by its particles).
+bool VK_BulbCenter(IRenderVisual* visual, Fvector& centre)
+{
+    auto* K = dynamic_cast<CKinematics*>(visual);
+    if (!K) return false;
+    float area = 0.f;
+    for (auto* child : K->children)
+    {
+        if (child->bulbArea <= area || child->m_SynthBeams.count) continue;
+        area = child->bulbArea;
+        centre = child->bulbCenter;
+    }
+    return area > 0.f;
+}

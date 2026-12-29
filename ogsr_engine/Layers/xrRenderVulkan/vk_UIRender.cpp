@@ -46,6 +46,14 @@ bool UIDumpThisFrame()
     return s_dumpFrame && Device.dwFrame == s_dumpFrame;
 }
 
+void ReportUIOverflow(const char* buffer)
+{
+    static u32 warnedFrame = ~0u;
+    if (warnedFrame == Device.dwFrame) return;
+    warnedFrame = Device.dwFrame;
+    Msg("![VK-UI] %s slot full, dropping UI work", buffer);
+}
+
 // A texture the caller handed us as pixels. See the note on DynTextureCreate in
 // Include/xrRender/UIRender.h: an atlas a font engine just rasterised has no
 // file behind it, so the name-based shader path cannot carry it.
@@ -181,7 +189,7 @@ public:
             else      Msg("[VK-UI dump] f%u scissor reset", Device.dwFrame);
         }
         VulkanUI::UISlot& q = VulkanUI::UI();   // main thread: the slot of the frame being extracted
-        if (q.count >= VulkanUI::MAX_DEFERRED_CMDS) { ++VulkanUI::s_FrameStats.droppedCmds; return; }
+        if (q.count >= VulkanUI::MAX_DEFERRED_CMDS) return ReportUIOverflow("command");
         auto& dcmd = q.cmds[q.count++];
         if (rect) {
             dcmd.type = VulkanUI::DeferredUICmd::Scissor;
@@ -209,27 +217,21 @@ public:
     {
         m_PrimitiveType = primType;
         m_PointType     = pointType;
-        m_MaxVerts      = maxVerts;
+        m_MaxVerts      = 0;
         m_VertCount     = 0;
 
         if (!VulkanUI::s_pMappedVB || VulkanUI::UI().dead) { m_pWriteTL = nullptr; m_pWriteLIT = nullptr; return; }
 
         const u32 vertexSize    = (pointType == pttTL) ? sizeof(FVF::TL) : sizeof(FVF::LIT);
-        const u32 requiredBytes = maxVerts * vertexSize;
-
         VulkanUI::UISlot& q = VulkanUI::UI();
-        if (q.vertexOffset + requiredBytes > VulkanUI::VERTEX_BUFFER_SIZE) {
-            // CORRUPTING wrap — the GPU hasn't yet consumed pending draws,
-            // resetting offset overwrites their vertex data. Bumping
-            // VERTEX_BUFFER_SIZE is the right fix; log so we know if we hit it.
-            static u32 lastWarnFrame = 0;
-            if (Device.dwFrame > lastWarnFrame + 60) {
-                Msg("![VK-UI] vertex buffer wrap mid-frame (size=%u, need=%u) — UI corruption likely",
-                    (u32)VulkanUI::VERTEX_BUFFER_SIZE, requiredBytes);
-                lastWarnFrame = Device.dwFrame;
-            }
-            q.vertexOffset = 0;
-            ++VulkanUI::s_FrameStats.bufferWraps;
+        // Some callers only estimate the count. Bound the actual writes.
+        m_MaxVerts = u32((VulkanUI::VERTEX_BUFFER_SIZE - q.vertexOffset) / vertexSize);
+        (void)maxVerts;
+        if (q.count >= VulkanUI::MAX_DEFERRED_CMDS) {
+            m_pWriteTL = nullptr;
+            m_pWriteLIT = nullptr;
+            m_MaxVerts = 0;
+            return ReportUIOverflow("command");
         }
 
         // Writes land in THIS frame-slot's ring region (s_VBBase) — see
@@ -246,6 +248,15 @@ public:
 
     void PushPoint(float x, float y, float z, u32 C, float u, float v) override
     {
+        if (m_VertCount >= m_MaxVerts) {
+            if (m_pWriteTL || m_pWriteLIT) {
+                ReportUIOverflow("vertex");
+                m_pWriteTL = nullptr;
+                m_pWriteLIT = nullptr;
+                m_VertCount = 0;
+            }
+            return;
+        }
         if (m_PointType == pttTL) {
             if (m_pWriteTL) { m_pWriteTL->set(x, y, z, 1.0f, C, u, v); ++m_pWriteTL; ++m_VertCount; }
         } else if (m_PointType == pttLIT) {
@@ -289,8 +300,7 @@ public:
             dcmd.vertexCount        = vertCount;
             dcmd.textureSet         = m_CurrentTextureSet;
             dcmd.pipeline           = pipe;
-        } else { ++VulkanUI::s_FrameStats.droppedCmds; }
-        VulkanUI::s_FrameStats.totalVerts += vertCount;
+        } else ReportUIOverflow("command");
         q.vertexOffset += vertCount * vertexSize;
         m_pWriteTL = nullptr; m_pWriteLIT = nullptr; m_VertCount = 0;
     }

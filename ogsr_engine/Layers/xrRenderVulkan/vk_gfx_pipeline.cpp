@@ -283,11 +283,12 @@ VkPipeline GfxPipelineBuilder::Build(const char* tagFmt, ...)
     // Applied here rather than at every call site: r_pipe_stats is a whole-renderer
     // question ("what did the driver compile everything into"), and the bit does
     // nothing at all unless that cvar was on before this pipeline was built.
-    pi.flags               = m_flags | PipeStats::CreateFlags();
+    pi.flags               = m_flags | (m_fixedStats ? 0u : PipeStats::CreateFlags());
     pi.stageCount          = m_nStages;
     pi.pStages             = stages;
-    pi.pVertexInputState   = &vi;
-    pi.pInputAssemblyState = &ia;
+    const bool mesh=stages[0].stage==VK_SHADER_STAGE_MESH_BIT_EXT;
+    pi.pVertexInputState   = mesh ? nullptr : &vi;
+    pi.pInputAssemblyState = mesh ? nullptr : &ia;
     pi.pTessellationState  = m_tess ? &ts : nullptr;
     pi.pViewportState      = &vp;
     pi.pRasterizationState = &rs;

@@ -83,5 +83,6 @@ u32         GetMaxMip();            // highest roughness mip index (= mip count 
 VkBuffer    GetSHBuffer();          // null until the first projection has run
 bool        SHReady();
 bool        ReadSHMirror(float out[36]);   // the 9 SH9 coefficients (vec4 each) once a mirrored copy has completed
+bool        ReadSHMeter(float out[36]);    // same, on every platform, for the exposure meter only: no shading reads it
 
 }}  // namespace VK::IBL

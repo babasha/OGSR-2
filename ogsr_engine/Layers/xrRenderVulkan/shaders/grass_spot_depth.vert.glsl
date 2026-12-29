@@ -12,6 +12,7 @@
 // a beam-lit swaying blade must carry its cutout with it, unlike the VSM sun
 // casters where a static contact shadow is enough. See vk_pass_shadow.cpp.
 layout(location = 0) in vec3  aPos;        // binding 0: grass mesh vertex (pos @0)
+#include "detail_leaf.glsl"
 layout(location = 1) in vec2  aUV;         // binding 0: uv @12 (alpha-test cutout)
 layout(location = 2) in float aHeight;     // binding 0: height @20 (wind stiffness)
 layout(location = 3) in vec4  aInstRow0;   // binding 1: instance transform rows
@@ -28,11 +29,12 @@ layout(push_constant) uniform PC {
     vec4 wind_anim;      // Environment.wind_anim drift (xyz) + w = minWindSpeed
 } pc;
 
-#include "ssfx_wind.glsl"   // s_waves @ set 0 binding 1 (the detail manager's per-type set)
+#define ENV_SET 1             // the actor positions grass bends around
+#include "detail_pose.glsl"   // s_waves @ set 0 binding 1 (the detail manager's per-type set)
 
 void main()
 {
-    vUV = aUV;
+    vUV = leafUV(aUV);
     // Whole-instance cull: a tuft farther than range+2 m from the light can't
     // shadow anything it lights — park it outside the clip volume.
     vec3 base = vec3(aInstRow0.w, aInstRow1.w, aInstRow2.w);
@@ -44,9 +46,9 @@ void main()
     }
     mat4x3 m = mat4x3(aInstRow0.xyz, aInstRow1.xyz, aInstRow2.xyz, base);
     vec3 worldPos = m * vec4(aPos, 1.0);
-    // Same SSFX wind the colour pass applies (detail.vert) so the cast cutout
-    // tracks the visible blade; wind_params.w = per-type DO_NO_WAVING scale.
-    WindSetup W = ssfx_wind_setup(pc.wind_params, pc.wsetup_grass, pc.wind_anim.w);
-    worldPos   += ssfx_wind_grass(worldPos, aHeight, aPos.y * aInstRow1.y, W, pc.wind_anim.xy) * pc.wind_params.w;
+    // The colour pass's own pose (detail.vert): wind and the bend around actors,
+    // so the cast cutout stays with the drawn blade; wind_params.w = per-type DO_NO_WAVING scale.
+    worldPos = grassPose(worldPos, aHeight, (isLeaf(aUV) ? .38 : 1.) * aPos.y * aInstRow1.y, pc.wind_params, pc.wsetup_grass,
+                         pc.wind_anim, pc.wind_params.w, 0);
     gl_Position = pc.vp * vec4(worldPos, 1.0);
 }

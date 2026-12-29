@@ -45,7 +45,7 @@ layout(set = 0, binding = 0, std430) readonly buffer MetaBuf { TreeMeta meta[]; 
 
 // Three vec4 per tree, laid out so the vertex shader reads exactly what it needs:
 //   [3i+0] rgb = field at the crown BOTTOM, w = field weight k
-//   [3i+1] rgb = field at the crown TOP,    w = unused (kept for alignment)
+//   [3i+1] rgb = field at the crown TOP,    w = field weight k
 //   [3i+2] x = bottom world Y, y = 1/(top-bottom), zw = unused
 // The mapping constants travel WITH the answer rather than being recomputed in the
 // vertex shader from the metadata: the VS does not bind the metadata buffer, and
@@ -92,7 +92,7 @@ void main()
     const vec4 fLo = ddgiFieldWeighted(lo, up, normalize(L.eye_pos.xyz - lo));
     const vec4 fHi = ddgiFieldWeighted(hi, up, normalize(L.eye_pos.xyz - hi));
 
-    gi[3u * i + 0u] = vec4(fLo.rgb, fLo.w);
-    gi[3u * i + 1u] = vec4(fHi.rgb, 0.0);
+    gi[3u * i + 0u] = fLo;
+    gi[3u * i + 1u] = fHi;
     gi[3u * i + 2u] = vec4(lo.y, 1.0 / max(2.0 * hy, 1e-3), 0.0, 0.0);
 }

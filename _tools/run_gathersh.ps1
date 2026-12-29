@@ -17,8 +17,8 @@
 # ASCII only (the .ps1 encoding trap).
 param([string]$Tag = "GSH", [string]$Level = "pripyat_full", [int]$Play = 180,
       [int]$Validate = 1, [string]$Shots = "240,360,480,600,720,840,960,1080",
-      [string]$Cmds = "time_factor 0.001|r_gather_sh 0|r_gather_sh 1|r_shade_debug 11|r_gather_sh 0|r_gather_sh 1|r_gather_debug 5|r_gather_debug 4",
-      [string]$Pre = "r_profiler 2;r_gi 2;r_gather_sh 1", [string]$OutDir = "")
+      [string]$Cmds = "time_factor 0.001|r_gather_sh_k 0|r_gather_sh_k 1|r_shade_debug 11|r_gather_sh_k 0|r_gather_sh_k 1|r_gather_debug 5|r_gather_debug 4",
+      [string]$Pre = "r_profiler 2;r_gi 3;r_gather_sh 1;r_gather_rays 3", [string]$OutDir = "")
 
 $game = "D:\OGSR Gunslinger Addon"
 $logs = "$game\_appdata_\logs"

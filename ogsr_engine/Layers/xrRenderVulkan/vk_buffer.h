@@ -161,4 +161,12 @@ private:
     VmaMemoryUsage     m_MemUsage = VMA_MEMORY_USAGE_AUTO;  // Memory usage
 };
 
+// Grow-only (re)create for the ray tracing buffers: a buffer already big enough is
+// kept. Adds SHADER_DEVICE_ADDRESS to `usage`; `gpuOnly` picks device memory, else
+// host-visible. False on allocation failure.
+bool EnsureBuffer(CVulkanBuffer& b, VkDeviceSize need, VkBufferUsageFlags usage, bool gpuOnly);
+
+// memcpy + flush into a host-visible buffer. False = it could not be mapped.
+bool WriteHost(CVulkanBuffer& b, const void* src, size_t bytes);
+
 } // namespace VK

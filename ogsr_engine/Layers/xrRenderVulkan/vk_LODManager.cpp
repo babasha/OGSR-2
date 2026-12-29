@@ -9,6 +9,7 @@
 // See vk_LODManager.h. v1: nearest-facet billboard, distance-gated.
 
 #include "stdafx.h"
+extern float ps_r_tree_dist;
 extern float ps_r_tree_mesh_dist;   // r_tree_mesh_dist (vk_console_min.cpp) -- global, so declared outside the VK namespaces (after the PCH include: MSVC /Yu drops anything above it)
 #include "vk_env_snapshot.h"
 #include "vk_render_view.h"
@@ -33,8 +34,6 @@ extern float ps_r_tree_mesh_dist;   // r_tree_mesh_dist (vk_console_min.cpp) -- 
 #include "vk_env_light.h"         // 10-10: the env set (set 2) -- the imposter fog fades into the sky (nx_fog.glsl)
 #include "HW_Vulkan.h"
 #include "CRender_Vulkan.h"
-#include "../../xr_3da/IGame_Persistent.h" // ES()
-#include "../../xr_3da/Environment.h"      // CEnvDescriptorMixer (sun_color/hemi_color)
 
 // kImposterMinDist moved to vk_LODManager.h — CTreeManager's r_tree_dist cut has
 // to floor itself at the same value (drop the mesh only where the billboard is
@@ -44,13 +43,12 @@ extern float ps_r_tree_mesh_dist;   // r_tree_mesh_dist (vk_console_min.cpp) -- 
 extern int ps_r_lods_gpu;
 extern int ps_r_tree_lod_size;   // nfs21 r_tree_lod_size (vk_console_min.cpp)
 extern float ps_r_tree_lod_band;  // nfs23
-extern float ps_r_fog_dist;       // r_fog_dist — forward distance-fog range scale (0 = off)
 
 extern int ps_r_hzb_cull, ps_r_tree_hzb, ps_r_hzb_prepass;   // vk_console_min.cpp
 
 namespace VK
 {
-float ImposterMinDist() { return ps_r_tree_mesh_dist; }   // see vk_LODManager.h
+float ImposterMinDist() { return _max(ps_r_tree_mesh_dist, ps_r_tree_dist); }   // where the mesh ends; r_tree_dist 0: no end, r_tree_mesh_dist alone
 float g_TreeLodRref = 0.f;
 bool TreeLodSizeOn() { return ps_r_tree_lod_size != 0 && g_TreeLodRref > 0.f; }
 float TreeLodBand() { return TreeLodSizeOn() ? _max(ps_r_tree_lod_band, 1.f) : 1.f; }
@@ -73,33 +71,27 @@ struct LodPush
     Fvector4 eye_pos;
 };
 
-// Env tint for the pre-lit imposter atlas: clamp(hemi + sun*0.5, 0, 1). ≈1 at
-// midday (atlas unchanged), warm & dim at sunset, dark at night — tracks the
-// near trees without knowing the atlas bake's weather. Neutral fallback if env down.
 static void FillLodPush(LodPush& lp, const VK::FrameContext& ctx)
 {
     lp.mvp = *ctx.viewProj;
-    lp.tint.set(0.9f, 0.9f, 0.9f, 0.0f);
-    lp.fog_params.set(0.f, 1e6f, 1e6f, 0.f);   // no fog until env is up
-    if (g_pGamePersistent) {
-        if (auto* E = ES().CurrentEnv) {
-            lp.tint.x = clampr(E->hemi_color.x + E->sun_color.x * 0.5f, 0.0f, 1.0f);
-            lp.tint.y = clampr(E->hemi_color.y + E->sun_color.y * 0.5f, 0.0f, 1.0f);
-            lp.tint.z = clampr(E->hemi_color.z + E->sun_color.z * 0.5f, 0.0f, 1.0f);
-            // Distance fog (R4) — same params the world shaders use (vk_env_light):
-            // scaled by r_fog_dist, 0 = off. The raw weather range fogged the
-            // billboards alone wherever the world had no fog (Switch preset r_fog_dist 0).
-            const float fogScale = ps_r_fog_dist;
-            const float fn = E->fog_near * fogScale, ff = E->fog_far * fogScale;
-            const float r  = (fogScale > 0.f && ff > fn + 1e-3f) ? 1.f / (ff - fn) : 0.f;
-            if (r > 0.f) lp.fog_params.set(-fn * r, fn, ff, r);   // else keep the "no fog" defaults above
-            lp.fog_color.set(E->fog_color.x, E->fog_color.y, E->fog_color.z, 0.f);
-        }
-    }
-    lp.eye_pos.set(RV().vCameraPosition.x, RV().vCameraPosition.y, RV().vCameraPosition.z, VK::ImposterMinDist());
     // nfs23: the billboard fades in across the R1 band [D_A, D_A*band], D_A = base * k(group sphere)
-    lp.tint.w      = VK::TreeLodSizeOn() ? VK::TreeLodBand() : 0.f;
-    lp.fog_color.w = VK::TreeLodSizeOn() ? VK::g_TreeLodRref : 0.f;
+    const bool sized = VK::TreeLodSizeOn();
+    lp.tint.set(0.f, 0.f, 0.f, sized ? VK::TreeLodBand() : 0.f);
+    lp.fog_color.set(0.f, 0.f, 0.f, sized ? VK::g_TreeLodRref : 0.f);
+    lp.fog_params.set(0.f, 0.f, 0.f, 0.f);   // free: the fog is the one of the trees, L.fog_*
+    lp.eye_pos.set(RV().vCameraPosition.x, RV().vCameraPosition.y, RV().vCameraPosition.z, VK::ImposterMinDist());
+}
+
+// How open to the sky the trees of a group are: the mean of what tree.vert takes from each of them.
+static float Openness(const vkFLOD& lod)
+{
+    float sum = 0.f, n = 0.f;
+    for (const vkRender_Visual* v : lod.children) {
+        if (!v || (v->Type != MT_TREE_ST && v->Type != MT_TREE_PM)) continue;
+        const auto* t = static_cast<const vkFTreeVisual*>(v);
+        sum += clampr(t->c_scale.hemi + t->c_bias.hemi, 0.3f, 1.5f); n += 1.f;
+    }
+    return n > 0.f ? sum / n : 1.f;
 }
 
 // Cull-dispatch push (208 B) — must match lod_cull.comp PC.
@@ -224,7 +216,7 @@ void CLODManager::Build()
 }
 
 // ============================================================================
-// Atlas descriptor — one COMBINED_IMAGE_SAMPLER pointing at level_lods.
+// Atlas descriptor — level_lods and its normals, level_lods_nm.
 // ============================================================================
 void CLODManager::CreateAtlasDescriptor()
 {
@@ -252,6 +244,17 @@ void CLODManager::CreateAtlasDescriptor()
         }
     }
 
+    VkImageView normals = WorldMaterialCache::GetDefault()->view;
+    {
+        string_path full;
+        FS.update_path(full, "$level$", "level_lods_nm.dds");
+        m_NormalTex = xr_new<CVulkanTexture>();
+        if (FS.exist(full) && m_NormalTex->LoadDDS(full, false, TexStreamClass::UI, TexColorSpace::Data))
+            normals = m_NormalTex->GetView();
+        else
+            xr_delete(m_NormalTex);
+    }
+
     VkSamplerCreateInfo sci{};
     sci.sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sci.magFilter    = VK_FILTER_LINEAR;
@@ -263,14 +266,14 @@ void CLODManager::CreateAtlasDescriptor()
     sci.maxLod       = VK_LOD_CLAMP_NONE;
     vkCreateSampler(VulkanHW.m_Device, &sci, nullptr, &m_Sampler);
 
-    if (!VK::MakeDescriptorSets({ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER }, 1,
+    if (!VK::MakeDescriptorSets({ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER }, 1,
                                 m_DescLayout, m_DescPool, &m_DescSet,
                                 VK_SHADER_STAGE_FRAGMENT_BIT, "LOD.Atlas"))
         return;
 
-    VK::DescriptorWriter(m_DescSet).ImageSampler(0, view, m_Sampler).Flush();
+    VK::DescriptorWriter(m_DescSet).ImageSampler(0, view, m_Sampler).ImageSampler(1, normals, m_Sampler).Flush();
 
-    Msg("[VK LOD] Atlas 'level_lods' %s", m_AtlasTex ? "loaded from $level$" : "MISSING (white fallback)");
+    Msg("[VK LOD] Atlas 'level_lods' %s, normals %s", m_AtlasTex ? "loaded from $level$" : "MISSING (white fallback)", m_NormalTex ? "loaded" : "MISSING (flat)");
 }
 
 // ============================================================================
@@ -347,10 +350,11 @@ void CLODManager::BuildGpuPath()
         const vkFLOD* lod = m_Lods[i];
         GpuLodEntry& e = data[i];
         e.sphere.set(lod->vis.sphere.P.x, lod->vis.sphere.P.y, lod->vis.sphere.P.z, lod->vis.sphere.R);
+        const float hemi = Openness(*lod);
         for (u32 s = 0; s < 8; ++s)
         {
             const vkFLOD::LodFacet& F = lod->facets[s];
-            e.f[s].n.set(F.N.x, F.N.y, F.N.z, 0.f);
+            e.f[s].n.set(F.N.x, F.N.y, F.N.z, hemi);
             for (u32 k = 0; k < 4; ++k)
                 e.f[s].c[k].set(F.v[k].v.x, F.v[k].v.y, F.v[k].v.z, F.v[k].t.x);
             e.f[s].vs.set(F.v[0].t.y, F.v[1].t.y, F.v[2].t.y, F.v[3].t.y);
@@ -482,6 +486,7 @@ void CLODManager::Render(VK::FrameContext& ctx)
         }
         const vkFLOD::LodFacet& F = lod->facets[best];
 
+        const u32 color = 0x00FFFF00u | u32(Openness(*lod) * 127.5f) | (fadeA << 24);   // nfs23: alpha = crossfade; red = openness / 2
         // Emit quad v0,v1,v2 + v0,v2,v3 (cull NONE → winding irrelevant).
         const int tri[6] = { 0, 1, 2, 0, 2, 3 };
         for (int k = 0; k < 6; ++k) {
@@ -489,7 +494,7 @@ void CLODManager::Render(VK::FrameContext& ctx)
             LodImposterVertex& dv = out[nVerts++];
             dv.pos.add(sv.v, shift);
             dv.uv = sv.t;
-            dv.color = 0x00FFFFFFu | (fadeA << 24);   // nfs23: alpha = crossfade (atlas carries the colour)
+            dv.color = color;
         }
     }
 
@@ -561,9 +566,9 @@ void CLODManager::RenderGpu(VK::FrameContext& ctx)
 
     const int zc = Prof::ZoneBegin(cmd, "LODs/cull");
 
-    // Reset the indirect draw {vertexCount=0, instanceCount=1}. The barrier also
-    // orders the PREVIOUS frame's indirect/VS reads of these single-buffered
-    // streams before this frame's transfer + compute writes (WAR, execution-only).
+    // Wait for the previous draw before overwriting its single indirect command.
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 0, nullptr);
     const VkDrawIndirectCommand rst{ 0, 1, 0, 0 };
     vkCmdUpdateBuffer(cmd, m_GpuIndirect->GetHandle(), 0, sizeof(rst), &rst);
     {
@@ -572,7 +577,7 @@ void CLODManager::RenderGpu(VK::FrameContext& ctx)
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(cmd,
-            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
 
@@ -597,9 +602,10 @@ void CLODManager::RenderGpu(VK::FrameContext& ctx)
     {
         VkMemoryBarrier mb{};
         mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        // Only vertexCount is modified by compute. The remaining fields come from the reset.
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
             0, 1, &mb, 0, nullptr, 0, nullptr);
     }
@@ -652,6 +658,7 @@ void CLODManager::Destroy()
     if (m_DescLayout)     { vkDestroyDescriptorSetLayout(dev, m_DescLayout, nullptr); m_DescLayout = VK_NULL_HANDLE; }
     if (m_Sampler)        { vkDestroySampler(dev, m_Sampler, nullptr); m_Sampler = VK_NULL_HANDLE; }
     if (m_AtlasTex)       { m_AtlasTex->Destroy(); xr_delete(m_AtlasTex); }
+    if (m_NormalTex)      { m_NormalTex->Destroy(); xr_delete(m_NormalTex); }
     for (u32 f = 0; f < LOD_FRAMES; ++f)
         if (m_DynVB[f]) { m_DynVB[f]->Destroy(); xr_delete(m_DynVB[f]); }
 

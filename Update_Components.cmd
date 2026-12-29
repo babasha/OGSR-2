@@ -18,7 +18,8 @@ RD /s /q 3rd_party\Src\mimalloc\mimalloc
 git clone --branch dev2 --depth 1 https://github.com/microsoft/mimalloc.git 3rd_party\Src\mimalloc\mimalloc
 REM Our Release builds mimalloc with MI_GUARDED=1 and no MI_PADDING: without this patch mi_usable_size counts the
 REM guard page in and realloc of a guarded block faults (the CMemoryWriter start-up crash, 10-10-2026).
-git -C 3rd_party\Src\mimalloc\mimalloc apply ..\patches\0001-guarded-usable-size-without-padding.patch
+git -C 3rd_party\Src\mimalloc\mimalloc apply --ignore-space-change ..\patches\0001-guarded-usable-size-without-padding.patch
+if errorlevel 1 exit /b 1
 
 RD /s /q 3rd_party\Src\NVIDIA_DLSS\DLSS
 git clone --branch v310.4.0 --depth 1 https://github.com/NVIDIA/DLSS.git 3rd_party\Src\NVIDIA_DLSS\DLSS

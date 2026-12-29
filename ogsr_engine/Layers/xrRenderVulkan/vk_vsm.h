@@ -29,6 +29,12 @@ bool Init();                 // idempotent; lazy (needs VulkanHW + shader)
 void Destroy();
 void InvalidateCache();      // drop the toroidal page cache. MUST be called on level unload: pages are WORLD-anchored, and a new level reuses the same coordinates — resident pages would sample the PREVIOUS level's depth (light/dark page squares on walls).
 bool Ready();                // resources created, not dead
+constexpr float SunRadius = 64.f;
+void RequestSunPipelines();
+void BeginSunFrame();
+VkBuffer GetSunField();
+VkDescriptorSet GetSunSet();
+VkDescriptorSetLayout GetSunLayout();
 bool Wanted();               // r_vsm on (cheap, NO Init dependency) — gate the Pass_World call
 bool Enabled();              // Ready() && r_vsm (post-Init; checked inside MarkPages)
 bool LoadScreenFrozen();     // load screen up (precache frames) → same freeze, and the prime waits for the first VISIBLE frame
@@ -45,6 +51,9 @@ bool NightFrozen();          // sun below the horizon → the whole sun-shadow u
 // (with per-frame jitter when temporal is on) and uploads the VSM UBO. No-op unless Enabled().
 void BeginFrame(const Fvector& camPos, VkExtent2D screen);
 
+// Page requests of last frame's visible pixels, before the prepass clears the depth that holds them:
+// grass and voxel crowns never reach the prepass depth MarkPages reads. No-op without that picture.
+void MarkLastFrame(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen);
 void MarkPages(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen, const Fmatrix& viewProj);
 
 // Receiver plumbing (Phase 1C): the page table + this frame's clipmap UBO; the atlas

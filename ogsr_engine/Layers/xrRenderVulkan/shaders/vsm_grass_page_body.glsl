@@ -14,10 +14,14 @@
 // firstInstance).
 
 layout(location = 0) in vec3  aPos;        // binding 0: grass mesh vertex (pos @0)
+#include "detail_leaf.glsl"
 layout(location = 1) in vec2  aUV;         // binding 0: uv @12 (for the alpha-test cutout)
 layout(location = 2) in float aHeight;     // binding 0: height @20 (wind stiffness)
 
 layout(location = 0) out vec2 vUV;
+#if GP_WIND
+layout(location=1) flat out uint thinBlade;
+#endif
 
 struct DetailInstance { vec4 row0, row1, row2, color; };   // 64 B (matches DetailInstance)
 layout(set = 0, binding = 0) readonly buffer GrassPairs { uint pairs[]; };   // slot(13) << 19 | instLocal(19)
@@ -37,7 +41,8 @@ layout(push_constant) uniform PC {
 
 #if GP_WIND
 #define SSFX_WIND_SET 1     // s_waves lives in the detail per-type set (set 1, binding 1)
-#include "ssfx_wind.glsl"
+#define ENV_SET 2           // the actor positions grass bends around
+#include "detail_pose.glsl"
 #endif
 
 out gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[4]; };
@@ -48,7 +53,10 @@ out gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[4]; };
 
 void main()
 {
-    vUV = aUV;   // for the fragment alpha test (blade cutout, not the solid quad)
+#if GP_WIND
+    thinBlade = isLeaf(aUV) ? 1u : 0u;
+#endif
+    vUV = leafUV(aUV);   // for the fragment alpha test (blade cutout, not the solid quad)
     uint pair  = pairs[pc.pairBase + uint(gl_InstanceIndex)];
     uint slot  = pair >> 19;                       // < grid size by construction (bin appends resident slots only)
     uint local = pair & 0x7FFFFu;
@@ -56,10 +64,10 @@ void main()
     mat4x3 m = mat4x3(di.row0.xyz, di.row1.xyz, di.row2.xyz, vec3(di.row0.w, di.row1.w, di.row2.w));
     vec3 wp = m * vec4(aPos, 1.0);
 #if GP_WIND
-    // Same SSFX wind the colour pass applies (detail.vert) so the cast shadow
-    // tracks the swaying blade; wind_params.w = per-type DO_NO_WAVING scale.
-    WindSetup W = ssfx_wind_setup(pc.wind_params, pc.wsetup_grass, pc.wind_anim.w);
-    wp += ssfx_wind_grass(wp, aHeight, aPos.y * di.row1.y, W, pc.wind_anim.xy) * pc.wind_params.w;
+    // The colour pass's own pose (detail.vert): wind and the bend around actors,
+    // so the shadow stays with the drawn blade; wind_params.w = per-type DO_NO_WAVING scale.
+    wp = grassPose(wp, aHeight, (isLeaf(aUV) ? .38 : 1.) * aPos.y * di.row1.y, pc.wind_params, pc.wsetup_grass,
+                   pc.wind_anim, pc.wind_params.w, 0);
 #endif
 
     // Page routing (clip planes + atlas sub-rect) — shared by all VSM casters.

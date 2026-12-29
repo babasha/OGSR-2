@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "level": "l01_escape",
+  "budget_mb": 500,
+  "houses": {
+    "loft": {
+      "budget_mb": 110,
+      "max_triangles": 150000,
+      "group": 2
+    }
+  },
+  "categories": {
+    "props": {
+      "max_triangles": 30000,
+      "lod": true
+    },
+    "furniture": {
+      "max_triangles": 30000,
+      "lod": true
+    },
+    "clutter": {
+      "max_triangles": 30000,
+      "lod": true
+    },
+    "structural": {
+      "max_triangles": 30000,
+      "lod": false
+    },
+    "architectural": {
+      "max_triangles": 30000,
+      "lod": false
+    }
+  },
+  "surfaces": [
+    "wood",
+    "metal",
+    "fabric",
+    "brick",
+    "mixed",
+    "ceramic",
+    "paper"
+  ],
+  "models": {
+    "cordon_hd\\kitchen_krujka": {
+      "category": "props",
+      "sha256": "7883c3bd0371cd4095cec72ea421d4f747f49bcf3c93b6f02772603995f16e4e",
+      "surface": "metal",
+      "rt": "cordon_hd\\kitchen_krujka_rt",
+      "simplify": {
+        "ratio": 0.14,
+        "weld": false,
+        "error_limit": 0.015,
+        "lock": false
+      },
+      "legacy_counts": [
+        0,
+        0,
+        2
+      ]
+    },
+    "cordon_hd\\oil_lamp": {
+      "category": "props",
+      "sha256": "933b1ad4e68d653c5a52c09233956f411e27b2043c54ae4f15760254407ddd89",
+      "surface": "metal",
+      "rt": "cordon_hd\\oil_lamp_rt",
+      "simplify": {
+        "ratio": 0.13,
+        "weld": false,
+        "error_limit": 0.015,
+        "lock": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette",
+      "legacy_counts": [
+        0,
+        584,
+        729
+      ]
+    }
+  },
+  "placements": {
+    "cup": {
+      "mode": "ADD",
+      "category": "props",
+      "house": "loft",
+      "mesh": "cordon_hd\\kitchen_krujka",
+      "position": "-193.68,-15.78,-133.36",
+      "rotation": "0,77,0"
+    },
+    "lamp": {
+      "mode": "ADD",
+      "category": "props",
+      "house": "loft",
+      "mesh": "cordon_hd\\oil_lamp",
+      "position": "-194.02,-15.78,-133.403",
+      "rotation": "0,-21,0"
+    }
+  },
+  "files": [
+    "textures/hd_pbr/agedwood_h.dds",
+    "textures/hd_pbr/agedwood_n.dds",
+    "textures/hd_pbr/agedwood_orm.dds",
+    "textures/hd_pbr/brick_h.dds",
+    "textures/hd_pbr/brick_n.dds",
+    "textures/hd_pbr/brick_orm.dds",
+    "textures/hd_pbr/ceramic_h.dds",
+    "textures/hd_pbr/ceramic_n.dds",
+    "textures/hd_pbr/ceramic_orm.dds",
+    "textures/hd_pbr/fabric_h.dds",
+    "textures/hd_pbr/fabric_n.dds",
+    "textures/hd_pbr/fabric_orm.dds",
+    "textures/hd_pbr/floorplanks_h.dds",
+    "textures/hd_pbr/floorplanks_n.dds",
+    "textures/hd_pbr/floorplanks_orm.dds",
+    "textures/hd_pbr/glass_h.dds",
+    "textures/hd_pbr/glass_n.dds",
+    "textures/hd_pbr/glass_orm.dds",
+    "textures/hd_pbr/glazedtile_h.dds",
+    "textures/hd_pbr/glazedtile_n.dds",
+    "textures/hd_pbr/glazedtile_orm.dds",
+    "textures/hd_pbr/library.txt",
+    "textures/hd_pbr/linen.dds",
+    "textures/hd_pbr/oldwallpaper_h.dds",
+    "textures/hd_pbr/oldwallpaper_n.dds",
+    "textures/hd_pbr/oldwallpaper_orm.dds",
+    "textures/hd_pbr/paintedwood_h.dds",
+    "textures/hd_pbr/paintedwood_n.dds",
+    "textures/hd_pbr/paintedwood_orm.dds",
+    "textures/hd_pbr/plaster_h.dds",
+    "textures/hd_pbr/plaster_n.dds",
+    "textures/hd_pbr/plaster_orm.dds",
+    "textures/hd_pbr/rustedmetal_h.dds",
+    "textures/hd_pbr/rustedmetal_n.dds",
+    "textures/hd_pbr/rustedmetal_orm.dds"
+  ]
+}

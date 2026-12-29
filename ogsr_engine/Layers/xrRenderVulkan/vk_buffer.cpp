@@ -57,6 +57,11 @@ void CVulkanBuffer::Create(VkDeviceSize size, VkBufferUsageFlags usage, VmaMemor
     VkBufferCreateInfo bufferInfo = {};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bufferInfo.size = size;
+    // RT gather fetches two u16 indices per word, including an odd tail.
+    // Keep m_Size logical for uploads, readbacks and pool compaction.
+    if ((usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) && (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) &&
+        (size & 3u) == 2u && size <= VK_WHOLE_SIZE - 2)
+        bufferInfo.size += 2;
     bufferInfo.usage = usage;
     bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -159,8 +164,16 @@ void CVulkanBuffer::Create(VkDeviceSize size, VkBufferUsageFlags usage, VmaMemor
         bufferInfo.pQueueFamilyIndices   = families;
     }
 
-    VK_CHECK(VK::Vram::CreateBuffer(VulkanHW.m_Allocator, &bufferInfo, &allocInfo,
-                             &m_Buffer, &m_Allocation, nullptr));
+    const VkResult allocationResult = VK::Vram::CreateBuffer(VulkanHW.m_Allocator, &bufferInfo, &allocInfo,
+                                                             &m_Buffer, &m_Allocation, nullptr);
+    if (allocationResult != VK_SUCCESS) {
+        VK_CHECK(allocationResult);
+        m_Buffer = VK_NULL_HANDLE;
+        m_Allocation = nullptr;
+        m_Mapped = nullptr;
+        m_Size = 0;
+        return;
+    }
 
 #ifdef __SWITCH__
     // Indirect-command buffers must start ZEROED on Horizon. vkCmd*IndirectCount does not exist on Maxwell, so the
@@ -456,6 +469,25 @@ VkDeviceAddress CVulkanBuffer::GetDeviceAddress() const
     info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     info.buffer = m_Buffer;
     return vkGetBufferDeviceAddress(VulkanHW.m_Device, &info);
+}
+
+bool EnsureBuffer(CVulkanBuffer& b, VkDeviceSize need, VkBufferUsageFlags usage, bool gpuOnly)
+{
+    if (b.IsValid() && b.GetSize() >= need) return true;
+    b.Destroy();
+    b.Create(need, usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+             gpuOnly ? VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE : VMA_MEMORY_USAGE_AUTO_PREFER_HOST, gpuOnly);
+    return b.IsValid();
+}
+
+bool WriteHost(CVulkanBuffer& b, const void* src, size_t bytes)
+{
+    void* dst = b.Map();
+    if (!dst) return false;
+    memcpy(dst, src, bytes);
+    b.Flush();
+    b.Unmap();
+    return true;
 }
 
 } // namespace VK

@@ -316,7 +316,8 @@ bool save_tiled(TILE_GRID& G, const char* path, u64 key)
             G.tiles[i].file_offset = dir[i].offset;
     }
 
-    fclose(f);
+    if (fclose(f) != 0)
+        ok = false;
     if (!ok)
     {
         remove(XR_OSPATH(tmp));

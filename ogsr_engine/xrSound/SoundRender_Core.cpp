@@ -105,7 +105,7 @@ CSoundRender_Core::CSoundRender_Core()
     bListenerMoved = FALSE;
     bReady = FALSE;
     bLocked = FALSE;
-    fTimer_Value = Timer.GetElapsed_sec();
+    fTimer_Value = 0.0f;
     fTimer_Delta = 0.0f;
     m_iPauseCounter = 1;
 
@@ -138,6 +138,7 @@ CSoundRender_Core::~CSoundRender_Core()
 void CSoundRender_Core::_initialize(int stage)
 {
     Timer.Start();
+    fTimer_Value = fTimer_Delta = 0.0f;
 
     // load environment
     env_load();

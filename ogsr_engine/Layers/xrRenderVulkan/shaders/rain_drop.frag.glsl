@@ -17,12 +17,11 @@ layout(location = 0) out vec4 outColor;
 
 void main()
 {
-    // UV: x across the streak (0..1), y along it (0..1) — both uv_set
-    // variants of the quad keep that orientation.
-    float across = sin(3.14159265 * fragUV.x);
-    float along  = sin(3.14159265 * fragUV.y);
+    // Both UV sets run U along the drop and V across it.
+    float across = sin(3.14159265 * fragUV.y);
+    float along  = sin(3.14159265 * fragUV.x);
     // ^4 across = sharp thin core with soft edges (x^2 read as fat "tracers").
-    float shape  = (across * across * across * across) * (0.5 + 0.5 * along);
+    float shape  = (across * across * across * across) * smoothstep(0.0, 0.5, along);
 
     // fragColor.a == 1.0 is the CPU debug flag (r_rain_debug 1): solid quad.
     float a = (fragColor.a >= 0.999) ? 0.85 : shape * fragColor.a;

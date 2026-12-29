@@ -42,8 +42,24 @@
 #include "HW_Vulkan.h"
 
 class vkRender_Visual;
+class vkFVisual;
 
+namespace VK { namespace HDDecor {struct Instance; struct Part;} struct WorldMaterial; }
 namespace VK { namespace InstanceGPU {
+enum class HDPass { Depth, Normal, Color };
+void BeginFrame(VkCommandBuffer cmd);
+u32 HiddenGroups();
+void ClearHD();
+VkBuffer HDTransforms();
+u32 HDRowIndex(const vkFVisual*);
+bool HDGeometry(VkBuffer);
+void AddHD(vkFVisual*, const HDDecor::Instance&, u32 part, const HDDecor::Part& prepared, WorldMaterial*, u32 surface);
+void UploadHD();
+void RegisterHDEntry(const vkFVisual*,u32 group,u32 base,u32 entry,u32 material);
+void ReleaseHDLists();
+void BindHDLists(VkBuffer,VkBuffer,VkBuffer,VkBuffer);
+void PackHD(VkCommandBuffer,u32 index);
+void DrawHD(VkCommandBuffer, const Fmatrix&, HDPass, u32 set, bool mv=false, VkDescriptorSet env=VK_NULL_HANDLE, bool prepass=false, VkDescriptorSet bindless=VK_NULL_HANDLE);
 
 // Cull/draw targets. 0..2 mirror ShadowGPU::Target so the two paths can be swapped
 // at the same call sites (0 = combined far map, 1/2 = cascades).

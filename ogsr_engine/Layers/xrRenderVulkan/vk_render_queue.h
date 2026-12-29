@@ -69,7 +69,9 @@ public:
     // dynamics flushes, drawn once by Pass_WorldGlass after the opaque world
     // (GPU statics/trees/grass/sky), cleared there. ClearGlass() at frame start.
     void FlushGlass(FrameContext& ctx);
+    void FlushGlassFrames(VkCommandBuffer cmd, const Fmatrix& viewProj);   // their opaque texels, depth only, before FlushGlass
     void ClearGlass();
+    xr_vector<DrawItem>& MutableGlassItems() { return m_GlassItems; }
     bool HasGlass() const { return !m_GlassItems.empty(); }
     // Post-FlushGlass view (deduped): the particles pass re-draws these panes
     // into the heat-haze distortion RT = glass refraction (r_glass_refr).
@@ -131,9 +133,11 @@ public:
     // it. The call site has to say so: nothing in the argument list distinguishes
     // the camera prepass from a shadow target, and binding the wrong twin inside a
     // dynamic-rendering scope is a validation error, not a wrong picture.
+    // screen: a camera pass, so solid statics show their front faces only
+    // (PipelineCache::StaticOneSided). Shadow targets keep every face.
     void FlushDepth(VkCommandBuffer cmd, const Fmatrix& vp, bool skipAlphaTested = false,
                     bool alphaTestedOnly = false, bool displaceTerrain = false,
-                    const CFrustum* cull = nullptr, bool mvTarget = false);
+                    const CFrustum* cull = nullptr, bool mvTarget = false, bool screen = false);
 
     // NORMAL G-buffer flush for GTAO: the same statics this queue just laid into
     // the depth prepass, re-rastered into the SSAO normal RT with depth TEST-only

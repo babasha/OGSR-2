@@ -12,9 +12,12 @@
 #include "stdafx.h"
 #include "vk_descriptors.h"     // VK::DescriptorWriter
 #include "vk_instance_gpu.h"
+#include "vk_hd_decor.h"
+#include <map>
 #include "CRender_Vulkan.h"     // RImplementation
 #include "vk_Visual.h"          // vkFVisual, vkFHierrarhyVisual, m_mesh
 #include "vk_world_material.h"  // WorldMaterial (alphaRef, isWmark)
+#include "vk_barriers.h"        // VK::MemBarrier
 #include "vk_buffer.h"          // CVulkanBuffer
 #include "vk_pipeline_cache.h"  // world pipelines (Key::instanced) + push offsets
 #include "vk_cull.h"            // VK::ExtractFrustumPlanes (camera frustum → cull planes)
@@ -24,7 +27,17 @@
 #include "vk_pass_world.h"      // DynamicVisuals(), DynVisual
 #include "vk_pass_skinned.h"    // Skinned_HandlesVisual
 #include <algorithm>
+#include "vk_world_gpu.h"
+#include "vk_vsm.h"
+#include "vk_command_buffer.h"
+#include "vk_sync.h"
 
+#include "vk_pass_context.h"
+#include "vk_render_view.h"
+#include "vk_hd_lod.h"
+extern int ps_r_hd_screen_lod, ps_r_hd_detail;
+extern int ps_r_hd_instances;
+extern int ps_r_hd_hidden_groups;
 namespace VK { namespace InstanceGPU {
 
 namespace {
@@ -37,6 +50,7 @@ struct Group {
     WorldMaterial* mat;           // colour pass: descriptor set + push tail
     bool           alphaTested;   // shadow cull drops these (depth-only can't discard)
     u32            entryOffset;   // prefix sum into meta/indirect
+    u32            indexCount, firstIndex, baseVertex; // local HD batch
     u32            entryCount;
 };
 
@@ -59,30 +73,33 @@ xr_vector<Group>       s_groups;
 xr_vector<GpuInstMeta> s_metaCPU;
 xr_vector<Fmatrix>     s_xformCPU;
 
-CVulkanBuffer* s_meta      = nullptr;   // total * 32 B
-CVulkanBuffer* s_xform     = nullptr;   // total * 64 B
-CVulkanBuffer* s_groupBase = nullptr;   // numGroups * u32
-CVulkanBuffer* s_indirect  = nullptr;   // TGT_COUNT * total cmds
-CVulkanBuffer* s_count     = nullptr;   // TGT_COUNT * numGroups u32
+// Each frame slot is touched only after CRender::Begin has waited its fence.
+// A growth retires only that slot's old allocation. Other slots keep their
+// descriptors and payloads until their own fence completes.
+struct EditorSlot {
+    CVulkanBuffer* s_meta      = nullptr;   // total * 32 B
+    CVulkanBuffer* s_xform     = nullptr;   // total * 64 B
+    CVulkanBuffer* s_groupBase = nullptr;   // numGroups * u32
+    CVulkanBuffer* s_indirect  = nullptr;   // TGT_COUNT * total cmds
+    CVulkanBuffer* s_count     = nullptr;   // TGT_COUNT * numGroups u32
 
+    VkDescriptorPool s_pool = VK_NULL_HANDLE;
+    VkDescriptorSet s_cullSet = VK_NULL_HANDLE;
+    VkDescriptorSet s_drawSet = VK_NULL_HANDLE;
+    u32 capacity = 0, groups = 0;
+    u64 structure = 0, pose = 0;
+};
+EditorSlot slots[CVulkanSync::FRAMES_IN_FLIGHT];
+EditorSlot* editor=nullptr;
+bool recordedEditorSlot=false;
+u64 structureVersion=1,poseVersion=1;
 VkDescriptorSetLayout s_cullSetL = VK_NULL_HANDLE;
-VkDescriptorPool      s_pool     = VK_NULL_HANDLE;
-VkDescriptorSet       s_cullSet  = VK_NULL_HANDLE;
 VkPipelineLayout      s_cullLayout = VK_NULL_HANDLE;
 VkPipeline            s_cullPipe   = VK_NULL_HANDLE;
 
 VkDescriptorSetLayout s_drawSetL   = VK_NULL_HANDLE;
-VkDescriptorSet       s_drawSet    = VK_NULL_HANDLE;
 VkPipelineLayout      s_drawLayout = VK_NULL_HANDLE;
 xr_map<u32, VkPipeline> s_drawPipes;   // keyed by vertex stride
-
-void MemBarrier(VkCommandBuffer cmd, VkAccessFlags src, VkAccessFlags dst,
-                VkPipelineStageFlags ss, VkPipelineStageFlags ds)
-{
-    VkMemoryBarrier b{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    b.srcAccessMask = src; b.dstAccessMask = dst;
-    vkCmdPipelineBarrier(cmd, ss, ds, 0, 1, &b, 0, nullptr, 0, nullptr);
-}
 
 // One flattened instance before grouping.
 struct RawInst { vkFVisual* fv; Fmatrix xform; };
@@ -178,15 +195,6 @@ bool CreateCullPipeline()
     s_drawSetL = VK::MakeSetLayout({ kSSBO }, VK_SHADER_STAGE_VERTEX_BIT, "InstanceGPU.Draw");
     if (!s_cullSetL || !s_drawSetL) return false;
 
-    // One pool for both sets: 5 SSBOs for the cull set + 1 for the draw set.
-    VkDescriptorPoolSize ps{ kSSBO, 6 };
-    VkDescriptorPoolCreateInfo pci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    pci.maxSets = 2; pci.poolSizeCount = 1; pci.pPoolSizes = &ps;
-    if (vkCreateDescriptorPool(VulkanHW.m_Device, &pci, nullptr, &s_pool) != VK_SUCCESS) return false;
-
-    if (!VK::AllocSets(s_pool, s_cullSetL, 1, &s_cullSet, "InstanceGPU.Cull")) return false;
-    if (!VK::AllocSets(s_pool, s_drawSetL, 1, &s_drawSet, "InstanceGPU.Draw")) return false;
-
     s_cullLayout = VK::MakePipelineLayout({ s_cullSetL }, sizeof(CullPush));
     if (s_cullLayout == VK_NULL_HANDLE) return false;
     s_cullPipe = VK::CreateComputePipeline(cs, s_cullLayout, "InstanceGPU.Cull");
@@ -235,7 +243,7 @@ VkPipeline GetDrawPipeline(u32 stride)
 void ReleaseBuffers()
 {
     auto del = [](CVulkanBuffer*& b) { if (b) { xr_delete(b); b = nullptr; } };
-    del(s_meta); del(s_xform); del(s_groupBase); del(s_indirect); del(s_count);
+    del(editor->s_meta); del(editor->s_xform); del(editor->s_groupBase); del(editor->s_indirect); del(editor->s_count);
 }
 
 // Rebuild meta + groups + buffers from the current DynamicVisuals() contents.
@@ -248,7 +256,7 @@ void Rebuild()
     s_groups.clear(); s_metaCPU.clear(); s_xformCPU.clear(); s_total = 0;
 
     if (s_pipeFailed) return;
-    if (DynamicVisuals().empty()) { ReleaseBuffers(); return; }
+    if (DynamicVisuals().empty()) { s_owned.clear(); return; }
 
     xr_vector<RawInst> raw;
     raw.reserve(DynamicVisuals().size());
@@ -256,7 +264,7 @@ void Rebuild()
     s_owned.reserve(DynamicVisuals().size());
     CollectOwned(raw, &s_owned);
     std::sort(s_owned.begin(), s_owned.end());   // OwnsVisual is a binary search
-    if (raw.empty()) { ReleaseBuffers(); return; }
+    if (raw.empty()) return;
 
     // Group by (vb, ib, stride, iType) — one bind + one indirect draw per group.
     // Each host .ogf owns its own buffers, so this lands at ~one group per
@@ -313,45 +321,9 @@ void Rebuild()
 
     const u32 nGroups = (u32)s_groups.size();
 
-    // A structural rebuild frees buffers that earlier frames may still be reading.
-    // Those rebuilds are rare (scene load / add / delete), so a full idle is the
-    // honest price; a moved object never reaches here (see TouchTransforms).
-    VK_DeviceWaitIdleLocked();
-    ReleaseBuffers();
-
-    // High bit = alpha-tested, read by the shadow cull to drop the group.
-    xr_vector<u32> bases(nGroups);
-    for (u32 g = 0; g < nGroups; ++g)
-        bases[g] = s_groups[g].entryOffset | (s_groups[g].alphaTested ? kGroupATBit : 0u);
-
-    auto make = [](CVulkanBuffer*& b, VkDeviceSize size, VkBufferUsageFlags extra) {
-        b = xr_new<CVulkanBuffer>();
-        b->Create(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra,
-                  VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
-    };
-    make(s_meta,      (VkDeviceSize)s_total * sizeof(GpuInstMeta), 0);
-    make(s_xform,     (VkDeviceSize)s_total * sizeof(Fmatrix),     0);
-    make(s_groupBase, (VkDeviceSize)nGroups * sizeof(u32),         0);
-    make(s_indirect,  (VkDeviceSize)TGT_COUNT * s_total * sizeof(VkDrawIndexedIndirectCommand),
-         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
-    make(s_count,     (VkDeviceSize)TGT_COUNT * nGroups * sizeof(u32),
-         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
-
-    s_meta->Upload(s_metaCPU.data(), (VkDeviceSize)s_total * sizeof(GpuInstMeta));
-    s_groupBase->Upload(bases.data(), (VkDeviceSize)nGroups * sizeof(u32));
-    s_xform->Upload(s_xformCPU.data(), (VkDeviceSize)s_total * sizeof(Fmatrix));
-    s_xformDirty = false;
-
-    VK::DescriptorWriter(s_cullSet)
-        .StorageBuffer(0, s_meta->GetHandle())
-        .StorageBuffer(1, s_xform->GetHandle())
-        .StorageBuffer(2, s_indirect->GetHandle())
-        .StorageBuffer(3, s_count->GetHandle())
-        .StorageBuffer(4, s_groupBase->GetHandle())
-        .Flush();
-    // The draw set only needs the transforms (the VS pulls its instance row from them).
-    VK::DescriptorWriter(s_drawSet).StorageBuffer(0, s_xform->GetHandle()).Flush();
-
+    ++structureVersion;
+    ++poseVersion;
+    s_xformDirty=false;
     u32 atGroups = 0, atInstances = 0;
     for (const Group& g : s_groups) if (g.alphaTested) { ++atGroups; atInstances += g.entryCount; }
     s_ready = true;
@@ -370,7 +342,7 @@ void Rebuild()
 void RefreshTransforms()
 {
     s_xformDirty = false;
-    if (!s_xform || s_total == 0) return;
+    if (s_total == 0) return;
 
     xr_vector<RawInst> raw;
     raw.reserve(DynamicVisuals().size());
@@ -390,10 +362,87 @@ void RefreshTransforms()
         return (u32)a.fv->m_mesh.iType < (u32)b.fv->m_mesh.iType;
     });
     for (u32 i = 0; i < s_total; ++i) s_xformCPU[i] = raw[i].xform;
-    s_xform->Upload(s_xformCPU.data(), (VkDeviceSize)s_total * sizeof(Fmatrix));
+    ++poseVersion;
 }
 
-void EnsureCurrent()
+// CmdUpdate copies the payload at record time and keeps the update on the
+// graphics queue. No staging submit or host writes into in-flight buffers.
+static void WriteSlot(VkCommandBuffer cmd,CVulkanBuffer* buffer,const void* src,size_t bytes)
+{
+    for(size_t offset=0;offset<bytes;offset+=65536)
+        vkCmdUpdateBuffer(cmd,buffer->GetHandle(),offset,std::min<size_t>(65536,bytes-offset),
+                          static_cast<const u8*>(src)+offset);
+}
+
+static bool PrepareSlot(VkCommandBuffer cmd)
+{
+    editor=&slots[CommandManager.GetCurrentFrame()];
+    const u32 nGroups=u32(s_groups.size());
+    if (!editor->s_pool) {
+        constexpr auto kSSBO=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        // One pool for both sets: 5 SSBOs for the cull set + 1 for the draw set.
+        VkDescriptorPoolSize ps{ kSSBO, 6 };
+        VkDescriptorPoolCreateInfo pci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        pci.maxSets = 2; pci.poolSizeCount = 1; pci.pPoolSizes = &ps;
+        if (vkCreateDescriptorPool(VulkanHW.m_Device, &pci, nullptr, &editor->s_pool) != VK_SUCCESS) return false;
+
+        if (!VK::AllocSets(editor->s_pool, s_cullSetL, 1, &editor->s_cullSet, "InstanceGPU.Cull") ||
+            !VK::AllocSets(editor->s_pool, s_drawSetL, 1, &editor->s_drawSet, "InstanceGPU.Draw")) {
+            vkDestroyDescriptorPool(VulkanHW.m_Device,editor->s_pool,nullptr);
+            editor->s_pool=VK_NULL_HANDLE;
+            return false;
+        }
+
+    }
+    if (s_total>editor->capacity || nGroups>editor->groups) {
+        ReleaseBuffers();
+        editor->capacity=std::max(editor->capacity,s_total+s_total/2+32u);
+        editor->groups=std::max(editor->groups,nGroups+nGroups/2+8u);
+        auto make = [](CVulkanBuffer*& b, VkDeviceSize size, VkBufferUsageFlags extra) {
+            b = xr_new<CVulkanBuffer>();
+            b->Create(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra,
+                      VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+        };
+        make(editor->s_meta,      (VkDeviceSize)editor->capacity * sizeof(GpuInstMeta), 0);
+        make(editor->s_xform,     (VkDeviceSize)editor->capacity * sizeof(Fmatrix),     0);
+        make(editor->s_groupBase, (VkDeviceSize)editor->groups * sizeof(u32),         0);
+        make(editor->s_indirect,  (VkDeviceSize)TGT_COUNT * editor->capacity * sizeof(VkDrawIndexedIndirectCommand),
+             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        make(editor->s_count,     (VkDeviceSize)TGT_COUNT * editor->groups * sizeof(u32),
+             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+
+        VK::DescriptorWriter(editor->s_cullSet)
+            .StorageBuffer(0, editor->s_meta->GetHandle())
+            .StorageBuffer(1, editor->s_xform->GetHandle())
+            .StorageBuffer(2, editor->s_indirect->GetHandle())
+            .StorageBuffer(3, editor->s_count->GetHandle())
+            .StorageBuffer(4, editor->s_groupBase->GetHandle())
+            .Flush();
+        // The draw set only needs the transforms (the VS pulls its instance row from them).
+        VK::DescriptorWriter(editor->s_drawSet).StorageBuffer(0, editor->s_xform->GetHandle()).Flush();
+
+        editor->structure=0;
+    }
+    if(editor->structure==structureVersion && editor->pose==poseVersion) return true;
+    MemBarrier(cmd,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    if(editor->structure!=structureVersion) {
+        xr_vector<u32> bases(nGroups);
+        for(u32 i=0;i<nGroups;++i)
+            bases[i]=s_groups[i].entryOffset | (s_groups[i].alphaTested?kGroupATBit:0u);
+        WriteSlot(cmd,editor->s_meta,s_metaCPU.data(),s_total*sizeof(GpuInstMeta));
+        WriteSlot(cmd,editor->s_groupBase,bases.data(),nGroups*sizeof(u32));
+        editor->structure=structureVersion;
+    }
+    WriteSlot(cmd,editor->s_xform,s_xformCPU.data(),s_total*sizeof(Fmatrix));
+    editor->pose=poseVersion;
+    MemBarrier(cmd,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+    return true;
+}
+
+void EnsureCurrent(VkCommandBuffer cmd)
 {
     if (s_pipeFailed) return;
     if (s_cullPipe == VK_NULL_HANDLE) {
@@ -403,8 +452,13 @@ void EnsureCurrent()
             return;
         }
     }
+    // Never replace descriptors after recording an earlier view of this frame.
+    // Structural edits submitted between views are picked up next frame.
+    if (recordedEditorSlot) return;
     if (s_structDirty) Rebuild();
-    if (s_xformDirty)  RefreshTransforms();
+    if (s_xformDirty) RefreshTransforms();
+    if (s_ready && !PrepareSlot(cmd)) Invalidate();
+    recordedEditorSlot=s_ready;
 }
 
 } // anonymous namespace
@@ -437,14 +491,14 @@ static void CullBatch(VkCommandBuffer cmd, const u32* tgts, const Fvector4* plan
     // Zero only the regions this batch writes (the others keep last frame's counts,
     // which nothing reads because their draws are gated on the same target list).
     for (u32 i = 0; i < n; ++i)
-        vkCmdFillBuffer(cmd, s_count->GetHandle(),
+        vkCmdFillBuffer(cmd, editor->s_count->GetHandle(),
                         (VkDeviceSize)((u32)tgts[i] * nGroups) * sizeof(u32),
                         (VkDeviceSize)nGroups * sizeof(u32), 0u);
     MemBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_cullPipe);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_cullLayout, 0, 1, &s_cullSet, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_cullLayout, 0, 1, &editor->s_cullSet, 0, nullptr);
     const u32 wg = (s_total + 63) / 64;
     for (u32 i = 0; i < n; ++i) {
         CullPush pc{};
@@ -460,7 +514,7 @@ static void CullBatch(VkCommandBuffer cmd, const u32* tgts, const Fvector4* plan
 
 void CullShadow(VkCommandBuffer cmd, const Target* tgts, const Fvector4* planes, u32 n)
 {
-    EnsureCurrent();
+    EnsureCurrent(cmd);
     if (!Ready() || n == 0) return;
     u32 ids[TGT_COUNT];
     const u32 cnt = (n < TGT_COUNT) ? n : (u32)TGT_COUNT;
@@ -470,7 +524,7 @@ void CullShadow(VkCommandBuffer cmd, const Target* tgts, const Fvector4* planes,
 
 void CullColor(VkCommandBuffer cmd, const Fmatrix& viewProj)
 {
-    EnsureCurrent();
+    EnsureCurrent(cmd);
     if (!Ready()) return;
     Fvector4 planes[12];
     VK::ExtractFrustumPlanes(viewProj, planes);
@@ -492,7 +546,7 @@ void DrawShadow(VkCommandBuffer cmd, Target tgt, const Fmatrix& lightVP)
 
     Fmatrix vp = lightVP;
     vkCmdPushConstants(cmd, s_drawLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Fmatrix), &vp);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_drawLayout, 0, 1, &s_drawSet, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_drawLayout, 0, 1, &editor->s_drawSet, 0, nullptr);
 
     VkPipeline  lastPipe = VK_NULL_HANDLE;
     VkBuffer    lastVB = VK_NULL_HANDLE, lastIB = VK_NULL_HANDLE;
@@ -509,7 +563,7 @@ void DrawShadow(VkCommandBuffer cmd, Target tgt, const Fmatrix& lightVP)
         const VkDeviceSize cmdOff = (VkDeviceSize)((u32)tgt * s_total + grp.entryOffset)
                                   * sizeof(VkDrawIndexedIndirectCommand);
         const VkDeviceSize cntOff = (VkDeviceSize)((u32)tgt * nGroups + g) * sizeof(u32);
-        vkCmdDrawIndexedIndirectCount(cmd, s_indirect->GetHandle(), cmdOff, s_count->GetHandle(), cntOff,
+        vkCmdDrawIndexedIndirectCount(cmd, editor->s_indirect->GetHandle(), cmdOff, editor->s_count->GetHandle(), cntOff,
                                       grp.entryCount, sizeof(VkDrawIndexedIndirectCommand));
     }
 }
@@ -564,7 +618,7 @@ void DrawColor(VkCommandBuffer cmd, const Fmatrix& viewProj, VkDescriptorSet env
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &envSet, 0, nullptr);
 
     // Instance-rate binding 1 = the transform SSBO, read via firstInstance.
-    const VkBuffer xfBuf = s_xform->GetHandle();
+    const VkBuffer xfBuf = editor->s_xform->GetHandle();
 
     VkPipeline  lastPipe = VK_NULL_HANDLE;
     VkDescriptorSet lastMatSet = VK_NULL_HANDLE;
@@ -616,26 +670,34 @@ void DrawColor(VkCommandBuffer cmd, const Fmatrix& viewProj, VkDescriptorSet env
         const VkDeviceSize cmdOff = (VkDeviceSize)((u32)TGT_COLOR * s_total + grp.entryOffset)
                                   * sizeof(VkDrawIndexedIndirectCommand);
         const VkDeviceSize cntOff = (VkDeviceSize)((u32)TGT_COLOR * nGroups + g) * sizeof(u32);
-        vkCmdDrawIndexedIndirectCount(cmd, s_indirect->GetHandle(), cmdOff, s_count->GetHandle(), cntOff,
+        vkCmdDrawIndexedIndirectCount(cmd, editor->s_indirect->GetHandle(), cmdOff, editor->s_count->GetHandle(), cntOff,
                                       grp.entryCount, sizeof(VkDrawIndexedIndirectCommand));
     }
 }
 
+#include "vk_instance_hd.inl"
+
 void Destroy()
 {
+    ClearHD();
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
     for (auto& kv : s_drawPipes) if (kv.second) vkDestroyPipeline(VulkanHW.m_Device, kv.second, nullptr);
     s_drawPipes.clear();
     if (s_drawLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, s_drawLayout, nullptr); s_drawLayout = VK_NULL_HANDLE; }
     if (s_cullPipe)   { vkDestroyPipeline(VulkanHW.m_Device, s_cullPipe, nullptr); s_cullPipe = VK_NULL_HANDLE; }
     if (s_cullLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, s_cullLayout, nullptr); s_cullLayout = VK_NULL_HANDLE; }
-    if (s_pool)       { vkDestroyDescriptorPool(VulkanHW.m_Device, s_pool, nullptr); s_pool = VK_NULL_HANDLE; }
+    for(auto& slot: slots) {
+        editor=&slot;
+        if(editor->s_pool) vkDestroyDescriptorPool(VulkanHW.m_Device,editor->s_pool,nullptr);
+        ReleaseBuffers();
+        slot={};
+    }
+    editor=nullptr;
     if (s_cullSetL)   { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_cullSetL, nullptr); s_cullSetL = VK_NULL_HANDLE; }
     if (s_drawSetL)   { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_drawSetL, nullptr); s_drawSetL = VK_NULL_HANDLE; }
-    ReleaseBuffers();
     s_groups.clear(); s_metaCPU.clear(); s_xformCPU.clear();
     s_total = 0; s_ready = false; s_structDirty = true; s_xformDirty = true;
-    s_cullSet = VK_NULL_HANDLE; s_drawSet = VK_NULL_HANDLE;
+
 }
 
 }} // namespace VK::InstanceGPU

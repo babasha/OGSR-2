@@ -10,6 +10,7 @@
 #include "vk_render_view.h"
 #include "vk_descriptors.h"       // VK::DescriptorWriter
 #include "vk_pass_ssao.h"
+#include "vk_ddgi.h"
 #include "vk_pass_gather.h"     // GatherPass::WantsPrevColor — SSIL is no longer the only reader of the history
 #include "vk_swapchain.h"          // Swapchain.m_DepthView (prepass depth)
 #include "vk_shaders.h"            // g_ShaderManager
@@ -33,6 +34,7 @@ extern float ps_r_rtao_temporal, ps_r_rtao_bent, ps_r_rtao_grass;
 extern int ps_r_rtao_multiscale, ps_r_rtao_360, ps_r_grass;
 extern int ps_r_ssao_enable;       // r_ssao — global GTAO on/off (GLOBAL scope: block-scope extern inside the namespace would mangle as VK::SSAOPass::* → LNK2001)
 extern int ps_r_ssao_debug;        // r_ssao_debug — also enables the readback stats below
+extern float ps_r_ddgi_light;
 extern int   ps_r_ssil_enable;     // r_ssil — independent indirect light
 extern float ps_r_ssil_strength;   // r_ssil_strength — baked into the IL output (forward receivers apply a fixed ssilBoost)
 extern float ps_r_ssil_temporal;   // r_ssil_temporal — SSIL temporal accumulation α (0 = off; per-frame jitter + MV-reprojected EMA)
@@ -76,6 +78,9 @@ namespace {
 
     bool                  s_inited    = false;
     bool                  s_failed    = false;
+    // The targets were wanted and sized by this frame's EnsureTargets. The console runs on the main thread
+    // while a frame is being recorded: asking the settings again half-way finds targets of an older size.
+    bool                  s_ready     = false;
     VkDescriptorSetLayout s_setLayout = VK_NULL_HANDLE;   // 0 = depth, 1 = raw AO (blur only)
     VkDescriptorPool      s_pool      = VK_NULL_HANDLE;
     VkDescriptorSet       s_setGtao[kFramesInFlight] = {};
@@ -213,6 +218,7 @@ namespace {
 
     void DestroyRTs()
     {
+        s_ready = false;
         if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
         for (u32 i = 0; i < 2; ++i) {
             if (s_view[i]) { vkDestroyImageView(VulkanHW.m_Device, s_view[i], nullptr); s_view[i] = VK_NULL_HANDLE; }
@@ -246,6 +252,7 @@ namespace {
                          sceneExtent.height / 2 ? sceneExtent.height / 2 : 1 };
         if (s_full.view && sceneExtent.width == s_normExtent.width && sceneExtent.height == s_normExtent.height)
             return true;
+        if (s_full.view) VK_DeviceWaitIdleLocked();   // frames in flight still read the old ones
         DestroyRTs();
         s_extent = want;
         for (auto& t : s_direction)
@@ -314,14 +321,10 @@ namespace {
             if (s_normView == VK_NULL_HANDLE) return false;
         }
 
-        // Host buffer for the debug readback (final is RGBA16F = four halves per texel;
-        // the stats read the first — AO — and skip the depth).
         s_dbgBuf.Destroy();
         s_dbgMap = nullptr;
         s_dbgCountdown = -1;
-        s_dbgBuf.Create(VkDeviceSize(want.width) * want.height * sizeof(u16) * 4,
-                        VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
-        s_dbgMap = static_cast<u16*>(s_dbgBuf.Map());
+        s_dbgCooldown = 0;
 
         if (!s_full.create(kFullFormat, sceneExtent, "AO.Bilateral")) return false;
         ++s_generation;
@@ -353,25 +356,36 @@ namespace {
 // Set once the first Execute actually rendered AO — until then (and whenever
 // the prepass is unavailable) Strength() keeps the receivers on plain 1.0.
 static bool s_hasResult = false;
+static bool s_hasIL = false;
+static bool s_hasMoving = false;
 
-bool        Enabled()       { return s_inited && !s_failed && (ps_r_ssao_enable || ps_r_ssil_enable); }
+// Respect the saved SSIL preference when GI is only warming up, disabled or unavailable.
+static bool WantsSSIL()
+{
+    return ps_r_ssil_enable && !(DDGI::Enabled() && (ps_r_ddgi_light > 0.f || GatherPass::Weight() > 0.f));
+}
+
+bool        Enabled()       { return s_ready && (ps_r_ssao_enable || WantsSSIL()); }
 VkImageView GetResultView() { return Enabled() ? s_full.view : VK_NULL_HANDLE; }  // disabled → EnvLight uses white fallback
 VkSampler   GetSampler()    { return s_sampLin; }
 u32         Generation()    { return s_generation; }
 float       Strength()      { return (ps_r_ssao_enable && Enabled() && s_hasResult && s_view[0]) ? kStrength : 0.f; }
 
 // SSIL can run with either AO source or on its own.
-VkImageView GetILResultView() { return (Enabled() && s_hasResult && ps_r_ssil_enable != 0 && s_ilView[0]) ? s_ilView[0] : VK_NULL_HANDLE; }
+VkImageView GetILResultView() { return (Enabled() && s_hasIL && WantsSSIL() && s_ilView[0]) ? s_ilView[0] : VK_NULL_HANDLE; }
+VkExtent2D  GetILExtent()     { return s_extent; }
 
-// The prev-frame colour history. Handed out unconditionally once it exists: it is
-// cleared to black on the first Execute, so a reader that samples it before any
-// capture gets black rather than undefined memory.
-VkImageView GetPrevColorView() { return s_prevColorView; }
+// Same image: its alpha is the RTAO visibility past moving objects. SSIL stays off
+// while DDGI lights the scene, so this is usually the only thing in it.
+VkImageView GetMovingAOView() { return (Enabled() && s_hasMoving && s_ilView[0]) ? s_ilView[0] : VK_NULL_HANDLE; }
+
+// Gather runs before the first capture when AO and SSIL are off.
+VkImageView GetPrevColorView() { return s_ready && s_prevColorCleared ? s_prevColorView : VK_NULL_HANDLE; }
 
 // NPC normal G-buffer: the skinned pass renders into it (after the prepass,
-// before Execute); GTAO samples it (binding 2). VK_NULL_HANDLE until EnsureRTs.
+// before Execute); GTAO samples it (binding 2). VK_NULL_HANDLE in a frame without targets.
 VkImage     GetNormalImage()  { return s_normImg; }
-VkImageView GetNormalView()   { return s_normView; }
+VkImageView GetNormalView()   { return s_ready ? s_normView : VK_NULL_HANDLE; }
 VkFormat    GetNormalFormat() { return kNormalFormat; }
 VkExtent2D  GetNormalExtent() { return s_normExtent; }
 
@@ -392,13 +406,12 @@ VkExtent2D  GetNormalExtent() { return s_normExtent; }
 // the same producer/consumer trap CapturePrevColor below already warns about.
 bool ResourcesWanted()
 {
-    return s_inited && !s_failed && (ps_r_ssao_enable || ps_r_ssil_enable || GatherPass::Wanted());
+    return s_inited && !s_failed && (ps_r_ssao_enable || WantsSSIL() || GatherPass::Wanted());
 }
 
 bool EnsureTargets(VkExtent2D sceneExtent)
 {
-    if (!ResourcesWanted()) return false;
-    return EnsureRTs(sceneExtent);
+    return s_ready = ResourcesWanted() && EnsureRTs(sceneExtent);
 }
 
 bool Init()
@@ -492,7 +505,6 @@ bool Init()
 void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
 {
     if (!Enabled()) return;
-    if (!EnsureRTs(sceneExtent)) return;
 
     // Keep the camera-local BLAS current (no-op unless r_rtao). Must be OUTSIDE a
     // render pass — it records acceleration-structure builds — which is why it
@@ -503,7 +515,7 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     const bool rt = ps_r_ssao_enable && ps_r_ssao_debug <= 1 && RTAOPass::Enabled();
     const bool hybrid = rt && ps_r_rtao == 2 && !ps_r_rtao_debug;
     const bool gtao = ps_r_ssao_enable && (!rt || hybrid);
-    const bool il = ps_r_ssil_enable != 0;
+    const bool il = WantsSSIL();
     if (rt) RTDyn::Update(cmd);
 
     // Reuse motion and depth, but never inherit another estimator's history.
@@ -523,7 +535,7 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
                             previousFrame + 1 == (u64)RV().frameIndex;
     const bool histUsable = continuous && mode == lastMode;
     const bool ilUsable = continuous && hadIL && ilAlpha > 0.f;
-    if (mode != lastMode)
+    if (mode != lastMode || il != s_hasIL)
         Msg("[VK AO] GTAO=%d RTAO=%d SSIL=%d alpha=%d temporal=%.2f",
             gtao, rt, il, rt && ps_r_rtao_alpha && RTScene::UsingRenderGeometry(), temporalAlpha);
     previousFrame = RV().frameIndex;
@@ -554,7 +566,8 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     const bool  reprojDepth = (histUsable || ilUsable) && !mvReady;
     const float reprojMode  = mvReady ? 1.0f : (reprojDepth ? 2.0f : 0.0f);
     VkImageView mvBind  = mvReady ? MotionVec::GetResultView() : s_prevColorView;  // placeholder is valid SHADER_READ, never sampled when !mvReady
-    float jitterPhase = float(s_frame) * 0.61803399f; jitterPhase -= std::floor(jitterPhase);
+    const double phase = double(s_frame) * 0.61803399;
+    const float jitterPhase = float(phase - std::floor(phase));
 
     // Reprojection constants for this slot. EnsureHistory rolls the MotionVec
     // cur/prev pair for THIS RV().frameIndex — the MV passes themselves run after us,
@@ -608,7 +621,10 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
         VkClearColorValue black{};
         VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdClearColorImage(cmd, s_prevColor, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-        ImageBarrier(cmd, s_prevColor, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ImageBarrier(cmd, s_prevColor, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         s_prevColorCleared = true;
     }
 
@@ -662,9 +678,9 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     push.filter[2] = gtao ? 0.f : 1.f;
     push.filter[3] = ilUsable ? 1.f : 0.f;
     push.dbg[0] = float(ps_r_ssao_debug);
-    push.dbg[1] = ps_r_ssil_enable ? 1.0f : 0.0f;   // SSIL: gather prev-frame colour
+    push.dbg[1] = il ? 1.0f : 0.0f;   // SSIL: gather prev-frame colour
     push.dbg[2] = kILFireClamp;
-    push.dbg[3] = ps_r_ssil_enable ? ps_r_ssil_strength : 0.0f;   // baked into IL → forward ssilBoost; 0 when off
+    push.dbg[3] = il ? ps_r_ssil_strength : 0.0f;   // baked into IL → forward ssilBoost; 0 when off
     push.temporal[0] = temporalOn ? temporalAlpha : 0.0f;          // EMA α (gather: gates jitter; blur: history weight)
     push.temporal[1] = temporalOn ? jitterPhase : 0.0f;            // per-frame slice/radial rotation (0 → spatial path)
     push.temporal[2] = reprojMode;                                 // 2 = depth+prevVP, 1 = MV target, 0 = same-pixel EMA
@@ -739,7 +755,7 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
             ImageBarrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         };
         copyHist(s_img[0], s_aoHist);
-        if (ilAlpha > 0.f)
+        if (ilAlpha > 0.f || rt)
             copyHist(s_ilImg[0], s_ilHist);
         s_histJitter[0] = jitterX;
         s_histJitter[1] = jitterY;
@@ -750,9 +766,16 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     s_temporalWasOn = temporalOn;
 
     s_hasResult = true;
+    s_hasIL = il;
+    s_hasMoving = rt;
 
     // Debug readback (r_ssao_debug): periodically copy the final AO to the host
     // buffer; a few frames later (fence-safe by frames-in-flight) log stats.
+    if (ps_r_ssao_debug && !s_dbgBuf.IsValid()) {
+        s_dbgBuf.Create(VkDeviceSize(s_extent.width) * s_extent.height * sizeof(u16) * 4,
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
+        if (s_dbgBuf.IsValid()) s_dbgMap = static_cast<u16*>(s_dbgBuf.Map());
+    }
     if (ps_r_ssao_debug && s_dbgMap) {
         if (s_dbgCountdown > 0 && --s_dbgCountdown == 0) {
             // Final is RGBA16F: texel i = [AO, view depth, variance, history length].
@@ -806,11 +829,13 @@ void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent)
     }
 }
 
-void CapturePrevColor(VkCommandBuffer cmd, VkImage srcImage, VkExtent2D srcExtent)
+void CapturePrevColor(VkCommandBuffer cmd, VkImage srcImage, VkExtent2D srcExtent, bool opaque)
 {
-    // Snapshot THIS frame's composited HDR scene (half-res, linear) into the
-    // history the NEXT frame reads. prevColor is SHADER_READ here (cleared on the
-    // first Execute, left SHADER_READ by the previous capture).
+    // SSIL and Gather share this allocation. Select one producer per frame.
+    if (opaque != (GatherPass::WantsPrevColor() && !WantsSSIL())) return;
+
+    // Snapshot THIS frame's HDR scene (half-res, linear) into the
+    // history the NEXT frame reads. A full blit needs no initial clear.
     //
     // ⚠ TWO READERS NOW, AND THE GATE HAS TO NAME BOTH. SSIL gathers it in the
     // horizon march; the final gather uses it as a screen-space radiance cache.
@@ -821,29 +846,18 @@ void CapturePrevColor(VkCommandBuffer cmd, VkImage srcImage, VkExtent2D srcExten
     // this history, and gating on the AO switch is exactly the trap the note above
     // describes — the cache would ask for a buffer nobody fills and quietly return
     // black hits.
-    if (!ResourcesWanted() || (ps_r_ssil_enable == 0 && !GatherPass::WantsPrevColor())
+    if (!s_ready || (!WantsSSIL() && !GatherPass::WantsPrevColor())
         || s_prevColor == VK_NULL_HANDLE
         || srcImage == VK_NULL_HANDLE)
         return;
 
-    // ⚠⚠ THE FIRST-USE CLEAR HAS TO LIVE HERE TOO. It used to sit in Execute, which
-    // does not run when AO is off — so with the gather as the only reader the flag
-    // below never flipped and this function refused every frame, for the whole run.
-    // Idempotent by the flag, not by the caller: whichever path reaches it first
-    // gives the image a defined layout, and the other one skips it.
-    if (!s_prevColorCleared) {
-        ImageBarrier(cmd, s_prevColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkClearColorValue black{};
-        VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        vkCmdClearColorImage(cmd, s_prevColor, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-        ImageBarrier(cmd, s_prevColor, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        s_prevColorCleared = true;
-    }
-
-    // src mip0 SHADER_READ → TRANSFER_SRC (ImageBarrier touches mip0 only, leaving
-    // the rest of the HDR mip chain SHADER_READ for the tonemap that follows).
-    ImageBarrier(cmd, srcImage,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    ImageBarrier(cmd, s_prevColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkImageLayout layout = opaque ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ImageBarrier(cmd, srcImage, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    constexpr auto readers = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    ImageBarrier(cmd, s_prevColor, s_prevColorCleared ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, readers, s_prevColorCleared ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
     VkImageBlit blit{};
     blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
@@ -853,11 +867,13 @@ void CapturePrevColor(VkCommandBuffer cmd, VkImage srcImage, VkExtent2D srcExten
     vkCmdBlitImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    s_prevColor, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
 
-    // src back to SHADER_READ (tonemap samples it); dst to SHADER_READ — this
+    // restore the source layout (tonemap samples it); dst to SHADER_READ — this
     // barrier also synchronizes the next frame's gather read (same queue, in
     // submission order), so the single history buffer needs no ping-pong.
-    ImageBarrier(cmd, srcImage,    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    ImageBarrier(cmd, s_prevColor, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    ImageBarrier(cmd, srcImage,    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
+    ImageBarrier(cmd, s_prevColor, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    s_prevColorCleared = true;
 }
 
 void Destroy()
@@ -878,7 +894,7 @@ void Destroy()
     if (s_pool)      { vkDestroyDescriptorPool(VulkanHW.m_Device, s_pool, nullptr); s_pool = VK_NULL_HANDLE; }
     if (s_setLayout) { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_setLayout, nullptr); s_setLayout = VK_NULL_HANDLE; }
     for (u32 i = 0; i < kFramesInFlight; ++i) { s_setGtao[i] = VK_NULL_HANDLE; s_setBlur[i] = VK_NULL_HANDLE; }
-    s_inited = false; s_failed = false; s_generation = 0; s_hasResult = false;
+    s_inited = false; s_failed = false; s_generation = 0; s_hasResult = false; s_hasIL = false; s_hasMoving = false;
 }
 
 }}  // namespace VK::SSAOPass

@@ -2,6 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #define ENV_SET 0
 #include "light_ubo.glsl"      // L + set0 lighting samplers
+#define VSM_SET 0
+#define VSM_GRASS_DIRECT
+#include "vsm_sample.glsl"
 #include "shadow_common.glsl"  // sunShadow
 #include "env_common.glsl"     // skyAmbient, rainVis
 #include "snow_displace.glsl"  // SnowDeformPress (dent albedo)
@@ -135,7 +138,7 @@ void main() {
     }
 
     float sunMask = max(dot(geomN, normalize(-L.sun_dir.xyz)), 0.0);
-    if (sunMask > 0.005) sunMask *= sunShadow(vWorldPos);
+    if (sunMask > 0.0) sunMask *= (L.shadow_params.w > 0.5 && sunSide() > 0 ? vsmSunShadowGrassDirect(vWorldPos, 0.0) : sunShadow(vWorldPos));
 
     // Matte: snow is diffuse. A touch of extra sky fill ("airy" soft look), no spec term.
     vec3 lighting = skyAmbient(geomN) * (L.sky_params.y * 1.08)

@@ -15,10 +15,12 @@
 // and sky — which is most of the light in the frame arriving from the wrong
 // place, and no amount of work downstream can put it back.
 //
-// ⚠ NO WIND. The raster sways these vertices in its vertex shader from the wind
-// state; the RT copy is the rest pose. A branch that moves 20 cm does not move
-// the indirect light it bounces, and a snapshot rebuilt every few seconds could
-// not follow the sway anyway.
+// Indirect rays keep the rest pose (gatherRestPose). The sun uses live wind.
+
+#ifdef SUN_RAYS
+#define TREE_WAVE_BINDING 6
+#include "ssfx_tree_wind.glsl"
+#endif
 
 layout(local_size_x = 64) in;
 
@@ -34,13 +36,13 @@ struct RtGroup {
     uint  flags;      // bit0 = 32-bit index pool, bit1 = alpha-tested material
     uint  mat;
     float uvScale;    // 1/2048 for trees (FTreeVisual quantisation)
-    uint  _pad0, _pad1, _pad2;
+    uint  leafMat, _pad1, _pad2;
 };
 const uint kGrpIB32 = 1u;
 
 // Mirrors VK::GpuTreeMeta (32 B) and VK::GpuTreeInstance (80 B).
 struct TreeMeta { vec3 sphere_P; float sphere_R; uint indexCount; uint ibFirst; uint firstVertex; uint flags; };
-struct TreeInst { mat4 xform; vec4 hemi; };
+struct TreeInst { mat4 xform; vec2 hemi; uint windClass; uint pad; };
 
 layout(std430, set = 0, binding = 0) readonly buffer TMeta   { TreeMeta metas[]; };
 layout(std430, set = 0, binding = 1) readonly buffer TXform  { TreeInst inst[];  };
@@ -54,7 +56,16 @@ layout(push_constant) uniform PC {
     uint triCap;
     uint _flags;
     uint _pad;
+#ifdef SUN_RAYS
+    vec4 params, setup, anim;
+    mat4 tiles;
+#endif
 } pc;
+
+#ifdef SUN_RAYS
+layout(std430, set = 0, binding = 7) buffer SunTiles { uint tiles[]; };
+#include "sun_tiles.glsl"
+#endif
 
 void main()
 {
@@ -72,6 +83,9 @@ void main()
     // std430 hands GLSL as the COLUMNS of a mat4 — so `xform * vec4(p,1)` is the
     // same product the tree vertex shader computes as `t.xform * vec4(aPos,1)`.
     const mat4 M = inst[jobs[j].x].xform;
+    // Same class as raster wind, even for mixed groups sharing an atlas.
+    const uint material = inst[jobs[j].x].windClass == 2u && g.leafMat != 0u
+                        ? g.leafMat : g.mat;
 
     PoolWords vb = PoolWords(g.vbAddr);
     PoolWords ib = PoolWords(g.ibAddr);
@@ -79,10 +93,18 @@ void main()
     const uint uvw  = g.tcOffset >> 2u;
     const bool ib32 = (g.flags & kGrpIB32) != 0u;
 
+#ifdef SUN_RAYS
+    for (uint t = jobs[j].w + gl_LocalInvocationID.x; t < min(tris, jobs[j].w + 64u); t += 64u) {
+#else
     for (uint t = gl_LocalInvocationID.x; t < tris; t += 64u) {
+#endif
         const uint tri = t0 + t;
         if (tri >= pc.triCap) break;
         const uint o = tri * 9u;
+#ifdef SUN_RAYS
+        vec3 lo = vec3(1e30);
+        vec2 hi = vec2(-1e30);
+#endif
 
         for (uint c = 0u; c < 3u; ++c) {
             const uint ii = m.ibFirst + t * 3u + c;
@@ -96,15 +118,31 @@ void main()
             const vec3 lp = vec3(uintBitsToFloat(vb.w[v + 0u]),
                                  uintBitsToFloat(vb.w[v + 1u]),
                                  uintBitsToFloat(vb.w[v + 2u]));
-            const vec3 wp = (M * vec4(lp, 1.0)).xyz;
+            const uint p  = vb.w[v + uvw];
+            const vec2 uv = vec2(float(int(p << 16) >> 16), float(int(p) >> 16)) * g.uvScale;
+            vec3 wp = (M * vec4(lp, 1.0)).xyz;
+#ifdef SUN_RAYS
+            wp += ssfxTreeWindWorld(wp, wp.y - M[3].y, uv.y, inst[jobs[j].x].windClass,
+                                    M[3].y, pc.params, pc.setup, pc.anim);
+            vec3 tile = (pc.tiles * vec4(wp, 1.0)).xyz;
+            lo = min(lo, tile);
+            hi = max(hi, tile.xy);
+#endif
             outPos[o + c * 3u + 0u] = wp.x;
             outPos[o + c * 3u + 1u] = wp.y;
             outPos[o + c * 3u + 2u] = wp.z;
-
-            const uint p  = vb.w[v + uvw];
-            const vec2 uv = vec2(float(int(p << 16) >> 16), float(int(p) >> 16)) * g.uvScale;
             outAttr[tri * 4u + 1u + c] = packHalf2x16(uv);
         }
-        outAttr[tri * 4u + 0u] = g.mat;
+        outAttr[tri * 4u + 0u] = material;
+#ifdef SUN_RAYS
+        float spread = max(0.0, -lo.z) * sunSlope;
+        ivec2 a = max(ivec2(0), ivec2(floor(lo.xy - spread)));
+        ivec2 b = min(ivec2(sunWidth - 1), ivec2(floor(hi + spread)));
+        for (int y = a.y; y <= b.y; ++y)
+            for (int x = a.x; x <= b.x; x = (x | 31) + 1) {
+                uint bits = (0xffffffffu << uint(x & 31)) & (0xffffffffu >> uint(max(0, (x | 31) - b.x)));
+                atomicOr(tiles[sunWord(ivec2(x, y))], bits);
+            }
+#endif
     }
 }

@@ -348,4 +348,12 @@ void BufferState::Require(VkCommandBuffer cmd, VkPipelineStageFlags2 stg, VkAcce
     stage = stg; access = acc;
 }
 
+void MemBarrier(VkCommandBuffer cmd, VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+    VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage)
+{
+    VkMemoryBarrier b{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    b.srcAccessMask = srcAccess; b.dstAccessMask = dstAccess;
+    vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 1, &b, 0, nullptr, 0, nullptr);
+}
+
 } // namespace VK

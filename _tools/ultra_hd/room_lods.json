@@ -1,0 +1,17 @@
+{
+  "$defaults": {"min_saving": 0.25},
+  "cordon_hd/refuge_desk": {},
+  "cordon_hd/oil_lamp": {},
+  "cordon_hd/kitchen_krujka": {},
+  "cordon_hd/refuge_cot_smooth": {},
+  "cordon_hd/refuge_throw_smooth": {},
+  "cordon_hd/stul_wood_01": {},
+  "cordon_hd/taburet_wood_01": {},
+  "cordon_hd/teapot_1": {},
+  "cordon_hd/refuge_gear": {},
+  "cordon_hd/desk_paper": {},
+  "cordon_hd/desk_tins": {},
+  "cordon_hd/refuge_stove": {},
+  "cordon_hd/refuge_logs": {},
+  "cordon_hd/refuge_litter": {}
+}

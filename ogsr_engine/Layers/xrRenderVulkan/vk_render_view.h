@@ -5,9 +5,8 @@
 // The recording passes used to read the live `Device` globals, which the next frame_move
 // rewrites -- the thing that makes a render thread impossible. CRender::Begin copies them
 // here once; recording code reads RV().<same field name as Device>.
-//   * the jitter (TAA/DLSS/FSR) lives ONLY in mFullTransform / mFullTransform_hud here;
-//     mFullTransformUnjit / _hudUnjit are the clean ones. (Device is still jittered too,
-//     until the last conversion group removes that.)
+//   * ApplyJitter shifts the world, HUD weapon and world-space HUD particle projections.
+//     The Unjit copies and Device matrices stay clean for motion history and game code.
 //   * frameIndex replaces Device.dwFrame as the "once per frame" key.
 // ⚠Only code that runs between Begin and End may use RV(): from frame logic (before
 // Begin) it is one frame old.

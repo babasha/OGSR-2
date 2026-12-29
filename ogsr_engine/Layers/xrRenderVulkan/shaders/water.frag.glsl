@@ -113,6 +113,13 @@ void main()
     vec2  suv0 = gl_FragCoord.xy * L.ao_params.xy;
     float zScn = textureLod(uSceneDepth, suv0, 0.0).r;
     if (gl_FragCoord.z > zScn + 1e-6) discard;
+#ifndef WATER_LEAN
+    // The near grid keeps a quad whole when any corner of it is wet, so half a metre of it
+    // hangs over dry ground around a small pool. Water ends where the level's own sheet ends.
+    // The height is stored for the whole sheet, also where the bank covers it.
+    if (pc.basin.y > 0.5 && textureLod(uPoolMask, (vWorldPos.xz - W.p6.yz) / W.p6.w, 0.0).r < -9000.0
+        && textureLod(uWaterSurf, (vWorldPos.xz - W.p6.yz) / W.p6.w, 0.0).b < -9000.0) discard;
+#endif
 
     // ---- geometry ---------------------------------------------------------
     vec3  toEye = L.eye_pos.xyz - vWorldPos;
@@ -179,7 +186,8 @@ void main()
     // What is left of the LONG swell here — the waves that run up a shore, bare
     // the bottom and break into foam. Drives the swash and the foam band below.
     float energy  = waterSwellEnergy(fetch) * shelter;
-    vec4  field   = waterField(vWorldPos.xz, dist, fetch, shelter);
+    vec4 spectrum;
+    vec4 field = waterField(vWorldPos.xz, dist, fetch, shelter, spectrum);
     vec2  dh      = field.yz;
     float lod   = clamp(1.0 - dist / max(W.p3.x, 1.0), 0.0, 1.0) * 0.85 + 0.15;
 
@@ -621,7 +629,7 @@ void main()
     // where waves really break, instead of symmetrically around the peak.
 #ifndef WATER_LEAN
     if (W.p13.x > 0.5 && W.p13.y > 0.0) {
-        float jf = waterFFTFoam(vWorldPos.xz, fetch, shelter);
+        float jf = clamp(spectrum.w * W.p13.y, 0.0, 1.0);
         if (jf > 0.002) {
             // Torn and drifting, for the same reason the whitecaps above are:
             // foam that holds still on a moving wave reads as painted on.
@@ -694,8 +702,7 @@ void main()
         // from "the fetch gate has decided this pool is too small for it", and
         // those two have nothing in common but the symptom.
         else if (dbg == 9) {
-            vec2  fsl; float fmx;
-            vec4  ff = waterFFTAll(vWorldPos.xz, fetch, shelter, fsl, fmx);
+            vec4 ff = spectrum;
             c = vec3(clamp(ff.y * 2.0, 0.0, 1.0), clamp(ff.w, 0.0, 1.0), clamp(-ff.y * 2.0, 0.0, 1.0));
         }
         else if (dbg == 7) {

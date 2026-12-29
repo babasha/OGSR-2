@@ -77,6 +77,8 @@
 #define DDGI_SET      0
 #define DDGI_B_CONSTS 0
 #include "ddgi_common.glsl"
+#define WORK_SET 1
+#include "ddgi_work.glsl"
 
 layout(std430, set = 0, binding = 1) readonly buffer DDGIRays  { vec4 rayIn[]; };
 // Per-ray relocation hints written by the same trace: bit 0 = the ray stopped on
@@ -128,7 +130,7 @@ shared uint sInactive;   // classification: probes with no geometry in their cel
 
 void main()
 {
-    const int probe = int(gl_GlobalInvocationID.x);
+    const int probe = scheduledProbe(gl_GlobalInvocationID.x);
 
     if (gl_LocalInvocationIndex == 0u) {
         sSeen = 0u; sBuried = 0u; sMoved = 0u; sOffMM = 0u; sBack = 0u; sHits = 0u;
@@ -154,7 +156,7 @@ void main()
     const int   rays = (ddgiFixedRays() > 0) ? ddgiFixedRays() : ddgi.dims.w;
     const float sp   = ddgiSpacing(casc);
 
-    const ivec3 absC = ddgiSlotToAbs(ddgiSlotCoord(probe), ddgi.base[casc].xyz);
+    const ivec3 absC = ddgiSlotToAbs(ddgiSlotCoord(probe), casc);
     const ivec2 tex  = ddgiOffsetTexel(gp);
 
     // A slot that scrolled in this update was traced from the bare lattice (see

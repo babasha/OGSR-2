@@ -38,7 +38,7 @@ namespace VK
 //
 //   VK::RenderingBuilder(ctx.extent)
 //       .Color(ctx.colorView)
-//       .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE)
+//       .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_NONE)
 //       .BeginFlipped(cmd);
 //
 // A builder is a plain value: keep one alive and Begin() it again after
@@ -123,6 +123,14 @@ public:
         m_depth.storeOp     = store;
         m_depth.clearValue.depthStencil = { clearDepth, 0 };
         m_hasDepth = (view != VK_NULL_HANDLE);
+        return *this;
+    }
+
+    // The depth is tested and sampled in one scope, never written (SceneDepthToReadOnly).
+    RenderingBuilder& DepthReadOnly(VkImageView view)
+    {
+        Depth(view, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_NONE);
+        m_depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
         return *this;
     }
 

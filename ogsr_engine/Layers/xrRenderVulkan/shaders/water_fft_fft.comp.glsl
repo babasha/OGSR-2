@@ -34,10 +34,7 @@ shared vec2 sh[WFFT_N];
 
 uint bitrev8(uint x)
 {
-    x = ((x & 0x55u) << 1) | ((x & 0xAAu) >> 1);
-    x = ((x & 0x33u) << 2) | ((x & 0xCCu) >> 2);
-    x = ((x & 0x0Fu) << 4) | ((x & 0xF0u) >> 4);
-    return x & 0xFFu;
+    return bitfieldReverse(x) >> 24u;
 }
 
 ivec3 coord(uint i, uint line, uint layer)

@@ -1,0 +1,488 @@
+; Back room of the red house south of the village street. Floor Y = -19.896.
+; Mesh (relative to meshes, no extension), X Y Z, yaw in degrees.
+; Optional point light on the same row: height above pivot, range, RGB.
+
+; Tea for two by the west window
+cordon_hd\stol_obedenniy       -205.02 -19.896 -162.72 90
+cordon_hd\taburet_wood_01      -204.12 -19.896 -162.34 13
+cordon_hd\stul_wood_01         -204.960 -19.896 -163.910 164
+cordon_hd\oil_lamp             -205.33 -19.092 -162.60 -24 0.168 3.8 1.15 0.78 0.43
+cordon_hd\teapot_1             -205.27 -19.091 -163.06 -14
+cordon_hd\kitchen_krujka       -205.02 -19.0917 -163.32 63
+cordon_hd\kitchen_krujka       -204.61 -19.0917 -162.62 -24
+cordon_hd\item_tarelka         -204.76 -19.0919 -163.00 0
+equipments\item_food_hleb     -204.76 -19.073 -163.00 24
+equipments\item_book_open_01  -204.78 -19.091 -162.26 83
+cordon_hd\butilka_1            -205.45 -19.092 -162.09 -11
+cordon_hd\water                -205.32 -19.092 -162.13 -94
+food\conserv1                 -205.22 -19.091 -162.32 32
+food\conserv1                 -205.22 -19.038 -162.32 -13
+
+; Dry supplies and a reading light in the corner opposite the stove
+physics\box\box_wood_01       -205.120 -19.896 -161.020 4
+cordon_hd\oil_lamp             -205.330 -19.090 -160.900 -18 0.168 3.1 1.02 0.65 0.32
+equipments\item_book_02       -204.940 -19.090 -161.060 12
+equipments\item_book_03       -204.940 -19.051 -161.060 3
+equipments\item_fmradio       -205.360 -19.090 -161.280 -32
+cordon_hd\kitchen_krujka       -204.890 -19.0906 -160.730 152
+equipments\item_sleeping      -202.170 -19.888 -164.380 12
+
+; Cookware by the tiled stove and water by the door
+physics\stul\taburet_wood_01  -202.13 -19.896 -161.92 -7
+physics\decor\kitchen_kastrula -202.13 -19.317 -161.92 9
+physics\decor\kitchen_kastrula_up -202.12 -19.00 -161.92 9
+
+; 01-02 | Shchukin brothers, west house. Shared camera and field journal.
+physics\krovati\martess01            -242.140 -20.032 -153.500 90
+equipments\item_rukzak               -242.140 -19.913 -154.180 97
+physics\krovati\martess01            -238.410 -20.032 -155.830 90
+equipments\item_sleeping             -238.410 -19.906 -155.150 97
+physics\stol\stol_4                  -240.340 -20.014 -157.930 180
+physics\light\oil_lamp               -239.740 -19.115 -157.850 197  0.22 4.6 1.12 0.74 0.40
+equipments\item_fotocamera           -240.770 -19.114 -158.030 203
+equipments\item_book_open_01         -240.220 -19.116 -157.820 185
+physics\decor\kitchen_krujka         -240.950 -19.116 -157.670 157
+physics\stul\taburet_wood_01         -240.350 -20.014 -156.990 170
+ogse\sleeping_bag                    -238.760 -20.031 -157.830 12
+
+; 03 | Prokhor, front room of the southwest house. Letters and hot tea.
+ogse\sleeping_bag                    -218.940 -20.023 -158.980 90
+physics\decor\bag_01                 -219.390 -20.021 -158.290 -5
+physics\box\box_wood_01              -220.300 -20.020 -157.590 0
+physics\light\oil_lamp               -220.510 -19.214 -157.480 17  0.22 3.7 1.12 0.74 0.40
+equipments\item_book_01              -220.160 -19.215 -157.680 8
+physics\decor\kitchen_krujka         -220.070 -19.215 -157.340 33
+equipments\item_chaynik              -220.290 -20.021 -158.320 40
+
+; 04 | Kesha, rear room. Keep the existing bed and its approach clear.
+physics\box\box_wood_01              -223.680 -20.020 -166.460 0
+physics\light\oil_lamp               -223.890 -19.214 -166.350 17  0.22 3.7 1.12 0.74 0.40
+physics\decor\butilka_1              -223.420 -19.215 -166.640 9
+physics\decor\kitchen_krujka         -223.600 -19.215 -166.400 20
+food\conserv1                        -223.460 -19.216 -166.200 5
+equipments\item_sleeping             -224.460 -20.012 -166.410 0
+physics\decor\vedro_01               -221.070 -20.022 -166.680 12
+
+; 05 | Lekar, cellar infirmary. Supplies beside the patient area.
+physics\light\oil_lamp               -213.260 -22.541 -125.930 17  0.22 4.6 1.14 0.86 0.57
+equipments\item_aptechka             -212.800 -22.542 -126.560 7
+equipments\item_aptechka             -212.800 -22.504 -126.560 -3
+equipments\item_bandage              -212.820 -22.528 -126.340 15
+gwr\food\water\water                 -212.960 -22.542 -126.690 0
+
+; 06 | Byvaly, opposite the medic. A spare roll and radio.
+ogse\sleeping_bag                    -212.180 -23.185 -121.970 0
+physics\box\box_wood_01              -214.420 -23.146 -123.040 0
+physics\light\oil_lamp               -214.630 -22.340 -122.930 17  0.22 3.1 1.12 0.74 0.40
+equipments\item_fmradio              -214.190 -22.341 -123.190 44
+equipments\item_book_01              -214.300 -22.341 -122.900 -5
+
+; 07 | Tsvirnya, rear of workshop, beside existing cot.
+
+; 08-09 | Wolf and Fanat, north house. Duty desk and packed bedding.
+equipments\item_rukzak               -192.200 -19.489 -131.240 -7
+equipments\item_sleeping             -189.230 -19.482 -130.130 97
+physics\stol\stol_4                  -191.050 -19.490 -130.360 0
+physics\light\oil_lamp               -191.650 -18.591 -130.360 17  0.22 4.5 1.12 0.74 0.40
+equipments\item_transiver            -190.530 -18.591 -130.240 10
+equipments\item_book_03              -191.110 -18.592 -130.490 -18
+equipments\item_compas               -191.530 -18.591 -130.680 9
+physics\decor\kitchen_krujka         -190.600 -18.592 -130.670 20
+physics\stul\stul_wood_01            -191.040 -19.490 -131.310 180
+
+; 10 | Vanka Samorez, eastern alcove at sleep4. Existing mattress.
+physics\box\inv_box_zelen              -186.770 -19.490 -132.720 90
+physics\light\oil_lamp               -187.050 -19.067 -132.700 17  0.22 3.7 1.12 0.74 0.40
+physics\box\inv_rembox               -186.710 -19.067 -132.780 0
+physics\decor\kitchen_krujka         -186.470 -19.068 -132.620 30
+
+; 11-12 | Egor Chuvak and Valik Partizan, watch relief by west gate.
+physics\krovati\martess01            -223.910 -19.691 -128.690 0
+equipments\item_sleeping             -224.590 -19.565 -128.690 7
+physics\krovati\martess01            -220.570 -19.634 -133.910 90
+physics\box\box_wood_01              -224.910 -19.687 -129.630 0
+physics\light\oil_lamp               -225.120 -18.881 -129.520 17  0.22 4.8 1.12 0.74 0.40
+equipments\item_book_03              -224.760 -18.882 -129.690 12
+gwr\food\water\water                 -224.690 -18.882 -129.370 0
+physics\balon\kanistra               -225.060 -19.687 -130.490 7
+physics\decor\bag_01                 -224.690 -19.631 -133.300 8
+
+; 13 | Lyonya Sedoy, back room by the south window. Journals.
+physics\decor\bag_01                 -190.780 -19.491 -135.080 7
+physics\box\box_wood_01              -190.330 -19.490 -138.050 0
+physics\light\oil_lamp               -190.540 -18.684 -137.940 17  0.22 4.2 1.12 0.74 0.40
+equipments\item_book_open_01         -190.240 -18.685 -138.190 -6
+physics\decor\kitchen_krujka         -190.100 -18.685 -137.800 22
+equipments\item_sleeping             -192.650 -19.482 -138.070 0
+physics\stol\stol_5                  -191.600 -19.489 -138.030 0
+equipments\item_book_02              -192.080 -18.886 -137.980 -7
+equipments\item_book_01              -192.080 -18.847 -137.980 6
+equipments\item_book_01              -191.440 -18.886 -138.010 7
+gwr\food\water\water                 -191.020 -18.886 -137.920 8
+physics\stul\taburet_wood_01         -191.790 -19.490 -137.300 8
+
+; 14-15 | Fedka Gonets and Vitka Agressor, east house guard quarters.
+physics\krovati\martess01            -176.510 -19.935 -165.010 90
+equipments\item_sleeping             -176.510 -19.809 -164.330 97
+physics\krovati\martess01            -171.320 -19.935 -164.900 90
+equipments\item_rukzak               -171.320 -19.816 -165.580 97
+physics\stol\stol_4                  -174.100 -19.931 -165.720 0
+physics\light\oil_lamp               -173.530 -19.032 -165.730 17  0.22 4.9 1.12 0.74 0.40
+equipments\item_gasmask1             -174.500 -18.963 -165.800 4
+equipments\item_pda                  -174.100 -19.033 -165.690 -7
+gwr\food\water\water                 -173.720 -19.033 -165.460 0
+food\conserv1                        -174.620 -19.034 -165.480 14
+physics\stul\lavochka_02             -174.240 -19.932 -164.870 0
+physics\box\box_wood_tara            -175.450 -19.937 -165.720 4
+physics\decor\bag_01                 -172.320 -19.932 -165.740 -3
+physics\balon\bidon                  -172.730 -19.931 -162.650 0
+physics\balon\kanistra               -172.270 -19.931 -162.670 31
+physics\stul\taburet_wood_01         -175.490 -19.931 -164.690 -10
+
+; 16 | Musician, west room of east house. Instrument on chest, clear of the stove.
+physics\krovati\martess01            -180.100 -19.935 -165.710 0
+equipments\item_guitar               -178.790 -19.507 -164.790 0
+equipments\item_harmonica            -178.580 -19.395 -158.721 8
+
+; 17 | Fedya Sunduk, east house entry room, freight and provisions.
+physics\krovati\martess01            -180.100 -19.935 -158.480 0
+equipments\item_sleeping             -179.420 -19.809 -158.480 7
+physics\box\box_wood_tara            -178.460 -19.937 -158.520 0
+physics\stul\taburet_wood_01         -181.120 -19.931 -161.190 8
+physics\light\oil_lamp               -181.120 -19.352 -161.190 17  0.22 3.6 1.12 0.74 0.40
+physics\decor\kitchen_krujka         -180.990 -19.353 -161.080 5
+gwr\food\water\water                 -180.520 -19.932 -161.040 0
+
+; A visitor roll in the front room of the red house.
+physics\krovati\martess01            -205.120 -19.900 -157.270 90
+equipments\item_sleeping             -205.120 -19.774 -156.590 97
+equipments\item_rukzak               -205.230 -19.472 -159.860 97
+physics\box\box_wood_01              -203.740 -19.896 -156.820 0
+physics\light\oil_lamp               -203.950 -19.090 -156.710 17  0.22 3.5 1.12 0.74 0.40
+equipments\item_chaynik              -203.580 -19.091 -156.870 12
+physics\decor\kitchen_krujka         -203.560 -19.091 -156.570 33
+
+; Kitchen behind the south fence. Leave the village patrol lane open.
+physics\stol\stol_obedenniy          -216.260 -20.339 -154.580 0
+physics\light\oil_lamp               -216.820 -19.534 -154.270 17  0.22 4.1 1.12 0.74 0.40
+physics\decor\kitchen_kastrula       -216.330 -19.534 -154.490 10
+physics\decor\kitchen_kastrula_up    -216.330 -19.210 -154.490 10
+equipments\item_food_hleb            -215.860 -19.534 -154.600 31
+physics\decor\kitchen_miska          -216.810 -19.535 -154.910 4
+physics\decor\kitchen_lojka          -216.600 -19.533 -154.930 4
+physics\decor\kitchen_miska          -216.270 -19.535 -154.930 6
+physics\decor\kitchen_krujka         -215.680 -19.535 -154.910 15
+physics\decor\butilka_1              -215.710 -19.535 -154.250 -5
+food\conserv1                        -215.960 -19.536 -154.250 21
+physics\stul\lavochka_02             -216.260 -20.322 -155.420 3
+physics\stul\taburet_wood_01         -215.090 -20.350 -154.560 14
+physics\balon\bidon                  -217.570 -20.399 -154.480 0
+physics\decor\vedro_01               -218.160 -20.424 -154.430 12
+
+; Covered water barrels and wash stand outside the north house.
+physics\balon\bochka_open_1          -190.020 -20.121 -142.570 0
+physics\balon\bochka_close_1         -190.890 -20.117 -142.530 13
+physics\balon\bidon                  -191.310 -20.189 -143.370 -8
+physics\stul\lavochka_02             -188.500 -20.111 -142.400 0
+physics\decor\kitchen_miska          -188.860 -19.744 -142.400 0
+physics\decor\kitchen_krujka         -188.080 -19.744 -142.400 18
+physics\decor\vedro_01               -188.530 -20.166 -143.080 20
+physics\balon\kanistra               -189.290 -20.157 -143.020 12
+
+; South verge, freight sorting and a small repair table.
+physics\stol\stol_4                  -195.350 -20.219 -151.410 0
+dynamics\devices\dev_instrument_1\dev_instrument_1 -195.880 -19.320 -151.490 4
+equipments\item_akkumuliator         -194.860 -19.320 -151.550 10
+physics\box\inv_rembox               -195.220 -19.320 -151.200 -8
+physics\light\oil_lamp               -195.450 -19.320 -151.620 17  0.22 3.6 1.12 0.74 0.40
+physics\stul\taburet_wood_01         -194.200 -20.208 -151.420 8
+physics\box\box_wood_01              -198.060 -20.241 -151.210 -4
+physics\balon\kanistra               -196.600 -20.225 -151.160 44
+physics\balon\kanistra               -196.980 -20.238 -151.120 18
+
+; Well: one bucket for drawing water, one to carry it home.
+physics\decor\vedro_01               -193.640 -20.230 -150.690 22
+
+; Break area outside the southwest fence.
+physics\stul\lavochka_02             -214.730 -20.382 -152.230 0
+physics\box\box_wood_01              -213.430 -20.369 -152.380 0
+physics\light\oil_lamp               -213.640 -19.563 -152.270 17  0.22 3.2 1.12 0.74 0.40
+physics\decor\kitchen_krujka         -213.300 -19.564 -152.150 44
+food\conserv1                        -213.230 -19.565 -152.480 0
+physics\decor\bag_01                 -215.260 -20.398 -151.640 4
+
+; The patrol follows the west fence. Keep the shoulder clear.
+physics\box\box_wood_01              -213.620 -20.422 -154.480 6
+equipments\item_rukzak               -213.720 -19.615 -154.480 17
+gwr\food\water\water                 -213.310 -19.617 -154.330 7
+physics\stul\lavochka_02             -213.480 -20.470 -155.510 3
+
+; Musician yard: seating off the approach to the door.
+physics\stul\lavochka_02             -180.060 -20.262 -156.780 0
+physics\stul\taburet_wood_01         -181.420 -20.255 -156.420 12
+physics\box\box_wood_tara            -178.460 -20.265 -156.730 -3
+physics\decor\vedro_01               -177.580 -20.258 -156.670 16
+physics\stul\taburet_wood_01         -179.630 -20.233 -156.010 17
+physics\decor\kitchen_krujka         -179.680 -19.655 -156.040 0
+physics\decor\butilka_1              -179.480 -19.655 -155.980 0
+
+; Wind power, battery charging and aerial services. Optional local pitch and roll follow @.
+rookie_grid\posts                        -205.000 -20.000 -145.000 0
+rookie_grid\wires                        -205.000 -20.000 -145.000 0
+rookie_grid\brackets                     -205.000 -20.000 -145.000 0
+physics\decor\prt\vetrogenerator_prt1    -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt2    -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt3    -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt4    -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt5    -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt6    -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt7    -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt8    -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt9    -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt10   -191.400 -12.420 -134.250 180
+physics\decor\prt\vetrogenerator_prt11   -191.400 -12.420 -134.250 180
+physics\box\box_wood_01                  -205.090 -20.583 -149.690 0
+equipments\item_akkumuliator             -205.280 -19.777 -149.580 0
+equipments\item_akkumuliator             -204.910 -19.777 -149.580 0
+physics\box\inv_rembox                   -205.110 -19.777 -149.920 3
+
+; Electric pendants on the six service drops, cellar branch and street brackets.
+physics\light\lampa_provod_02            -240.000 -16.990 -154.100 0  -1.16 3.85 0.77 0.68 0.50
+physics\light\lampa_provod_02            -220.400 -17.400 -158.250 0  -1.16 3.85 0.77 0.68 0.50
+physics\light\lampa_provod_02            -203.180 -17.020 -158.480 0  -1.16 3.85 0.77 0.68 0.50
+physics\light\lampa_provod_02            -173.580 -17.320 -163.600 0  -1.16 7.4 0.68 0.54 0.35
+physics\light\lampa_provod_02            -178.620 -17.320 -163.680 0  -1.16 3.85 0.77 0.68 0.50
+physics\light\lampa_provod_02            -191.200 -16.870 -136.850 0  -1.16 3.85 0.77 0.68 0.50
+physics\light\lampa_provod_02            -191.000 -16.870 -131.000 0  -1.16 3.85 0.77 0.68 0.50
+physics\light\lampa_provod_02            -224.050 -16.210 -132.730 0  -1.16 3.85 0.77 0.68 0.50
+physics\light\lampa_provod_02            -211.080 -20.560 -125.500 0  -1.16 3.85 0.77 0.68 0.50
+physics\light\lampa_provod_02            -208.220 -20.080 -127.550 0  -1.16 3.85 0.77 0.68 0.50
+physics\light\lampa_provod_02            -212.640 -15.630 -142.880 0  -1.17 5.9 1.16 0.93 0.61
+physics\light\lampa_provod_02            -212.250 -15.850 -153.670 0  -1.17 5.9 1.16 0.93 0.61
+physics\light\lampa_provod_02            -206.000 -15.700 -150.360 0  -1.17 5.9 1.16 0.93 0.61
+
+; Shchukins: snapshots, a shared cupboard and camera case.
+equipments\item_foto1                    -241.930 -18.390 -151.930 0 @ -90 -5
+equipments\item_foto2                    -239.050 -18.510 -151.930 0 @ -90 3
+physics\decor\kartina04                  -242.990 -18.480 -155.140 -90
+physics\shkaf\stelag_02                  -242.550 -20.016 -157.430 -90
+physics\box\inv_box_zelen                -241.610 -20.028 -157.600 90
+equipments\item_book_02                  -241.530 -19.605 -157.590 82
+
+; Prokhor and Kesha: old pictures, trunk and keepsakes.
+physics\decor\kartina_01                 -218.556 -18.360 -158.620 90
+physics\decor\kartina05                  -218.556 -18.390 -158.090 90
+physics\decor\kartina03                  -223.340 -18.390 -169.655 180
+physics\box\inv_box_zelen                -224.450 -20.020 -168.530 0
+
+; Red house: pantry, visitors locker and pictures saved from the ruined half.
+physics\decor\kartina04                  -205.690 -18.340 -161.880 -90
+physics\decor\kartina06                  -205.690 -18.410 -161.220 -90
+physics\shkaf\stelag_02                  -202.240 -19.896 -160.700 0
+physics\box\inv_box_zelen                -205.230 -19.896 -159.860 90
+physics\decor\kartina_02                 -201.500 -18.420 -157.080 90
+
+; East house: route map, locked stores and hunting trophies.
+physics\decor\plakat_map_gold_01         -175.320 -18.260 -166.350 0
+physics\box\inv_safe                     -171.030 -19.931 -163.410 90
+equipments\item_gasmask1                 -171.560 -18.230 -166.290 0 @ 90 12
+equipments\item_krovosos_jaw             -172.010 -18.310 -166.370 0 @ 90 0
+equipments\item_psevdodog_tail           -171.090 -18.380 -166.376 0 @ 90 -15
+equipments\item_boar_leg                 -170.562 -18.330 -165.600 -90 @ 90 22
+
+; Music room: wall art, records, tape player and a travel case.
+physics\decor\kartina04                  -181.433 -18.270 -162.960 -90
+physics\decor\kartina_02                 -181.433 -18.380 -162.290 -90
+equipments\item_gramplastinka            -180.620 -18.230 -161.780 180 @ 90 0
+equipments\item_gramplastinka            -180.220 -18.460 -161.780 180 @ 90 0
+physics\box\inv_box_zelen                -178.790 -19.931 -165.020 0
+equipments\mafon                         -178.470 -19.408 -158.480 0
+
+; Northern house: wall chart at the duty desk, keepsakes and storage.
+physics\decor\kartina03                  -192.490 -17.990 -129.780 0
+physics\decor\kartina05                  -191.860 -18.040 -129.780 0
+physics\decor\plakat_map_gold_01         -188.300 -17.890 -137.110 -90
+physics\decor\kartina06                  -192.860 -17.970 -138.610 180
+
+; West sentries and the cellar: salvaged storage, field supplies.
+physics\decor\kartina03                  -225.390 -18.020 -131.060 -90
+physics\box\inv_box_zelen                -225.030 -19.687 -131.700 0
+equipments\item_gasmask1                 -224.980 -19.195 -131.840 90
+physics\decor\kartina05                  -209.825 -21.530 -125.140 90
+physics\decor\kartina06                  -209.825 -21.530 -124.650 90
+dynamics\devices\dev_bandage\dev_bandage_trash -213.530 -23.179 -123.580 32
+
+; Water reserve at the well. Full bottles on top, returned glass and cans below.
+physics\box\box_wood_01                  -191.440 -20.196 -150.660 0
+gwr\food\water\water                     -191.740 -19.390 -150.820 0
+gwr\food\water\water                     -191.740 -19.390 -150.675 5
+gwr\food\water\water                     -191.740 -19.390 -150.530 10
+gwr\food\water\water                     -191.605 -19.390 -150.820 17
+gwr\food\water\water                     -191.605 -19.390 -150.675 22
+gwr\food\water\water                     -191.605 -19.390 -150.530 27
+gwr\food\water\water                     -191.470 -19.390 -150.820 34
+gwr\food\water\water                     -191.470 -19.390 -150.675 39
+gwr\food\water\water                     -191.470 -19.390 -150.530 44
+gwr\food\water\water                     -191.335 -19.390 -150.820 51
+gwr\food\water\water                     -191.335 -19.390 -150.675 56
+gwr\food\water\water                     -191.335 -19.390 -150.530 61
+physics\decor\kitchen_krujka             -191.170 -19.390 -150.510 41
+physics\balon\bidon                      -192.660 -20.232 -150.510 0
+physics\decor\musor_konteyner_01         -223.590 -19.950 -141.140 0
+physics\street_prop\trash_bucket_01      -221.930 -19.946 -141.120 0
+physics\street_prop\trash_bucket_01      -216.010 -20.379 -152.150 0
+
+; Discarded bottles and opened tins at benches, cooking and collection stops.
+gwr\food\water\water_trash               -225.910 -19.750 -143.600 217 @ 90 0
+gwr\food\water\water_trash               -224.500 -19.926 -142.370 31 @ 90 0
+gwr\food\water\water_trash               -222.700 -19.961 -143.000 28 @ 90 0
+gwr\food\water\water_trash               -220.020 -19.954 -142.650 128 @ 90 0
+gwr\food\water\water_trash               -217.010 -20.266 -155.550 123 @ 90 0
+gwr\food\water\water_trash               -212.410 -20.020 -143.210 81 @ 90 0
+gwr\food\water\water_trash               -209.560 -20.004 -141.910 99 @ 90 0
+gwr\food\water\water_trash               -205.410 -20.036 -142.280 130 @ 90 0
+gwr\food\water\water_trash               -205.800 -20.009 -141.530 271 @ 90 0
+gwr\food\water\water_trash               -189.650 -20.137 -143.420 50 @ 90 0
+gwr\food\water\water_trash               -187.310 -20.083 -142.670 230 @ 90 0
+gwr\food\water\water_trash               -186.580 -20.083 -142.580 108 @ 90 0
+gwr\food\water\water_trash               -191.220 -20.084 -149.140 140 @ 90 0
+gwr\food\water\water_trash               -191.030 -20.127 -149.640 81 @ 90 0
+gwr\food\water\water_trash               -214.400 -20.346 -151.880 185 @ 90 0
+gwr\food\water\water_trash               -212.730 -20.373 -151.360 16 @ 90 0
+gwr\food\water\water_trash               -181.170 -20.206 -156.510 155 @ 90 0
+gwr\food\water\water_trash               -178.370 -20.187 -156.240 260 @ 90 0
+food\konserva_sardina_open               -214.610 -20.049 -143.530 26
+food\konserva_sardina_open               -207.930 -20.345 -153.880 26
+food\konserva_sardina_open               -187.560 -20.106 -142.450 26
+food\konserva_sardina_open               -180.820 -20.232 -156.130 26
+gwr\food\kefir\kefir_trash               -209.710 -20.433 -151.850 177 @ 90 0
+gwr\food\water\water_trash               -205.100 -19.858 -161.920 58 @ 90 0
+gwr\food\water\water_trash               -174.380 -19.893 -165.110 30 @ 90 0
+gwr\food\water\water_trash               -180.160 -19.893 -164.820 25 @ 90 0
+
+; Open pantry beside the stove and the brothers photo archive.
+gwr\food\water\water                     -202.690 -18.217 -160.710 0
+gwr\food\water\water                     -202.560 -18.217 -160.680 12
+food\conserv1                            -202.300 -18.218 -160.750 0
+food\conserv1                            -202.300 -18.165 -160.750 22
+equipments\item_chaynik                  -201.990 -18.221 -160.700 19
+physics\decor\kitchen_miska              -202.630 -18.577 -160.750 8
+physics\decor\kitchen_krujka             -202.380 -18.577 -160.830 23
+physics\decor\kitchen_krujka             -202.160 -18.577 -160.830 -8
+equipments\item_tarelka                  -201.900 -18.577 -160.750 0
+physics\box\inv_rembox                   -202.660 -19.080 -160.700 0
+equipments\item_akkumuliator             -202.050 -19.080 -160.700 0
+equipments\item_book_03                  -202.460 -19.441 -160.710 90
+equipments\item_book_01                  -202.460 -19.402 -160.710 86
+physics\decor\teapot_1                   -201.960 -19.440 -160.730 0
+physics\box\inv_rembox                   -242.560 -19.920 -157.670 90
+equipments\item_book_01                  -242.530 -18.337 -157.750 90
+equipments\item_book_03                  -242.530 -18.298 -157.750 83
+equipments\item_fotocamera               -242.550 -18.335 -157.250 90
+equipments\item_book_03                  -242.530 -18.697 -157.110 0
+equipments\item_fmradio                  -242.510 -18.696 -157.800 86
+equipments\item_aptechka                 -242.520 -19.201 -157.130 0
+gwr\food\water\water                     -242.490 -19.201 -157.850 0
+physics\decor\kitchen_krujka             -242.470 -19.201 -157.610 0
+
+; Red house | architectural relief, visual only
+cordon_hd\hearth               -202.128 -18.541 -163.212 0
+cordon_hd\west_sill            -205.975 -18.245 -163.38 0
+cordon_hd\south_sill           -203.15 -18.956 -166.061 0
+cordon_hd\brick_west           -206.048 -18.461 -160.842 0
+cordon_hd\brick_room           -205.714 -18.188 -165.162 0
+cordon_hd\brick_south          -200.569 -18.197 -166.276 0
+cordon_hd\brick_back           -200.664 -18.238 -165.941 0
+cordon_hd\brick_street         -202.734 -18.358 -155.83 0
+cordon_hd\brick_partition      -201.648 -17.798 -165.408 0
+cordon_hd\stack                -201.614 -15.015 -163.213 0
+cordon_hd\roof_remnants        -200.705 -14.987 -157.739 0
+cordon_hd\west_eaves           -206.122 -16.794 -159.75 0
+
+; Red house | windblown litter and fallen plaster
+cordon_hd\fall_masonry         -202.349 -19.861 -165.155 0
+cordon_hd\fall_bed             -204.276 -19.878 -164.989 0
+cordon_hd\fall_pages           -203.637 -19.856 -164.28 0
+cordon_hd\fall_ash             -202.563 -19.886 -163.246 0
+cordon_hd\fall_table           -204.914 -19.856 -162.655 0
+cordon_hd\fall_sill            -205.858 -18.928 -163.34 0
+cordon_hd\fall_window          -202.472 -19.856 -156.771 0
+cordon_hd\fall_hall            -202.194 -19.883 -159.773 0
+
+; Wolf courtyard | HD architecture, metres from mesh centre
+cordon_hd\wolf_porch                    -221.708 -18.878 -139.288 0 hd=22
+cordon_hd\wolf_porch_in                 -221.449 -18.878 -138.792 0 hd=22
+cordon_hd\wolf_front                    -221.686 -17.759 -135.568 0 hd=22
+cordon_hd\wolf_pier                     -217.503 -18.419 -137.091 0 hd=22
+cordon_hd\wolf_east                     -213.903 -17.875 -129.941 0 hd=22
+cordon_hd\wolf_west_pier                -224.839 -17.83 -137.42 0 hd=22
+cordon_hd\wolf_flue                     -218.844 -15.567 -131.248 0 hd=22
+cordon_hd\wolf_garden                   -219.137 -17.875 -127.272 0 hd=22
+cordon_hd\wolf_west                     -225.919 -17.875 -131.408 0 hd=22
+cordon_hd\wolf_sill_e                   -214.046 -17.824 -129.58 0 hd=22
+cordon_hd\wolf_sill_w                   -225.776 -18.458 -133.25 0 hd=22
+cordon_hd\wolf_ties                     -220.14 -16.006 -135.52 0 hd=40
+cordon_hd\wolf_slate                    -219.695 -14.06 -133.554 0 hd=58
+cordon_hd\wolf_pickets_a                -216.726 -18.964 -142.134 0 hd=28
+cordon_hd\wolf_pickets_b                -213.895 -18.962 -142.132 0 hd=28
+cordon_hd\wolf_pickets_c                -222.42 -18.964 -142.131 0 hd=28
+cordon_hd\wolf_cellar                   -211.402 -18.329 -136.925 0 hd=32
+cordon_hd\wolf_chips                    -219.386 -19.089 -136.709 0 hd=15
+
+; North house | attic and exterior relief by the ladder
+cordon_hd\loft_street                   -191.311 -14.625 -136.172 0 hd=56
+cordon_hd\loft_north                    -191.311 -14.612 -131.574 0 hd=56
+cordon_hd\loft_gable                    -197.958 -15.023 -134.077 0 hd=36
+cordon_hd\loft_ladder                   -198.265 -15.531 -134.196 0 hd=22
+cordon_hd\loft_chimney                  -193.611 -12.581 -136.159 0 hd=35
+cordon_hd\loft_render_end               -198.02 -18.054 -134.18 0 hd=19
+cordon_hd\loft_render_road              -193.057 -18.057 -138.961 0 hd=19
+cordon_hd\loft_render_back              -191.101 -17.984 -129.431 0 hd=19
+cordon_hd\loft_plinth                   -191.499 -19.379 -134.196 0 hd=25
+cordon_hd\loft_truss                    -193.052 -13.893 -134.196 0 hd=19
+
+; North house | under the slate
+cordon_hd\loft_shelf                      -194.232 -16.001 -133.283 0
+cordon_hd\loft_carving                    -195.411 -15.242 -133.157 0 hd=5
+cordon_hd\loft_windfalls                  -194.346 -13.998 -132.715 0 hd=13
+cordon_hd\loft_storage                    -194.15 -16.281 -134.015 0 hd=18
+cordon_hd\loft_litter                     -193.693 -19.467 -134.096 0 hd=16
+cordon_hd\oil_lamp                -194.02 -15.78 -133.403 -21 0.168 4.1 1.15 0.78 0.43
+equipments\item_chaynik           -193.38 -15.781 -133.30 26 hd=16
+cordon_hd\kitchen_krujka          -193.68 -15.78 -133.36 77 hd=14
+equipments\item_book_open_01      -194.69 -15.781 -133.286 8 hd=15
+equipments\item_book_01           -195.19 -15.781 -133.34 -11 hd=15
+cordon_hd\butilka_1               -195.46 -15.78 -133.32 19 hd=15
+physics\decor\vedro_01            -195.99 -16.796 -132.08 42 hd=18
+physics\balon\bidon               -194.36 -16.794 -131.72 -24 hd=18
+physics\decor\kitchen_kastrula    -195.23 -16.744 -131.63 19 hd=16
+
+; East veranda | green wallpaper
+cordon_hd\porch_boards                      -170.108 -18.625 -137.408 0 hd=14
+cordon_hd\porch_boards_pins                 -170.108 -18.625 -137.408 0 hd=5.7
+cordon_hd\porch_paper                       -170.11 -18.154 -136.256 0 hd=12
+cordon_hd\porch_paper_moulding              -170.11 -18.154 -136.256 0 hd=9
+cordon_hd\porch_paper_wire                  -170.11 -18.154 -136.256 0 hd=7.5
+cordon_hd\porch_paper_flakes                -170.11 -18.154 -136.256 0 hd=5.8
+cordon_hd\porch_runner                      -170.071 -19.957 -136.587 0 hd=9.5
+cordon_hd\porch_pail                        -171.678 -19.844 -136.44 0 hd=10.5
+cordon_hd\porch_fall                        -170.097 -19.977 -137.347 0 hd=7.25
+cordon_hd\porch_drift                       -170.108 -18.629 -137.39 0 hd=5.6
+cordon_hd\porch_entry                       -170.108 -18.742 -137.5 0 hd=14
+cordon_hd\porch_entry_chips                 -170.108 -18.742 -137.5 0 hd=5.9
+cordon_hd\porch_motes                       -168.922 -18.726 -137.413 0 hd=5.4
+
+; East house | back room
+cordon_hd\refuge_planks                     -169.27000 -18.89400 -130.37800 0 hd=15
+cordon_hd\refuge_desk                       -171.29300 -19.62000 -128.82500 0 hd=14
+physics\decor\priemnik_gorizont             -171.84600 -19.23470 -128.93600 -11 hd=10
+cordon_hd\oil_lamp                          -171.49300 -19.23470 -128.65500 0 hd=10
+cordon_hd\kitchen_krujka                    -170.61300 -19.23570 -128.91200 24 hd=8
+cordon_hd\refuge_gear                       -171.85200 -19.16200 -128.72100 0 hd=9
+cordon_hd\refuge_notes                      -171.42100 -19.56100 -128.97500 0 hd=7.5
+cordon_hd\refuge_cot                        -169.23400 -19.66900 -128.95500 0 hd=14
+cordon_hd\refuge_throw                      -169.70000 -19.59000 -128.95800 0 hd=8.5
+cordon_hd\refuge_stove                      -166.91900 -18.70800 -128.85400 0 hd=15
+cordon_hd\refuge_logs                       -167.19700 -19.84200 -129.35100 0 hd=9
+cordon_hd\refuge_patch                      -167.63200 -18.82300 -128.34300 0 hd=10
+cordon_hd\refuge_litter                     -169.28000 -19.98800 -130.29800 0 hd=7.5

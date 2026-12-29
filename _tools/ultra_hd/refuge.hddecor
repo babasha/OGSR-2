@@ -1,0 +1,9 @@
+; CPU pilot. Keep the real visual in level.decor until the world pass owns it.
+[refuge_floor]
+mesh = cordon_hd\refuge_planks
+position = -169.270, -18.894, -130.378
+rotation = 0, 0, 0
+category = structural
+lod_group = interior_floor
+cast_shadow = true
+ray_tracing = true

@@ -55,6 +55,7 @@
 #include "vk_profiler.h"      // VK::Prof::GetZones — the per-pass GPU times the report sums
 #include "HW_Vulkan.h"
 #include "vk_buffer.h"
+#include "vk_swapchain.h"
 #include "vk_command_buffer.h"   // CommandManager.GetCurrentFrame — the query slot ring
 #include "CRender_Vulkan.h"
 #include "vk_gfx_pipeline.h"     // VK::PipeStats::Dump — the driver's register/occupancy readout
@@ -173,11 +174,14 @@ void CTreeManager::StatsFrameReset(VkCommandBuffer cmd, u32 frameIndex)
             m_OccSamples = (vkGetQueryPoolResults(VulkanHW.m_Device, m_OccPool, slot, 1, sizeof(smp), &smp,
                                                   sizeof(smp), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) ? smp : 0;
         }
+        m_ReportPixels = m_StatPixels[slot];
         m_StatUsed[slot] = false;
     }
 
     vkCmdResetQueryPool(cmd, m_StatPool, slot * kTreePass, kTreePass);
     if (m_OccPool != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd, m_OccPool, slot, 1);
+    // Pair delayed query results with the scene resolution of that frame.
+    m_StatPixels[slot] = u64(Swapchain.m_DepthExtent.width) * Swapchain.m_DepthExtent.height;
     m_StatUsed[slot] = true;
     m_StatOpen = -1;
     m_OccOpen  = false;
@@ -404,7 +408,7 @@ void CTreeManager::StatsReport()
         // cards (fewer, fuller quads) would pay, and how much.
         const u64 fs = m_StatVal[TP_COLOR][TF_FS_INV];
         if (fs) {
-            const double screenPx = double(RV().dwWidth) * double(RV().dwHeight);
+            const double screenPx = double(m_ReportPixels);
             string32 a, b;
             Msg("[VK TreeFill] colour fs-inv %s vs samples-kept %s -> %.0f%% of shaded fragments thrown away (discard+helpers) | canopy overdraw %.2fx of the screen",
                 Human(fs, a), Human(m_OccSamples, b),

@@ -1,5 +1,6 @@
 #include "StdAfx.h"
 #include "HangingLamp.h"
+#include "../xr_3da/fixture_state.h"
 #include "../xr_3da/LightAnimLibrary.h"
 #include "../xr_3da/xr_collide_form.h"
 #include "PhysicsShell.h"
@@ -61,7 +62,10 @@ void CHangingLamp::Load(LPCSTR section) { inherited::Load(section); }
 
 void CHangingLamp::net_Destroy()
 {
+    FixtureState::Set(Visual(), FixtureState::State::Unbound);
+    FixtureState::MarkReflector(light_render._get(), false);
     light_render.destroy();
+    FixtureState::MarkFill(light_ambient._get(), false);
     light_ambient.destroy();
     RespawnInit();
     if (Visual())
@@ -137,7 +141,13 @@ BOOL CHangingLamp::net_Spawn(CSE_Abstract* DC)
 
     light_render = ::Render->light_create();
     light_render->set_shadow(!!lamp->flags.is(CSE_ALifeObjectHangingLamp::flCastShadow));
-    light_render->set_type(lamp->flags.is(CSE_ALifeObjectHangingLamp::flTypeSpot) ? IRender_Light::SPOT : IRender_Light::POINT);
+    // Broad, unprojected downlight with separate socket and fill bones:
+    // the opaque fixture casts into the cube. Preserve narrow or projected optics.
+    const bool shade = Visual() && light_bone != BI_NONE && light_bone != ambient_bone &&
+        lamp->flags.is(CSE_ALifeObjectHangingLamp::flPointAmbient) &&
+        !lamp->light_texture.size() && lamp->spot_cone_angle >= PI_DIV_2;
+    FixtureState::MarkReflector(light_render._get(), shade && lamp->flags.is(CSE_ALifeObjectHangingLamp::flTypeSpot));
+    light_render->set_type(!shade && lamp->flags.is(CSE_ALifeObjectHangingLamp::flTypeSpot) ? IRender_Light::SPOT : IRender_Light::POINT);
     light_render->set_range(lamp->range);
     light_render->set_color(clr);
     light_render->set_cone(lamp->spot_cone_angle);
@@ -164,6 +174,7 @@ BOOL CHangingLamp::net_Spawn(CSE_Abstract* DC)
         light_ambient = ::Render->light_create();
         light_ambient->set_type(IRender_Light::POINT);
         light_ambient->set_shadow(false);
+        FixtureState::MarkFill(light_ambient._get(), true);
         clr.mul_rgb(ambient_power);
         light_ambient->set_range(lamp->m_ambient_radius);
         light_ambient->set_color(clr);
@@ -273,7 +284,15 @@ void CHangingLamp::UpdateCL()
             xf.set(XFORM());
         }
         light_render->set_rotation(xf.k, xf.i);
-        light_render->set_position(xf.c);
+        Fvector source = xf.c, local;
+        u32 bone;
+        if (FixtureState::Center(Visual(), local, bone)) {
+            Fmatrix world = XFORM();
+            if (bone != u32(-1))
+                world.mul_43(XFORM(), smart_cast<IKinematics*>(Visual())->LL_GetBoneInstance((u16)bone).mRenderTransform);
+            world.transform_tiny(source, local);
+        }
+        light_render->set_position(source);
 
         // update T&R from ambient bone
         if (light_ambient)
@@ -328,6 +347,7 @@ void CHangingLamp::UpdateCL()
 
     if (light_ambient)
         light_ambient->set_active(light_status);
+    FixtureState::Set(Visual(), light_status ? FixtureState::State::On : FixtureState::State::Off, light_render ? light_render->get_color() : Fcolor{}, light_render ? light_render->get_range() : 0.f);
 }
 
 void CHangingLamp::TurnOn()
@@ -336,6 +356,7 @@ void CHangingLamp::TurnOn()
     light_render->set_active(true);
     if (light_ambient)
         light_ambient->set_active(true);
+    FixtureState::Set(Visual(), FixtureState::State::On, light_render->get_color(), light_render->get_range());
     if (Visual())
     {
         IKinematics* K = smart_cast<IKinematics*>(Visual());
@@ -352,6 +373,7 @@ void CHangingLamp::TurnOff()
     light_render->set_active(false);
     if (light_ambient)
         light_ambient->set_active(false);
+    FixtureState::Set(Visual(), FixtureState::State::Off);
     if (Visual())
         smart_cast<IKinematics*>(Visual())->LL_SetBoneVisible(light_bone, FALSE, TRUE);
     processing_deactivate();

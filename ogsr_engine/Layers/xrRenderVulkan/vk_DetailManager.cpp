@@ -13,6 +13,11 @@
 extern int ps_r__tf_Anisotropic;   // r__tf_aniso (vk_console_min.cpp). At FILE scope: a block-scope extern inside namespace VK is VK::ps_r__tf_Anisotropic to GCC (Switch link error), while MSVC accepts it as the global.
 
 #include "vk_DetailManager.h"
+#include "vk_vsm.h"
+#include "vk_rt_world.h"
+#include "vk_pipeline_cache.h"
+#include <atomic>
+extern int ps_r_prewarm_async;
 #include "HW_Vulkan.h"
 #include "vk_image.h"      // VK::CreateImage / CreateImage2D / CreateImageView
 #include "vk_compute_util.h" // VK::MakePipelineLayout / CreateComputePipeline
@@ -37,6 +42,10 @@ extern int ps_r__tf_Anisotropic;   // r__tf_aniso (vk_console_min.cpp). At FILE 
 // Grass reductions the Switch preset turns on (vk_console_min.cpp; PC defaults 0 = stock). GLOBAL scope on purpose.
 extern int ps_r_grass_gen;   // r_grass_gen: 0 full generator, 1 lean, 2 lean2, 3 tuft cache (pipelines built at level load)
 extern int ps_r_grass_r1;    // r_grass_r1:  0 full grass FS, 1 R1 FS (detail_r1.frag), 2 R1 per vertex (detail_r1v.vert/frag)
+
+#include "vk_foliage_rr.h"
+#include "vk_pass_ssao.h"
+#include "vk_grass_mesh.h"
 
 namespace VK
 {
@@ -116,7 +125,9 @@ void CDetailManager::Load()
     }
 
     string_path fn;
-    FS.update_path(fn, "$level$", "level.details");
+    const bool street = strstr(Core.Params, "-street_preview") && FS.exist("$level$", "level.street.details");
+    FS.update_path(fn, "$level$", street ? "level.street.details" : "level.details");
+    if (street) Msg("[Street] using level.street.details");
     dtFS = FS.r_open(fn);
     if (!dtFS) {
         Msg("![VK Grass] level.details exists but failed to open");
@@ -198,7 +209,7 @@ void CDetailManager::Load()
     _t.Start(); CreateDummyTextures(); msDummy = _t.GetElapsed_ms_total();
 
     // before gen pipeline → binding 6 picks real HZB
-    _t.Start(); CreateHZB(Swapchain.m_Extent.width, Swapchain.m_Extent.height); msHZB = _t.GetElapsed_ms_total();
+    _t.Start(); CreateHZB(Swapchain.m_DepthExtent.width, Swapchain.m_DepthExtent.height); msHZB = _t.GetElapsed_ms_total();
     _t.Start(); LoadDetailTextures();  msTex     = _t.GetElapsed_ms_total();
     _t.Start(); CreateGpuGenPipeline(); msGenPipe = _t.GetElapsed_ms_total();
     _t.Start(); CreateGfxPipeline();    msGfxPipe = _t.GetElapsed_ms_total();
@@ -303,7 +314,9 @@ u64 HeightmapCacheKey(u32 triCount, const DetailHeader& H)
     string_path fn;
     FS.update_path(fn, "$level$", "level.cform");
     const u32 ageCform = FS.get_file_age(fn);
-    FS.update_path(fn, "$level$", "level.details");
+    const bool street = strstr(Core.Params, "-street_preview") && FS.exist("$level$", "level.street.details");
+    FS.update_path(fn, "$level$", street ? "level.street.details" : "level.details");
+    if (street) Msg("[Street] using level.street.details");
     const u32 ageDetails = FS.get_file_age(fn);
 
     struct Key
@@ -709,12 +722,18 @@ void CDetailManager::UploadSlotData()
 // ============================================================================
 // UploadObjInfo — per-detail-type metadata for compute frustum cull / scale.
 // ============================================================================
+namespace HDDecor { u32 habitatBounds = 0; }
+u32 g_grassTransportWord = 0;
+
 void CDetailManager::UploadObjInfo()
 {
     if (objects.empty()) return;
 
     const u32 count = u32(objects.size());
-    const u32 dataSize = count * u32(sizeof(GpuDetailObjInfo));
+    VK::HDDecor::habitatBounds = 0;
+    g_grassTransportWord = 0;
+    u32 habitatCRC = 0;
+    static_assert(sizeof(GpuDetailObjInfo)==16);
 
     xr_vector<GpuDetailObjInfo> infos(count);
     for (u32 i = 0; i < count; ++i) {
@@ -729,6 +748,87 @@ void CDetailManager::UploadObjInfo()
         }
     }
 
+    // Optional habitat extension after the conventional type records. A 16 byte
+    // header precedes two u32 per 12.5 cm texel (weights and species IDs).
+    if (dtFS && strstr(Core.Params, "-street_preview")) {
+        if (IReader* map = dtFS->open_chunk(0x5848)) {
+            int bounds[4] = {};
+            if (map->length() >= 16) map->r(bounds,16);
+            const auto [x,z,w,h] = bounds;
+            if (w>0 && h>0 && w<=62 && h<=62 && !(w%2 || h%2) &&
+                x>=-512 && x<512 && z>=-512 && z<512 && map->length()==16+512*w*h) {
+                infos.resize(count+1+32*w*h);
+                memcpy(infos.data()+count,bounds,16);
+                map->r(infos.data()+count+1,512*w*h);
+                // Two 10-bit signed origins, two 5-bit half extents. Force
+                // a normal float exponent for transport via the light UBO.
+                VK::HDDecor::habitatBounds = (x+512) | ((z+512)<<10) |
+                    ((w/2)<<20) | ((h/2 & 15)<<25) | ((h/32u)<<31) | (1u<<30);
+                if (reliefMeshEnabled) habitatCRC=crc32(infos.data()+count,16+512*w*h);
+                // Optional pilot bake: indices refer to the exact models and
+                // habitat. Never accept a stale table after reauthoring either.
+                if (IReader* tr = dtFS->open_chunk(0x4732)) {
+                    const u32 bytes = tr->length();
+                    u32 hdr[4] = {};
+                    if (bytes >= 32) tr->r(hdr, 16);
+                    IReader* models = dtFS->open_chunk(1);
+                    const bool ok = models && hdr[0] == 0x31545247 && bytes <= (32u<<20) &&
+                        bytes % 16 == 0 && hdr[3] > 0 && hdr[3] <= 4096 && bytes > 32 + 16*hdr[3] &&
+                        hdr[1] == crc32(models->pointer(), models->length()) &&
+                        hdr[2] == crc32(infos.data()+count, 16+512*w*h);
+                    if (models) models->close();
+                    if (ok) {
+                        const u32 first = u32(infos.size());
+                        infos.resize(first + bytes/16);
+                        tr->seek(0);
+                        tr->r(infos.data()+first, bytes);
+                        g_grassTransportWord = first*4;
+                        Msg("[Grass transport] %u roots, %u bytes", hdr[3], bytes);
+                    } else Msg("! [Grass transport] incompatible bake, using local visibility");
+                    tr->close();
+                }
+                Msg("[Habitat] origin %d %d, %d x %d cells",x,z,w*8,h*8);
+            } else Msg("! [Habitat] invalid field, using slot palettes");
+            map->close();
+        }
+    }
+    GrassMesh::draw = nullptr;
+    std::fill_n(GrassMesh::groups, GPU_MAX_OBJ_TYPES, 0u);
+    if (reliefMeshEnabled && HDDecor::habitatBounds && count <= GPU_MAX_OBJ_TYPES) {
+        if (IReader* packet = dtFS->open_chunk(0x4733)) {
+            // Header: magic, model and habitat CRC, body CRC, 64 pairs (word offset, count).
+            u32 head[4+2*GPU_MAX_OBJ_TYPES]{};
+            const u32 bytes = packet->length();
+            if (bytes > sizeof(head)) packet->r(head, sizeof(head));
+            IReader* models = dtFS->open_chunk(1);
+            bool valid = models && head[0]==0x31534d47 && bytes%16==0 && bytes<=(32u<<20) &&
+                head[1]==crc32(models->pointer(),models->length()) &&
+                head[2]==habitatCRC &&
+                head[3]==crc32(packet->pointer(),bytes-sizeof(head));
+            if (models) models->close();
+            u32 total=0;
+            for (u32 i=0;valid && i<count;i++) {
+                const u32 off=head[4+i*2], n=head[5+i*2];
+                valid = n<=65535 && off<=bytes/4 && off+4*n<=bytes/4 && (!n || off>=sizeof(head)/4);
+                total+=n;
+            }
+            if (valid && total)
+                GrassMesh::draw = reinterpret_cast<PFN_vkCmdDrawMeshTasksIndirectEXT>(
+                    vkGetDeviceProcAddr(VulkanHW.m_Device,"vkCmdDrawMeshTasksIndirectEXT"));
+            if (GrassMesh::draw) {
+                const u32 start=u32(infos.size());
+                infos.resize(start+bytes/16);
+                packet->seek(0); packet->r(infos.data()+start,bytes);
+                for (u32 i=0;i<count;i++) {
+                    GrassMesh::first[i]=start*4+head[4+i*2];
+                    GrassMesh::groups[i]=head[5+i*2];
+                }
+                Msg("[Grass mesh] %u meshlets, %u bytes",total,bytes);
+            } else Msg("! [Grass mesh] incompatible packet or device, using indexed grass");
+            packet->close();
+        }
+    }
+    const u32 dataSize=u32(infos.size()*sizeof(GpuDetailObjInfo));
     m_ObjInfoSSBO = xr_new<VK::CVulkanBuffer>();
     m_ObjInfoSSBO->Create(dataSize,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -756,7 +856,7 @@ void CDetailManager::CreateGpuBuffers()
 
     m_IndirectCmdBuf = xr_new<VK::CVulkanBuffer>();
     m_IndirectCmdBuf->Create(
-        GPU_MAX_OBJ_TYPES * sizeof(VkDrawIndexedIndirectCommand),
+        GrassMesh::base + (GrassMesh::draw ? GPU_MAX_OBJ_TYPES*GrassMesh::stride : 0),
         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT  |
         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -780,12 +880,12 @@ void CDetailManager::CreateGpuBuffers()
     m_OverflowPtr = (u32*)m_OverflowRB->Map();
     if (m_OverflowPtr) memset(m_OverflowPtr, 0, 2u * GPU_MAX_OBJ_TYPES * sizeof(u32));
 
-    // GenUBO: host-visible so PrepareFrame can rewrite without a staging copy.
+    // Order updates on the GPU timeline between generator dispatches.
     m_GenUBO = xr_new<VK::CVulkanBuffer>();
     m_GenUBO->Create(
         sizeof(DetailGenUBO),
-        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
 
     // Shadow-CASTER set: second (smaller) instance stream from the caster gen
     // dispatch — distance-only cull, so blades outside the camera frustum still
@@ -839,10 +939,17 @@ void CDetailManager::CreateGpuBuffers()
 
         // Stage upload via host buffer + one-shot copy command (vkCmdUpdateBuffer
         // also works but is capped at 64 KB; this is safer for the full 1.3 KB).
-        const VkDeviceSize sz = GPU_MAX_OBJ_TYPES * sizeof(VkDrawIndexedIndirectCommand);
+        const VkDeviceSize sz = GrassMesh::base + (GrassMesh::draw ? GPU_MAX_OBJ_TYPES*GrassMesh::stride : 0);
         VK::CVulkanBuffer staging;
         staging.Create(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
-        if (void* m = staging.Map()) { memcpy(m, cmds.data(), sz); staging.Flush(); }
+        if (void* m = staging.Map()) {
+            memcpy(m, cmds.data(), GrassMesh::base);
+            if (GrassMesh::draw) {
+                auto* dispatch = reinterpret_cast<VkDrawMeshTasksIndirectCommandEXT*>(static_cast<u8*>(m)+GrassMesh::base);
+                for (u32 i=0;i<GPU_MAX_OBJ_TYPES;i++) dispatch[i]={GrassMesh::groups[i],0,1};
+            }
+            staging.Flush();
+        }
         VkCommandBuffer cmd = VulkanHW.BeginSingleTimeCommands();
         if (cmd != VK_NULL_HANDLE) {
             VkBufferCopy r{ 0, 0, sz };
@@ -937,6 +1044,7 @@ void CDetailManager::CreateDummyTextures()
 void CDetailManager::DestroyDummyTextures()
 {
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
+    if (m_HZBSampler)        { vkDestroySampler(VulkanHW.m_Device, m_HZBSampler, nullptr); m_HZBSampler = VK_NULL_HANDLE; }
     if (m_DummyHZBView)   { vkDestroyImageView(VulkanHW.m_Device, m_DummyHZBView,   nullptr); m_DummyHZBView   = VK_NULL_HANDLE; }
     if (m_DummyHZBImage)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, m_DummyHZBImage,  m_DummyHZBAlloc); m_DummyHZBImage = VK_NULL_HANDLE; }
     if (m_DummyTrailView) { vkDestroyImageView(VulkanHW.m_Device, m_DummyTrailView, nullptr); m_DummyTrailView = VK_NULL_HANDLE; }
@@ -958,10 +1066,6 @@ void CDetailManager::DestroyDummyTextures()
 // around the build (see BuildHZB) — a deliberate, localized exception to the
 // single-layout convention, owned entirely by the grass pass.
 // ============================================================================
-namespace {
-inline u32 MipDim(u32 base, u32 level) { const u32 v = base >> level; return v ? v : 1u; }
-}  // namespace
-
 void CDetailManager::CreateHZB(u32 depthW, u32 depthH)
 {
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
@@ -977,6 +1081,7 @@ void CDetailManager::CreateHZB(u32 depthW, u32 depthH)
     m_HZBMipCount = 1u;
     for (u32 d = _max(m_HZBWidth, m_HZBHeight); d > 1u; d >>= 1) ++m_HZBMipCount;
     m_HZBDepthExtent = { depthW, depthH };
+    m_HZBDepthGeneration = Swapchain.m_DepthGeneration;
 
     // ----- HZB image (R32F, mip chain, STORAGE+SAMPLED) --------------------
     VK::ImageDesc hzb;
@@ -1019,8 +1124,13 @@ void CDetailManager::CreateHZB(u32 depthW, u32 depthH)
     sci.addressModeV  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.addressModeW  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.minLod        = 0.0f;
-    sci.maxLod        = float(m_HZBMipCount);
-    vkCreateSampler(VulkanHW.m_Device, &sci, nullptr, &m_HZBSampler);
+    // Tree depth and shadow culling bind this sampler with the dummy HZB.
+    // These sets survive a resize and may already be recorded this frame.
+    // Let the image view constrain the mip range and retain the sampler
+    // for the same lifetime as the dummy image.
+    sci.maxLod        = VK_LOD_CLAMP_NONE;
+    if (!m_HZBSampler)
+        vkCreateSampler(VulkanHW.m_Device, &sci, nullptr, &m_HZBSampler);
 
     // ----- One-time UNDEFINED → GENERAL for all mips -----------------------
     if (VkCommandBuffer cmd = VulkanHW.BeginSingleTimeCommands()) {
@@ -1085,7 +1195,6 @@ void CDetailManager::DestroyHZB()
     m_HZBDescSets.clear();
     if (m_HZBDescLayout)     { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, m_HZBDescLayout, nullptr); m_HZBDescLayout = VK_NULL_HANDLE; }
 
-    if (m_HZBSampler)        { vkDestroySampler(VulkanHW.m_Device, m_HZBSampler, nullptr); m_HZBSampler = VK_NULL_HANDLE; }
     if (m_DepthSampleView)   { vkDestroyImageView(VulkanHW.m_Device, m_DepthSampleView, nullptr); m_DepthSampleView = VK_NULL_HANDLE; }
     for (VkImageView v : m_HZBMipViews) if (v) vkDestroyImageView(VulkanHW.m_Device, v, nullptr);
     m_HZBMipViews.clear();
@@ -1401,29 +1510,123 @@ void CDetailManager::UpdateGenDescriptors()
 // binding 1 = per-instance (64 B = 4 vec4 attrs, INSTANCE rate). Push 144 B.
 // 1 descriptor set with 1 sampler (diffuse).
 // ============================================================================
+// Vertex input, bias and depth state shared by every indexed grass pipeline.
+static VK::GfxPipelineBuilder GrassPipeline(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, bool depthWrite = true,
+                                            const VkSpecializationInfo* spec = nullptr, VkFormat depthFormat = Swapchain.m_DepthFormat)
+{
+    // Vertex bindings: binding 0 per-vertex (24 B), binding 1 per-instance (64 B).
+    VkVertexInputBindingDescription vibd[2]{};
+    vibd[0] = { 0, sizeof(VK::CDetail::Vertex), VK_VERTEX_INPUT_RATE_VERTEX   };
+    vibd[1] = { 1, sizeof(DetailInstance),       VK_VERTEX_INPUT_RATE_INSTANCE };
+
+    // Attribute layout matches detail.vert.glsl locations 0..7. Location 7 is a
+    // SECOND view of the instance color's .g bytes (offset 48+4) as raw uint —
+    // the rgb9e5 field sample must not ride through a float attribute fetch
+    // (NaN/denorm bit patterns have no preservation guarantee there).
+    VkVertexInputAttributeDescription via[8]{};
+    via[0] = { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0  };                      // aPos
+    via[1] = { 1, 0, VK_FORMAT_R32G32_SFLOAT,    12 };                      // aUV
+    via[2] = { 2, 0, VK_FORMAT_R32_SFLOAT,       20 };                      // aHeight
+    via[3] = { 3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0  };                   // aInstRow0
+    via[4] = { 4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16 };                   // aInstRow1
+    via[5] = { 5, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 32 };                   // aInstRow2
+    via[6] = { 6, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 48 };                   // aInstColor
+    via[7] = { 7, 1, VK_FORMAT_R32_UINT,            52 };                   // aGIField (color.g bits)
+
+    // Grass is double-sided (cull NONE, the builder default) and sits on a baked
+    // negative bias so blades don't z-fight the terrain they grow out of.
+    VK::GfxPipelineBuilder b(layout);
+    b.Vert(vs).Frag(fs, spec).Bindings(vibd, 2).Attrs(via, 8).DepthBias(-2.0f, -1.0f).Depth(true, depthWrite).DepthTarget(depthFormat);
+    return b;
+}
+
+// The ordinary colour pipeline keeps using the shared field until the exact one is ready.
+struct CDetailManager::SunGrass {
+    std::atomic<bool> ready{false};
+    VkPipelineLayout layout{};
+    VkPipeline pipe[2]{};
+    FoliageRR::Pairs guides;
+};
+
+void CDetailManager::RequestSunGrass()
+{
+    if (m_sunGrass || !m_GfxPipelineInst || !VSM::GetSunLayout() || !RTWorld::TexSetLayout() || !g_ShaderManager) return;
+    const auto vs = g_ShaderManager->Load("detail.vert.spv");
+    if (!vs) return;
+    const auto state = std::make_shared<SunGrass>();
+    const VkDescriptorSetLayout layouts[] = {m_GfxDescLayout, EnvLight::GetSetLayout(), VSM::GetSunLayout(), RTWorld::TexSetLayout()};
+    VkPushConstantRange range{};
+    range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | GrassMesh::stage();
+    range.size = sizeof(DetailGfxPushConstants);
+    VkPipelineLayoutCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    ci.setLayoutCount = 4;
+    ci.pSetLayouts = layouts;
+    ci.pushConstantRangeCount = 1;
+    ci.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(VulkanHW.m_Device, &ci, nullptr, &state->layout) != VK_SUCCESS) return;
+    m_sunGrass = state;
+    const auto fmt = SceneColor::Format();
+    auto build = [state, fmt, vs, depth = Swapchain.m_DepthFormat] {
+        CVulkanSPIRVLoader modules;
+        const auto fs = modules.Load("detail_sun.frag.spv");
+        const auto early = modules.Load("detail_sun_test.frag.spv");
+        if (!fs || !early) { state->ready.store(true); return; }
+        auto write = GrassPipeline(state->layout, vs, fs, true, nullptr, depth);
+        auto test = GrassPipeline(state->layout, vs, early, false, nullptr, depth);
+        state->pipe[0] = FoliageRR::Build(state->guides, test.Color(fmt), true, "Grass sun no-zwrite");
+        state->pipe[1] = FoliageRR::Build(state->guides, write.Color(fmt), true, "Grass sun");
+        state->ready.store(true);
+    };
+    if (ps_r_prewarm_async) PipelineCache::QueueBuild(std::move(build));
+    else build();
+}
+
+VkPipeline CDetailManager::BindSunGrass(VkCommandBuffer cmd, bool writeDepth, bool rr)
+{
+    const VkDescriptorSet sets[] = {VSM::GetSunSet(), RTWorld::TexSet()};
+    if (!sets[0] || !sets[1]) return VK_NULL_HANDLE;
+    RequestSunGrass();
+    if (!m_sunGrass || !m_sunGrass->ready.load()) return VK_NULL_HANDLE;
+    VkPipeline p = m_sunGrass->pipe[writeDepth];
+    if (!p) return VK_NULL_HANDLE;
+    p = FoliageRR::Pick(m_sunGrass->guides, p, rr);
+    if (!p) return VK_NULL_HANDLE;
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_sunGrass->layout, 2, 2, sets, 0, nullptr);
+    return p;
+}
+
 void CDetailManager::CreateGfxPipeline()
 {
     if (!g_ShaderManager) { Msg("![VK Grass] g_ShaderManager null — gfx pipeline disabled"); return; }
 
     // Descriptor layout: binding 0 = per-type diffuse (fragment), binding 1 =
     // SSFX wind flow map s_waves (vertex — sampled to drive the wind).
-    VkDescriptorSetLayoutBinding b[2]{};
+    VkDescriptorSetLayoutBinding b[4]{};
     b[0].binding = 0; b[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     b[0].descriptorCount = 1; b[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     b[1].binding = 1; b[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     b[1].descriptorCount = 1; b[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    b[2].binding = 2; b[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    b[2].descriptorCount = 1; b[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    if (GrassMesh::draw) {
+        b[1].stageFlags |= GrassMesh::stage();
+        b[2].stageFlags |= GrassMesh::stage();
+        b[3]={3,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_MESH_BIT_EXT,nullptr};
+    }
     VkDescriptorSetLayoutCreateInfo lci{};
     lci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    lci.bindingCount = 2; lci.pBindings = b;
+    lci.bindingCount = GrassMesh::draw ? 4 : 3; lci.pBindings = b;
     vkCreateDescriptorSetLayout(VulkanHW.m_Device, &lci, nullptr, &m_GfxDescLayout);
 
     // Pool: one set per object type, 2 image samplers each (diffuse + flow map).
     const u32 nSets = _max(u32(objects.size()), 1u);
-    VkDescriptorPoolSize ps{};
-    ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ps.descriptorCount = nSets * 2;
+    VkDescriptorPoolSize ps[] = {
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nSets * 2 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nSets * (GrassMesh::draw ? 2u : 1u) }
+    };
     VkDescriptorPoolCreateInfo pci{};
     pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pci.maxSets = nSets; pci.poolSizeCount = 1; pci.pPoolSizes = &ps;
+    pci.maxSets = nSets; pci.poolSizeCount = 2; pci.pPoolSizes = ps;
     vkCreateDescriptorPool(VulkanHW.m_Device, &pci, nullptr, &m_GfxDescPool);
 
     m_GfxDescSets.resize(objects.size(), VK_NULL_HANDLE);
@@ -1440,7 +1643,9 @@ void CDetailManager::CreateGfxPipeline()
         const VkImageView diffuse = (i < m_DetailTextures.size() && m_DetailTextures[i])
                                     ? m_DetailTextures[i]->GetView()
                                     : m_DummyHZBView;
+        if (GrassMesh::draw) VK::DescriptorWriter(m_GfxDescSets[i]).StorageBuffer(3,m_VisibleSSBO->GetHandle()).Flush();
         VK::DescriptorWriter(m_GfxDescSets[i])
+            .StorageBuffer(2, m_ObjInfoSSBO->GetHandle())
             .ImageSampler(0, diffuse, m_DetailSampler)
             .ImageSampler(1, m_WaveTex ? m_WaveTex->GetView() : m_DummyHZBView, m_DetailSampler)
             .Flush();
@@ -1449,7 +1654,7 @@ void CDetailManager::CreateGfxPipeline()
     // Pipeline layout: set0 = per-type diffuse, set1 = shared env lighting
     // (sun_vp + sun shadow map — vk_env_light), + push (VS + FS).
     VkPushConstantRange pcr{};
-    pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | GrassMesh::stage();
     pcr.size = sizeof(DetailGfxPushConstants);
     DM_CheckPushSize("gfx", pcr.size);
     VkDescriptorSetLayout gfxSetLayouts[2] = { m_GfxDescLayout, VK::EnvLight::GetSetLayout() };
@@ -1472,63 +1677,24 @@ void CDetailManager::CreateGfxPipeline()
         Msg("![VK Grass] detail.{vert,frag}.spv load failed"); return;
     }
 
-    // Vertex bindings: binding 0 per-vertex (24 B), binding 1 per-instance (64 B).
-    VkVertexInputBindingDescription vibd[2]{};
-    vibd[0] = { 0, sizeof(VK::CDetail::Vertex), VK_VERTEX_INPUT_RATE_VERTEX   };
-    vibd[1] = { 1, sizeof(DetailInstance),       VK_VERTEX_INPUT_RATE_INSTANCE };
-
-    // Attribute layout matches detail.vert.glsl locations 0..7. Location 7 is a
-    // SECOND view of the instance color's .g bytes (offset 48+4) as raw uint —
-    // the rgb9e5 field sample must not ride through a float attribute fetch
-    // (NaN/denorm bit patterns have no preservation guarantee there).
-    VkVertexInputAttributeDescription via[8]{};
-    via[0] = { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0  };                      // aPos
-    via[1] = { 1, 0, VK_FORMAT_R32G32_SFLOAT,    12 };                      // aUV
-    via[2] = { 2, 0, VK_FORMAT_R32_SFLOAT,       20 };                      // aHeight
-    via[3] = { 3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0  };                   // aInstRow0
-    via[4] = { 4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16 };                   // aInstRow1
-    via[5] = { 5, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 32 };                   // aInstRow2
-    via[6] = { 6, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 48 };                   // aInstColor
-    via[7] = { 7, 1, VK_FORMAT_R32_UINT,            52 };                   // aGIField (color.g bits)
-
-    // Grass is double-sided (cull NONE, the builder default) and sits on a baked
-    // negative bias so blades don't z-fight the terrain they grow out of.
-    m_GfxPipeline = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
-        .Vert(vs).Frag(fs)
-        .Bindings(vibd, 2).Attrs(via, 8)
-        .DepthBias(-2.0f, -1.0f)
-        .Depth(true, true)
-        .Color(VK::SceneColor::Format())
-        .DepthTarget(Swapchain.m_DepthFormat)
-        .Build("Grass gfx");
+    m_GfxPipeline = FoliageRR::Build(m_FoliageRR, GrassPipeline(m_GfxPipelineLayout, vs, fs)
+        .Color(VK::SceneColor::Format()), true, "Grass gfx");
     if (m_GfxPipeline == VK_NULL_HANDLE)
         return;
 
     // r_grass_gi_inst twin — same everything, FS swapped. Missing .spv is not
     // fatal: the draw falls back to the per-pixel pipeline and says so once.
     if (fsI != VK_NULL_HANDLE) {
-        m_GfxPipelineInst = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
-            .Vert(vs).Frag(fsI)
-            .Bindings(vibd, 2).Attrs(via, 8)
-            .DepthBias(-2.0f, -1.0f)
-            .Depth(true, true)
-            .Color(VK::SceneColor::Format())
-            .DepthTarget(Swapchain.m_DepthFormat)
-            .Build("Grass gfx giinst");
+        m_GfxPipelineInst = FoliageRR::Build(m_FoliageRR, GrassPipeline(m_GfxPipelineLayout, vs, fsI)
+            .Color(VK::SceneColor::Format()), true, "Grass gfx giinst");
     }
     // nfs22 R1 grass (r_grass_r1 >= 1, Switch preset): detail.frag -DDETAIL_R1 = detail_r1.frag.spv -- sun x baked
     // occlusion + hemi + ambient + fog; reads neither the probe field nor the per-tuft GI. Same state as the pair above.
     // Built only when asked for at level load (the PC never pays the extra pipelines).
     if (ps_r_grass_r1 >= 1) {
         if (VkShaderModule fsR1 = g_ShaderManager->Load("detail_r1.frag.spv"))
-            m_GfxPipelineR1 = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
-                .Vert(vs).Frag(fsR1)
-                .Bindings(vibd, 2).Attrs(via, 8)
-                .DepthBias(-2.0f, -1.0f)
-                .Depth(true, true)
-                .Color(VK::SceneColor::Format())
-                .DepthTarget(Swapchain.m_DepthFormat)
-                .Build("Grass gfx R1");
+            m_GfxPipelineR1 = FoliageRR::Build(m_FoliageRR, GrassPipeline(m_GfxPipelineLayout, vs, fsR1)
+                .Color(VK::SceneColor::Format()), false, "Grass gfx R1");
         Msg("[VK Grass] R1 pipeline: %s", m_GfxPipelineR1 ? "OK" : "missing (full grass FS stays)");
     }
     // nfs32 R1V (r_grass_r1 2): the R1 grass with its per-pixel distance work moved to the vertex (same state as the
@@ -1538,16 +1704,12 @@ void CDetailManager::CreateGfxPipeline()
         VkShaderModule rvs = g_ShaderManager->Load("detail_r1v.vert.spv");
         VkShaderModule rfs = rvs ? g_ShaderManager->Load("detail_r1v.frag.spv") : VK_NULL_HANDLE;
         if (rvs && rfs)
-            m_GfxPipelineR1V = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
-                .Vert(rvs).Frag(rfs)
-                .Bindings(vibd, 2).Attrs(via, 8)
-                .DepthBias(-2.0f, -1.0f)
-                .Depth(true, true)
-                .Color(VK::SceneColor::Format())
-                .DepthTarget(Swapchain.m_DepthFormat)
-                .Build("Grass gfx R1V");
+            m_GfxPipelineR1V = FoliageRR::Build(m_FoliageRR, GrassPipeline(m_GfxPipelineLayout, rvs, rfs)
+                .Color(VK::SceneColor::Format()), false, "Grass gfx R1V");
         Msg("[VK Grass] R1V pipeline: %s", m_GfxPipelineR1V ? "OK" : "missing (R1 grass FS stays)");
     }
+    // r_grass_debug: the views cost the lit shader a third of its size, so only this twin carries them.
+    m_DebugVS = vs; m_DebugFS = fsI ? fsI : fs;
     if (m_GfxPipelineInst == VK_NULL_HANDLE)
         Msg("![VK Grass] detail_giinst.frag.spv unavailable — grass falls back to per-pixel GI");
 
@@ -1555,48 +1717,76 @@ void CDetailManager::CreateGfxPipeline()
     // depth twin lays bit-identical depth; the lit twins then test LEQUAL without
     // writing. Missing detail_depth.frag.spv = the old single pass, said once.
     if (VkShaderModule fsD = g_ShaderManager->Load("detail_depth.frag.spv")) {
-        m_GfxPipelineDepth = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
-            .Vert(vs).Frag(fsD)
-            .Bindings(vibd, 2).Attrs(via, 8)
-            .DepthBias(-2.0f, -1.0f)
-            .Depth(true, true)
-            .Color(VK::SceneColor::Format(), 0)
-            .DepthTarget(Swapchain.m_DepthFormat)
-            .Build("Grass depth");
-        m_GfxPipelineNoZW = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
-            .Vert(vs).Frag(fs)
-            .Bindings(vibd, 2).Attrs(via, 8)
-            .DepthBias(-2.0f, -1.0f)
-            .Depth(true, false)
-            .Color(VK::SceneColor::Format())
-            .DepthTarget(Swapchain.m_DepthFormat)
-            .Build("Grass gfx no-zwrite");
+        m_GfxPipelineDepth = FoliageRR::Build(m_FoliageRR, GrassPipeline(m_GfxPipelineLayout, vs, fsD)
+            .Color(VK::SceneColor::Format(), 0), false, "Grass depth");
+        m_GfxPipelineTagged = GrassPipeline(m_GfxPipelineLayout, vs, fsD)
+            .Color(VK::SSAOPass::GetNormalFormat()).Build("Grass depth + tag");
+        m_GfxPipelineNoZW = FoliageRR::Build(m_FoliageRR, GrassPipeline(m_GfxPipelineLayout, vs, fs, false)
+            .Color(VK::SceneColor::Format()), true, "Grass gfx no-zwrite");
         if (fsI != VK_NULL_HANDLE)
-            m_GfxPipelineInstNoZW = VK::GfxPipelineBuilder(m_GfxPipelineLayout)
-                .Vert(vs).Frag(fsI)
-                .Bindings(vibd, 2).Attrs(via, 8)
-                .DepthBias(-2.0f, -1.0f)
-                .Depth(true, false)
-                .Color(VK::SceneColor::Format())
-                .DepthTarget(Swapchain.m_DepthFormat)
-                .Build("Grass gfx giinst no-zwrite");
+            m_GfxPipelineInstNoZW = FoliageRR::Build(m_FoliageRR, GrassPipeline(m_GfxPipelineLayout, vs, fsI, false)
+                .Color(VK::SceneColor::Format()), true, "Grass gfx giinst no-zwrite");
+    }
+    if (GrassMesh::draw && fsI) {
+        const auto ms=g_ShaderManager->Load("detail.mesh.spv");
+        const auto cutout=g_ShaderManager->Load("detail_depth.frag.spv");
+        if (ms && cutout) {
+            auto build=[&](VkShaderModule frag,bool write,bool lit) {
+                return FoliageRR::Build(m_FoliageRR, GfxPipelineBuilder(m_GfxPipelineLayout)
+                    .Mesh(ms).Frag(frag).DepthBias(-2.f,-1.f).Depth(true,write)
+                    .Color(SceneColor::Format(),lit ? 0xfu : 0u).DepthTarget(Swapchain.m_DepthFormat),
+                    lit,"Grass mesh");
+            };
+            GrassMesh::color=build(fsI,true,true);
+            GrassMesh::depth=build(cutout,true,false);
+            GrassMesh::noWrite=build(fsI,false,true);
+        }
+        Msg("[Grass mesh] color %d depth %d noWrite %d",!!GrassMesh::color,!!GrassMesh::depth,!!GrassMesh::noWrite);
     }
     Msg("[VK Grass] depth prepass pipelines: %s", (m_GfxPipelineDepth && m_GfxPipelineNoZW) ? "OK" : "missing (single pass stays)");
 
     Msg("[VK Grass] Gfx pipeline OK (2 sets, 8 attrs, %u B push)", u32(sizeof(DetailGfxPushConstants)));
 }
 
+// Built on the first use of r_grass_debug.
+VkPipeline CDetailManager::DebugPipeline()
+{
+    if (m_GfxPipelineDebug == VK_NULL_HANDLE) {
+        const VkBool32 on = VK_TRUE;
+        const VkSpecializationMapEntry entry{ 0, 0, sizeof(on) };
+        const VkSpecializationInfo spec{ 1, &entry, sizeof(on), &on };
+        m_GfxPipelineDebug = FoliageRR::Build(m_FoliageRR, GrassPipeline(m_GfxPipelineLayout, m_DebugVS, m_DebugFS, true, &spec)
+            .Color(VK::SceneColor::Format()), true, "Grass debug");
+    }
+    return m_GfxPipelineDebug;
+}
+
 void CDetailManager::DestroyGfxPipeline()
 {
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
+    if (m_sunGrass) {
+        if (!m_sunGrass->ready.load()) PipelineCache::StopBuilds();
+        FoliageRR::Release(m_sunGrass->guides, VulkanHW.m_Device);
+        for (auto p : m_sunGrass->pipe) if (p) vkDestroyPipeline(VulkanHW.m_Device, p, nullptr);
+        vkDestroyPipelineLayout(VulkanHW.m_Device, m_sunGrass->layout, nullptr);
+        m_sunGrass.reset();
+    }
+    FoliageRR::Release(m_FoliageRR,VulkanHW.m_Device);
+    for (auto* pipe : {&GrassMesh::color,&GrassMesh::depth,&GrassMesh::noWrite}) {
+        if (*pipe) vkDestroyPipeline(VulkanHW.m_Device,*pipe,nullptr);
+        *pipe=VK_NULL_HANDLE;
+    }
+    GrassMesh::draw=nullptr;
     DestroyMotionPipeline();   // built on top of m_GfxDescLayout — free it first
     if (m_GfxPipeline)       { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipeline, nullptr); m_GfxPipeline = VK_NULL_HANDLE; }
     if (m_GfxPipelineInst)   { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineInst, nullptr); m_GfxPipelineInst = VK_NULL_HANDLE; }
     if (m_GfxPipelineR1)     { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineR1, nullptr); m_GfxPipelineR1 = VK_NULL_HANDLE; }
+    if (m_GfxPipelineTagged) { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineTagged, nullptr); m_GfxPipelineTagged = VK_NULL_HANDLE; }
     if (m_GfxPipelineDepth)  { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineDepth, nullptr); m_GfxPipelineDepth = VK_NULL_HANDLE; }
     if (m_GfxPipelineNoZW)   { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineNoZW, nullptr); m_GfxPipelineNoZW = VK_NULL_HANDLE; }
     if (m_GfxPipelineInstNoZW) { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineInstNoZW, nullptr); m_GfxPipelineInstNoZW = VK_NULL_HANDLE; }
     if (m_GfxPipelineR1V)    { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineR1V, nullptr); m_GfxPipelineR1V = VK_NULL_HANDLE; }
+    if (m_GfxPipelineDebug)  { vkDestroyPipeline(VulkanHW.m_Device, m_GfxPipelineDebug, nullptr); m_GfxPipelineDebug = VK_NULL_HANDLE; }
     if (m_GfxPipelineLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, m_GfxPipelineLayout, nullptr); m_GfxPipelineLayout = VK_NULL_HANDLE; }
     if (m_GfxDescPool)       { vkDestroyDescriptorPool(VulkanHW.m_Device, m_GfxDescPool, nullptr); m_GfxDescPool = VK_NULL_HANDLE; m_GfxDescSets.clear(); }
     if (m_GfxDescLayout)     { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, m_GfxDescLayout, nullptr); m_GfxDescLayout = VK_NULL_HANDLE; }

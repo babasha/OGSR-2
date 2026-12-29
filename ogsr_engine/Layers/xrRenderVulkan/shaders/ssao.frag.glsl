@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // xrRenderVulkan — GTAO (port of R4's gtao.h, "GTAO shader by Doenitz").
 //
 // Runs at HALF resolution between the depth prepass and the world color pass,
@@ -47,24 +48,9 @@ float fast_acos(float v)
     return acos(clamp(v, -1.0, 1.0));
 }
 
-// Camera-relative world position + view depth from the scene depth at uv.
-// The reconstruction ray is built at the CENTER of the full-res depth texel the
-// NEAREST sampler picks — not at the query uv. The prepass rasterized that depth
-// at the texel center, so center-ray × depth lands exactly ON the surface; a
-// query-uv ray would slide the point off it by the sub-texel mismatch, a snap-
-// phase staircase on grazing ground that ends up as STRIPES in the reconstructed
-// normal → in the AO of partially occluded areas (the fully-open integral is
-// horizon-saturated and hides N noise, which is why open floors stayed clean).
-vec4 fetchPos(vec2 uv)
-{
-    vec2 fs = vec2(textureSize(uDepth, 0));
-    vec2 tc = (clamp(floor(uv * fs), vec2(0.0), fs - 1.0) + 0.5) / fs;   // CLAMP_TO_EDGE-consistent
-    float zndc  = texture(uDepth, tc).r;
-    float zview = clamp(pc.zp.y / (zndc - pc.zp.x), 0.0, 10000.0);
-    vec2  ndc   = vec2(tc.x * 2.0 - 1.0, 1.0 - 2.0 * tc.y);   // D3D ndc (y up)
-    vec3  ray   = pc.camDir.xyz + pc.camRightT.xyz * ndc.x + pc.camTopT.xyz * ndc.y;
-    return vec4(ray * zview, zview);
-}
+// fetchPos: camera-relative position + view depth, shared with the other depth
+// readers. Its reconNormal is not used here: this pass takes a wider baseline.
+#include "gbuffer_recon.glsl"
 
 // Sample incident colour independently of which pass supplies visibility.
 // Use a spiral with a per-pixel rotation to avoid fixed screen-space bands.
@@ -127,24 +113,15 @@ void main()
     // there are the 4-slice visibility integral amplifying a quantization-banded
     // normal (a flat floor's TRUE normal is constant, so any N variation = noise).
     // Costs a touch of N sharpness at small features — fine at half-res.
-    const float NB = 3.0;   // wider baseline shrinks the RELATIVE depth quantization in the smooth-case N
-    vec4 R = fetchPos(uv + vec2(NB * pc.res.z, 0.0));
-    vec4 L = fetchPos(uv - vec2(NB * pc.res.z, 0.0));
-    vec4 U = fetchPos(uv + vec2(0.0, NB * pc.res.w));
-    vec4 D = fetchPos(uv - vec2(0.0, NB * pc.res.w));
-    float dxR = abs(R.w - C.w), dxL = abs(C.w - L.w);
-    float dyU = abs(U.w - C.w), dyD = abs(C.w - D.w);
-    vec3 ddx = (max(dxR, dxL) > 1.5 * min(dxR, dxL) + 1e-5)
-             ? ((dxR < dxL) ? (R.xyz - cPos) : (cPos - L.xyz))
-             : (R.xyz - L.xyz) * 0.5;
-    vec3 ddy = (max(dyU, dyD) > 1.5 * min(dyU, dyD) + 1e-5)
-             ? ((dyU < dyD) ? (U.xyz - cPos) : (cPos - D.xyz))
-             : (U.xyz - D.xyz) * 0.5;
-    vec3 N = normalize(cross(ddy, ddx));
-    if (dot(N, viewV) < 0.0) N = -N;               // face the camera regardless of winding
-
-    // Keep the depth-derivative normal: r_ssao_debug 6 measures how far the
-    // G-buffer normal moves it, which is the whole point of the statics pass.
+    vec4 gbN = texture(uNormal, uv);
+    vec3 rn = gbN.xyz * 2.0 - 1.0;
+    bool valid = gbN.a > 0.25 && dot(rn, rn) > 0.05;
+    bool debugAngle = pc.dbg.x > 5.5 && pc.dbg.x < 6.5;
+    vec3 N = viewV;
+    if (!valid || debugAngle) {
+        N = reconDepthNormal(uv, C, viewV, 3.0);
+        if (dot(N, viewV) < 0.0) N = -N;
+    }
     vec3 nRecon = N;
 
     // HYBRID: where the normal G-buffer holds a REAL normal, use it instead of
@@ -153,31 +130,25 @@ void main()
     //   1.0 = skinned (NPCs)  — kills the speckle/"dirt" on small curvy geometry
     //   0.5 = static  (level) — the normal the colour pass actually shades with
     //   0.0 = neither         — trees/grass keep the depth-reconstructed N above
-    vec4 gbN = texture(uNormal, uv);
-    if (gbN.a > 0.25) {
-        vec3 rn = gbN.xyz * 2.0 - 1.0;
-        // Skip degenerate (zero/near-zero) normals — normalize(0)=NaN stamped
-        // black patches; keep the depth-reconstructed N there instead.
-        if (dot(rn, rn) > 0.05) {
-            rn = normalize(rn);
-            // SKINNED ONLY: do NOT flip outward normals (flip negated side/
-            // silhouette normals → hard black patches). Instead BEND grazing
-            // normals toward the viewer so the half-res depth horizons don't
-            // collapse the GTAO integral to 0 on an NPC's edge.
-            //
-            // STATICS ARE EXCLUDED ON PURPOSE. An unoccluded plane integrates to
-            // exactly 1.0 only while N agrees with its OWN horizons; bending N at
-            // a grazing floor breaks that agreement and re-creates the residual
-            // self-occlusion that r_ssao_bias has been fading away. Feeding the
-            // true vertex normal is what makes the fade droppable — bending it
-            // here would hand the bands straight back.
-            if (gbN.a > 0.75) {
-                const float kMinNdV = 0.15;
-                float ndv = dot(rn, viewV);
-                if (ndv < kMinNdV) rn = normalize(rn + viewV * (kMinNdV - ndv));
-            }
-            N = rn;
+    if (valid) {
+        rn = normalize(rn);
+        // SKINNED ONLY: do NOT flip outward normals (flip negated side/
+        // silhouette normals → hard black patches). Instead BEND grazing
+        // normals toward the viewer so the half-res depth horizons don't
+        // collapse the GTAO integral to 0 on an NPC's edge.
+        //
+        // STATICS ARE EXCLUDED ON PURPOSE. An unoccluded plane integrates to
+        // exactly 1.0 only while N agrees with its OWN horizons; bending N at
+        // a grazing floor breaks that agreement and re-creates the residual
+        // self-occlusion that r_ssao_bias has been fading away. Feeding the
+        // true vertex normal is what makes the fade droppable — bending it
+        // here would hand the bands straight back.
+        if (gbN.a > 0.75) {
+            const float kMinNdV = 0.15;
+            float ndv = dot(rn, viewV);
+            if (ndv < kMinNdV) rn = normalize(rn + viewV * (kMinNdV - ndv));
         }
+        N = rn;
     }
 
     // r_ssao_debug 3: reconstructed world normal "up-ness" — flat ground ≈ 1,
@@ -200,7 +171,7 @@ void main()
     // depth-reconstructed normal and the real one, 0 where there is no real
     // normal. This is the 15-25 degree grazing error the statics pass exists to
     // remove, measured instead of eyeballed: readback avg × 45 = mean degrees.
-    if (pc.dbg.x > 5.5 && pc.dbg.x < 6.5) {
+    if (debugAngle) {
         float d = (gbN.a > 0.25)
                 ? degrees(acos(clamp(dot(normalize(nRecon), N), -1.0, 1.0)))
                 : 0.0;

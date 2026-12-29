@@ -102,8 +102,9 @@ namespace {
     // set 2 = the Vol scatter volume (sampler3D). Only on the bindless path;
     // re-pointed at Vol's view when the volumes regenerate (Generation bumps).
     VkDescriptorSetLayout s_volSetLayout = VK_NULL_HANDLE;
-    VkDescriptorSet       s_volSet       = VK_NULL_HANDLE;
-    u32                   s_volBoundGen  = 0xFFFFFFFFu;   // != any real Generation()
+    VkDescriptorSet       s_volSet[VK::Vol::kScatterBanks]{}; // one immutable binding per scatter image
+    u32                   s_volBoundGen[VK::Vol::kScatterBanks] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };   // != any real Generation()
+    static_assert(VK::Vol::kScatterBanks == 4, "one unbound generation per bank above");
 
     // ---- Per-defId program registry (Phase 3 step 1) -----------------------
     // s_program holds Program[kMaxPrograms]. Slot 0 = authored campfire;
@@ -218,7 +219,8 @@ namespace {
         if (s_texSetLayout) { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_texSetLayout, nullptr); s_texSetLayout = VK_NULL_HANDLE; }
         if (s_volSetLayout) { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_volSetLayout, nullptr); s_volSetLayout = VK_NULL_HANDLE; }
         if (s_texSampler)   { vkDestroySampler(VulkanHW.m_Device, s_texSampler, nullptr);          s_texSampler   = VK_NULL_HANDLE; }
-        s_texSet = VK_NULL_HANDLE; s_volSet = VK_NULL_HANDLE; s_volBoundGen = 0xFFFFFFFFu;
+        s_texSet = VK_NULL_HANDLE; std::fill(std::begin(s_volSet), std::end(s_volSet), VkDescriptorSet(VK_NULL_HANDLE));
+        std::fill(std::begin(s_volBoundGen), std::end(s_volBoundGen), 0xFFFFFFFFu);
         destroy(s_mediaPipe);
         if (s_mediaLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, s_mediaLayout, nullptr); s_mediaLayout = VK_NULL_HANDLE; }
         if (s_mediaPool)   { vkDestroyDescriptorPool(VulkanHW.m_Device, s_mediaPool, nullptr);   s_mediaPool   = VK_NULL_HANDLE; }
@@ -501,9 +503,9 @@ bool Init()
 
         if (s_useTextures) {
             // Room for the bindless sprite array (set 1) + the froxel probe set (set 2).
-            VkDescriptorPoolSize tps{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxPrograms + 1 };
+            VkDescriptorPoolSize tps{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxPrograms + VK::Vol::kScatterBanks };
             VkDescriptorPoolCreateInfo tpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-            tpci.maxSets       = 2;
+            tpci.maxSets       = 1 + VK::Vol::kScatterBanks;
             tpci.poolSizeCount = 1;
             tpci.pPoolSizes    = &tps;
             if (vkCreateDescriptorPool(VulkanHW.m_Device, &tpci, nullptr, &s_texPool) != VK_SUCCESS)
@@ -524,7 +526,7 @@ bool Init()
             if (s_volSetLayout == VK_NULL_HANDLE) s_useTextures = false;
         }
         if (s_useTextures) {
-            if (!VK::AllocSets(s_texPool, s_volSetLayout, 1, &s_volSet, "GP.Vol"))
+            if (!VK::AllocSets(s_texPool, s_volSetLayout, VK::Vol::kScatterBanks, s_volSet, "GP.Vol"))
                 s_useTextures = false;
         }
     }
@@ -1156,7 +1158,7 @@ void DispatchComputeAndDraw(FrameContext& ctx)
 
         VK::RenderingBuilder rb(ctx.extent);
         rb.Color(ctx.colorView)
-          .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+          .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_NONE);
 
         // ---- Froxel volumetric light-probe params (Stage-0 smoke lighting) --
         // Re-point set 2 at Vol's scatter volume when it (re)generates, then
@@ -1164,17 +1166,17 @@ void DispatchComputeAndDraw(FrameContext& ctx)
         // the additive / HUD draws). Bindless path only.
         float probeStrength = 0.0f, probeNear = 1.0f, probeLogFN = 1.0f;
         const float probeClamp = ps_r_vol_smoke_clamp;
-        if (s_useTextures && s_volSet && VK::Vol::Ready()) {
+        if (s_useTextures && s_volSet[VK::Vol::ScatterIndex()] && VK::Vol::Ready()) {
             const u32 gen = VK::Vol::Generation();
-            if (gen != s_volBoundGen) {
+            if (gen != s_volBoundGen[VK::Vol::ScatterIndex()]) {
                 VkImageView sv = VK::Vol::GetScatterView();
                 VkSampler   ss = VK::Vol::GetSampler();
                 if (sv && ss) {
-                    VK::DescriptorWriter(s_volSet).ImageSampler(0, sv, ss).Flush();
-                    s_volBoundGen = gen;
+                    VK::DescriptorWriter(s_volSet[VK::Vol::ScatterIndex()]).ImageSampler(0, sv, ss).Flush();
+                    s_volBoundGen[VK::Vol::ScatterIndex()] = gen;
                 }
             }
-            if (s_volBoundGen == gen && VK::Vol::Wanted() && VK::Vol::ProbeAvailableToGraphics()) {
+            if (s_volBoundGen[VK::Vol::ScatterIndex()] == gen && VK::Vol::Wanted() && VK::Vol::ProbeAvailableToGraphics()) {
                 const VK::Vol::GridZParams gz = VK::Vol::GetGridZ();
                 probeNear     = gz.nearZ;
                 probeLogFN    = gz.logFarNear;
@@ -1210,8 +1212,8 @@ void DispatchComputeAndDraw(FrameContext& ctx)
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_drawLayout, 0, 1, &s_set[slot], 0, nullptr);
         if (s_useTextures && s_texSet)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_drawLayout, 1, 1, &s_texSet, 0, nullptr);
-        if (s_useTextures && s_volSet)
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_drawLayout, 2, 1, &s_volSet, 0, nullptr);
+        if (s_useTextures && s_volSet[VK::Vol::ScatterIndex()])
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_drawLayout, 2, 1, &s_volSet[VK::Vol::ScatterIndex()], 0, nullptr);
 
         const VkDeviceSize kCmd = sizeof(VkDrawIndirectCommand);   // 16 B
 

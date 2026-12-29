@@ -33,6 +33,7 @@
 namespace VK { namespace Clustered {
 
 // Froxel grid — resolution-independent (tiles scale with the screen).
+constexpr u32 kReceiverCapacity = 3840 * 2160 / 8 * 9 + 8; // one packed light sample per render pixel, and lamp_tiles.glsl
 constexpr u32 kGridX        = 16;
 constexpr u32 kGridY        = 9;
 constexpr u32 kGridZ        = 24;
@@ -52,7 +53,10 @@ bool Ready();
 // Per-frame: copy the collected lights into this in-flight slot's SSBO region
 // (host-visible, double-buffered like the env UBO — CPU writes off the GPU
 // timeline). Call before Cull.
-void UploadLights(const Lights::FrameLights& fl, u32 slot);
+// `beam`: per light, tan of the half angle its cookie spans and 1 + the cookie's
+// index (0 = none). It follows the light records in the same buffer.
+using Beam = float[2];
+void UploadLights(const Lights::FrameLights& fl, const Beam* beam, u32 slot);
 
 // Per-frame compute cull: bin the uploaded lights into the froxel grid for this
 // slot. MUST run OUTSIDE a render pass (mirrors WorldGPU::Cull). `numLights` =

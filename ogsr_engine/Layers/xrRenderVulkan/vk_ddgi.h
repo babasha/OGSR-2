@@ -68,7 +68,9 @@ constexpr float kDDGIConf = 0.25f;
 
 // Idempotent; safe to call repeatedly. A failure leaves the volume off and is
 // not fatal to the frame.
+// False while the pipelines are still being built in the background.
 bool Init();
+bool Building();
 void Destroy();
 
 // r_ddgi is on, init succeeded, and the RT scene has a bubble to trace against.
@@ -77,7 +79,23 @@ bool Enabled();
 // Trace + blend for this frame. Records compute dispatches, so it MUST be called
 // outside any rendering scope. Steps RTScene itself (the acceleration structure
 // has to exist before the probes trace it).
+void BuildLevelOpenings();
+void ExtractSurface(); // PREPARE: static wall and opening candidates
 void Update(VkCommandBuffer cmd);
+
+// False from a camera cut until the probes have been measured at the new place. What is
+// gathered meanwhile is not worth remembering.
+bool Settled();
+
+// Render thread. VSM passes world bounds before projection into sun space.
+bool TracksGeometry();
+void GeometryChanged(const Fvector& center, float radius);
+// World depth feedback. A shared mark consumes this frame's request, otherwise
+// the standalone dispatch covers disabled, frozen or unavailable VSM.
+bool NeedsMark();
+VkDescriptorSetLayout SharedMarkLayout();
+VkDescriptorSet BeginMark(VkCommandBuffer cmd);
+void MarkDepth(VkCommandBuffer cmd, VkImageView depth, VkExtent2D size, const Fmatrix& viewProj);
 
 // The cform the BVH was cut from is going away; the field it produced describes a
 // world that no longer exists, so wipe it rather than fade it out.
@@ -99,6 +117,8 @@ void DrawDebug(FrameContext& ctx);
 // in VK_IMAGE_LAYOUT_GENERAL: they are written as storage images by the blend
 // dispatches and read as sampled images by everything else, and a per-frame
 // round trip between layouts would buy nothing.
+VkBuffer    ReferenceLights();
+VkBuffer    OpeningBuffer(); // read-only schedule tail, valid after Update in level guiding mode
 VkBuffer    ConstsBuffer();     // current frame slot; call after Update
 VkImageView IrradianceView();
 VkImageView DistanceView();

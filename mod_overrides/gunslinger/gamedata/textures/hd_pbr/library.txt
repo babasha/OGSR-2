@@ -1,0 +1,73 @@
+# stable_name source metres roughness metal height_m dirt wear dust moisture damage bits
+AgedWood wood/wood_plank7#70,60,80,860 .48 .67 0 .0007 .32 .32 .21 .19 .32 31
+PaintedWood wood/wood_paint_iov02 1.4 .56 0 .0017 .27 .48 .20 .14 .44 31
+OldWallpaper wall/wall_wallpaper_01 2 .86 0 .0005 .35 .27 .15 .12 .32 31
+RustedMetal mtl/mtl_rja_iov_01 1 .57 1 .001 .27 .4 .25 .19 .4 31
+Ceramic tile/tile_plitka_qllab#51,51,30,30 .09 .28 0 .00006 .16 .14 .08 .17 .18 31
+Fabric prop/prop_brezent .65 .87 0 .0006 .19 .24 .13 .14 .24 31
+Brick ston/ston_bricks10 2 .84 0 .006 .43 .34 .29 .29 .32 31
+Plaster crete/crete_stuccowall_iov 2 .81 0 .002 .35 .35 .17 .22 .37 31
+Glass prop/prop_muz_avtomat_glass .55 .14 0 .00004 .07 .09 .06 .22 .08 31
+Flame - 1 1 0 0 0 0 0 0 0 0
+Paper - 1 .88 0 0 0 0 0 0 0 0
+FloorPlanks wood/wood_plank7 2 .67 0 .0038 .32 .32 .21 .19 .32 31 native_normal
+GlazedTile tile/tile_plitka_qllab .8 .28 0 .0004 .16 .14 .08 .17 .18 31
+# exact diffuse and legacy tile fallback
+@ worn_boards AgedWood
+@ cordon_hd/porch_floor AgedWood
+@ cordon_hd/porch_panel PaintedWood
+@ cordon_hd/porch_damask OldWallpaper
+@ cordon_hd/porch_zinc RustedMetal
+@ cordon_hd/porch_linen Fabric
+@ cordon_hd/seat Fabric
+@ cordon_hd/mug Ceramic
+@ cordon_hd/pot Ceramic
+@ cordon_hd/oak AgedWood
+@ wood/wood_stolb_iov AgedWood
+@ mtl/mtl_bunkertruba RustedMetal
+@ mtl/mtl_bochka_01 RustedMetal
+@ mtl/mtl_bochka_02 RustedMetal
+@ prop/prop_blind01 Fabric
+@ act/act_ryukzak Fabric
+@ item/item_gazmask1 Fabric
+@ prop/prop_book_list Paper
+@ prop/prop_map Paper
+@ grnd/grnd_leaves Paper
+@ ston/ston_beton_iov_dirt_01 Plaster
+@ tag1 AgedWood
+@ tag2 Fabric
+@ tag3 RustedMetal
+@ tag4 Ceramic
+@ tag5 Ceramic
+@ tag6 Glass
+@ tag7 Flame
+@ tag8 Glass
+@ tag9 AgedWood
+@ tag10 PaintedWood
+@ tag11 OldWallpaper
+@ tag12 Fabric
+@ tag13 RustedMetal
+@ prop/prop_iten4 PaintedWood
+@ hd_pbr/linen Fabric
+
+msiding hd_pbr/msiding 3.08442165 0.54 0 0.006 0.18 0.05 0.04 0.48 0.09 31 patch_shape exterior
+mframe hd_pbr/mframe 1.09050773 0.52 0 0.004 0.33 0.13 0.08 0.37 0.21 31 patch_shape exterior
+mfacia hd_pbr/mfacia 1.00000000 0.59 0 0.006 0.04 0.02 0.04 0.42 0.1 31 patch_shape exterior
+mbase hd_pbr/mbase 0.84089642 0.6 0 0.008 0.26 0.03 0.03 0.85 0.1 31 patch_shape exterior
+mroof hd_pbr/mroof 1.83400809 0.65 0 0.004 0.15 0.05 0.06 0.62 0.11 31 patch_shape exterior
+mstraw hd_pbr/mstraw 0.25 0.68 0 0 0.32 0 0 0 0 4 exterior
+mleaf hd_pbr/mleaf 0.42 0.65 0 0 0.25 0 0 0.23 0 12 exterior
+mendgrain hd_pbr/mendgrain 0.25 0.62 0 0.005 0.52 0.21 0.2 0.39 0.3 31 patch_shape exterior
+
+tfoot hd_pbr/tfoot .94 .73 0 .005 .59 .1 .04 .41 .16 31 patch_shape exterior
+tsawn hd_pbr/tsawn 1.6 .68 0 .004 .37 .08 .054 .32 .12 31 patch_shape exterior
+tcarve hd_pbr/tcarve 1.45 .56 0 .004 .23 .1 .06 .31 .2 31 patch_shape exterior
+tsill hd_pbr/tsill 0.917004043 .66 0 .00065 .18 .04 .02 .11 .05 31 patch_shape exterior
+tbase hd_pbr/tbase 1.41421356 .78 0 .004 .58 .09 .04 .54 .25 31 patch_shape exterior
+
+@ hd_pbr/tglass Glass
+@ hd_pbr/troof mroof
+@ hd_pbr/tstraw mstraw
+@ hd_pbr/touter tcarve
+
+spaint hd_pbr/spaint 1.600 .62 0 .0008 .19 .12 .04 .13 .08 31

@@ -27,7 +27,8 @@ void        Destroy();
 const Fmatrix& CurVP();                               // this frame's UNJITTERED view-proj (SL DLSS constants)
 const Fmatrix& PrevVP();                              // previous frame's UNJITTERED view-proj
 void        EnsureSize(VkExtent2D extent);            // (re)create the RG16F target on size change
-bool        Enabled();                                // r_motion_vectors != 0 && inited && target ready
+bool        Wanted();                                 // available and requested, before target allocation
+bool        Enabled();                                // requested and target ready
 
 // Option A (jitter-free MV): CRender::Begin calls this ONCE per frame with the
 // UNJITTERED world/HUD view-proj (BEFORE it applies the DLSS sub-pixel jitter to

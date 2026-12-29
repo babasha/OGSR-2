@@ -16,7 +16,7 @@
 #include "rt_shade.glsl"
 
 layout(location = 0) out vec4 outAO;
-layout(location = 1) out vec4 outIL;
+layout(location = 1) out vec4 outIL;   // a = visibility past moving objects alone; rgb masked off, SSIL owns it
 
 layout(set = 0, binding = 0) uniform sampler2D uDepth;    // full-res prepass depth (D32)
 layout(set = 0, binding = 1) uniform sampler2D uNormal;   // normal G-buffer: rgb = worldN*0.5+0.5, a = source tag (1 skinned, 0.5 static, 0 none)
@@ -32,9 +32,10 @@ layout(push_constant) uniform PC {
     vec4 camRightT;  // xyz = right * tan(fovX/2), w = detail grid offset X
     vec4 camTopT;    // xyz = top   * tan(fovY/2), w = detail grid offset Z
     vec4 zp;         // x = proj _33, y = proj _43, z = rays per pixel, w = normal-offset bias (m)
-    vec4 res;        // xy = AO target size, zw = 1 / AO target size
+    vec4 res;        // xy = elevation/range phases, zw = 1 / AO target size
     vec4 camPos;     // xyz = camera world position, w = RTAO cutoff distance (m)
-    vec4 params;     // x = per-frame jitter phase [0,1), y = AO power, z = detail width, w = option bits
+    vec4 params;     // x = per-frame jitter phase [0,1), y = AO power, z = detail width, w = option bits,
+                     // from bit 6 on the reach of the wind (CTreeManager::WindReach, cm)
     vec4 shape;      // x = distance-falloff exponent (0 = binary hit), y = 1 / consumer strength exponent
                      // z = grass strength, w = detail height
 } pc;
@@ -45,6 +46,7 @@ const float PI = 3.14159265;
 // (shaders/gbuffer_recon.glsl): both start every ray from this answer, and two
 // copies would drift into looking like a bug in whichever was read second.
 #include "gbuffer_recon.glsl"
+#include "rest_pose.glsl"
 
 // Interleaved-gradient noise (Jimenez) — spreads a rotation well over a pixel
 // neighbourhood, which is exactly what the depth-aware blur downstream averages.
@@ -55,16 +57,11 @@ float ign(vec2 p)
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-// Plain white-noise hash (Hugo Elias / "hash without sine"). Used for the SECOND
-// sampling dimension only: IGN's gradient is DIAGONAL, so driving both the
-// azimuth and the radius from it locks them together and prints that diagonal
-// straight into the AO — the corduroy hatching r_rtao_debug showed at 2 rays.
-float hash12(vec2 p)
-{
-    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-}
+// hash12, plain white noise, is used for the SECOND sampling dimension only: IGN's
+// gradient is DIAGONAL, so driving both the azimuth and the radius from it locks
+// them together and prints that diagonal straight into the AO — the corduroy
+// hatching r_rtao_debug showed at 2 rays.
+#include "hash12.glsl"
 
 // van der Corput / radical inverse base 2 — stratifies the elevation across the
 // ray budget, so 2 rays cover two different elevations instead of landing at the
@@ -170,7 +167,7 @@ void main()
     vec2 uv = gl_FragCoord.xy * pc.res.zw;
 
     float zndc = texture(uDepth, uv).r;
-    if (zndc >= 0.9999) { outAO = vec4(1.0, vec3(0.0)); outIL = vec4(0.0); return; }   // sky / no prepass coverage
+    if (zndc >= 0.9999) { outAO = vec4(1.0, vec3(0.0)); outIL = vec4(vec3(0.0), 1.0); return; }   // sky / no prepass coverage
 
     vec4  C     = fetchPos(uv);
     vec3  cPos  = C.xyz;                 // camera-RELATIVE world position
@@ -181,7 +178,7 @@ void main()
     float cutoff = pc.camPos.w;
     float distanceM = length(cPos);
     float fade = 1.0 - smoothstep(cutoff * 0.75, cutoff, distanceM);
-    if (fade <= 0.001) { outAO = vec4(1.0, vec3(0.0)); outIL = vec4(0.0); return; }
+    if (fade <= 0.001) { outAO = vec4(1.0, vec3(0.0)); outIL = vec4(vec3(0.0), 1.0); return; }
 
     vec3 viewV = -normalize(cPos);
 
@@ -194,6 +191,8 @@ void main()
     const float nearRender = (options & 4u) != 0u ? 1.0 - smoothstep(2.0, 12.0, zview) : 0.0;
     const float bias = mix(pc.zp.w, min(pc.zp.w, 0.012), nearRender);
     vec3 P = pc.camPos.xyz + cPos + N * (bias + zview * 0.002);
+    float wind = float(options >> 6u) * 0.01;
+    P = gatherRestPose(viewV, zview, P, texture(uNormal, uv).a, wind, (options & 1u) << 1u, bias);
 
     // Tangent frame for the cosine-weighted hemisphere.
     vec3 up = abs(N.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
@@ -214,20 +213,18 @@ void main()
         rays = allocateRays(rays, contact, zview, texture(uNormal, uv).a > 0.875, N.y);
     }
 
-    // TWO INDEPENDENT offsets, one per sampling dimension (see hash12 above for
-    // why sharing one was wrong). Both advance with the per-frame phase so the
-    // temporal EMA keeps averaging a genuinely new set.
+    // Rotate azimuth, elevation and ray length independently over time.
     float rot = fract(ign(gl_FragCoord.xy) + pc.params.x);
-    float rad = fract(hash12(gl_FragCoord.xy) + pc.params.x * 0.7548776662);
+    float rad = fract(hash12(gl_FragCoord.xy) + pc.res.x);
 
     // Stratify radius independently of elevation and azimuth. At four
     // samples this gives one contact, two medium and one long ray. Lower
     // budgets rotate through the same distribution over successive frames.
-    float phase = fract(hash12(gl_FragCoord.yx + vec2(53.0, 19.0)) + pc.params.x);
+    float phase = fract(hash12(gl_FragCoord.yx + vec2(53.0, 19.0)) + pc.res.y);
     float shortRadius = min(0.5, midRadius * 0.4);
     float longRadius = max(midRadius, min(5.0, pc.camDir.w * 2.0));
     vec3 blocked = vec3(0.0);
-    float occ = 0.0;
+    float occ = 0.0, moving = 0.0;
     const float kFall      = pc.shape.x;
     // Cull during traversal so a rejected back face cannot hide a farther
     // valid hit. Cutout and dynamic TLAS instances disable face culling.
@@ -270,6 +267,8 @@ void main()
             float weight = (kFall > 0.0) ? pow(clamp(1.0 - t / tmax, 0.0, 1.0), kFall) : 1.0;
             occ += weight;
             blocked += weight * dir;
+            // vk_rt_dyn tags its instance. The GI rays trace the static world only.
+            if (rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) == 0xFFFFFF) moving += weight;
         }
     }
 
@@ -287,5 +286,6 @@ void main()
     // unobstructed surfaces are exactly neutral, even at one ray per pixel.
     vec3 tilt = (N * dot(blocked, N) - blocked) * (1.5 * fade / float(rays));
     outAO = vec4(ao, tilt);
-    outIL = vec4(0.0);
+    // Linear, without the consumer's exponent: ddgiAmbientAO reads it as is.
+    outIL = vec4(vec3(0.0), mix(1.0, pow(1.0 - moving / float(rays), max(0.05, pc.params.y)), fade));
 }

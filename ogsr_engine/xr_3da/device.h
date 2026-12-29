@@ -343,7 +343,7 @@ public:
     void stop();
     virtual void OnRender();
 
-    bool b_registered;
+    std::atomic<bool> b_registered;
     bool b_need_user_input{};
 };
 

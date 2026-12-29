@@ -25,6 +25,7 @@ struct TreeMeta {
     uint flags;        // bit 0 = TREE_FLOD_BACKED (vk_TreeManager.h)
 };
 #define TREE_FLOD_BACKED 1u
+#define TREE_HD_WINDOWS 4u
 #define TREE_VOX_BACKED  2u
 // Bits 8..23 of `flags` are the crown's row in the per-species voxel LOD table; 24..31 = the FLOD group's k (nfs21).
 #define TREE_VOXLOD_SHIFT 8u
@@ -93,7 +94,7 @@ layout(push_constant) uniform PC {
     // where the two could drift apart without anything noticing. Here they are four
     // lines apart and share every other test.
     uint  mode;
-    // SHADOW ONLY (both are 0 in the two camera modes). Camera-distance band that
+    // For cameras max_dist is the HD range. For shadows, Camera-distance band that
     // splits a sun cascade into the CACHED far layer and the PER-FRAME near layer whose
     // crowns sway with the wind. Measured from the sphere CENTRE with no radius slack,
     // because the CPU walk this replaces measured it that way and the two layers have to
@@ -465,25 +466,26 @@ void cullOne(uint local)
         return;
     }
 
-    // ---- Survivor. Everything below is the ledger of what we are about to raster.
-    if (pc.stats_on != 0u) {
-        const float px = screenPx(m.sphere_P, m.sphere_R, eyePos) * 2.0;
-        stAdd(ST_DRAWN, 1u);
-        stAdd(ST_TRI_DRAWN, tris);
-        stAdd(ST_PX_SUM, uint(min(px, 262144.0) * 16.0));
-        stMax(ST_PX_MAX, uint(min(px, 65535.0)));
-        stMax(ST_TRI_MAX, tris);
-        // 6.25 m and 1 px chosen so the first bin is a catch-all for "right here" and
-        // "sub-pixel" rather than a bin nothing ever lands in.
-        const uint db = octave(dCen, 6.25);
-        stAdd(ST_DIST_N + db, 1u); stAdd(ST_DIST_TRI + db, tris);
-        const uint pb = octave(px, 1.0);
-        stAdd(ST_PX_N + pb, 1u);   stAdd(ST_PX_TRI + pb, tris);
-    }
-
     // nfs21: R4 FTreeVisual_PM::select_lod_id -- the sliding window from the crown's screen share.
     uint drawCount_ = m.index_count, drawFirst_ = m.ib_first;
-    if (pc.glod_start > 0.0) {
+    if ((m.flags & TREE_HD_WINDOWS) != 0u) {
+        // SWI[0] is stock, 1..3 are HD. A final pair stores the shared trunk XZ.
+        // Keep the stock window for shadow targets regardless of their band.
+        if (pc.mode != CULL_SHADOW && pc.max_dist > 0.0) {
+            const uint si = treeAux[pc.mesh_offset + local].w;
+            if ((si >> 24u) == 4u) {
+                const uint base = si & 0xFFFFFFu;
+                const vec2 delta = eyePos.xz - uintBitsToFloat(swiWin[base + 4u]);
+                const float d2 = dot(delta, delta);
+                if (d2 < pc.max_dist * pc.max_dist) {
+                    const uint tier = d2 < 81.0 ? 1u : d2 < 625.0 ? 2u : 3u;
+                    const uvec2 w = swiWin[base + tier];
+                    drawFirst_ = w.x;
+                    drawCount_ = w.y;
+                }
+            }
+        }
+    } else if (pc.glod_start > 0.0) {
         const uint si = treeAux[pc.mesh_offset + local].w;
         const uint nw = si >> 24u;
         if (nw > 1u) {
@@ -495,6 +497,23 @@ void cullOne(uint local)
             drawCount_ = w.y;
         }
     }
+    // ---- Survivor. Everything below is the ledger of what we are about to raster.
+    if (pc.stats_on != 0u) {
+        const float px = screenPx(m.sphere_P, m.sphere_R, eyePos);
+        const uint drawnTris = drawCount_ / 3u;
+        stAdd(ST_DRAWN, 1u);
+        stAdd(ST_TRI_DRAWN, drawnTris);
+        stAdd(ST_PX_SUM, uint(min(px, 262144.0) * 16.0));
+        stMax(ST_PX_MAX, uint(min(px, 65535.0)));
+        stMax(ST_TRI_MAX, drawnTris);
+        // 6.25 m and 1 px chosen so the first bin is a catch-all for "right here" and
+        // "sub-pixel" rather than a bin nothing ever lands in.
+        const uint db = octave(dCen, 6.25);
+        stAdd(ST_DIST_N + db, 1u); stAdd(ST_DIST_TRI + db, drawnTris);
+        const uint pb = octave(px, 1.0);
+        stAdd(ST_PX_N + pb, 1u);   stAdd(ST_PX_TRI + pb, drawnTris);
+    }
+
     uint ci = pc.output_base + out_idx;
     drawCmds.commands[ci].indexCount    = drawCount_;
     drawCmds.commands[ci].instanceCount = 1;

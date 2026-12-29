@@ -181,7 +181,8 @@ BOOL CTheoraStream::Decode(u32 tm_play)
     VERIFY(tm_play < tm_total);
     ogg_int64_t t_frame;
     t_frame = iFloor(tm_play * fpms);
-    ogg_int64_t k_frame = t_frame - t_frame % key_rate;
+    // With only the initial keyframe, decode from frame zero.
+    const ogg_int64_t k_frame = key_rate ? t_frame - t_frame % key_rate : 0;
 
     if (d_frame < t_frame)
     {

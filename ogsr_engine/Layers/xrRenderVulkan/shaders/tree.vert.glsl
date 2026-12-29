@@ -20,6 +20,7 @@ layout(constant_id = 200) const float XR_SHORT_ATTR = 1.0; // 32767 where SSCALE
 #endif
 #define aUV (aUV_raw * XR_SHORT_ATTR)
 
+#include "light_atten.glsl"
 #include "tree_instance.glsl"   // TreeInstance + XformBuf (set 0 b0) — matches VK::GpuTreeInstance
 
 #ifdef TREE_GI_INST
@@ -28,7 +29,7 @@ layout(constant_id = 200) const float XR_SHORT_ATTR = 1.0; // 32767 where SSCALE
 // See that shader for the measurement that produced this: the driver reported the
 // crown VS at 56 registers / 20224 bytes with the lookup and 32 / 5376 without it,
 // and that difference is the 0.45 ms the per-term sweep had been chasing.
-// Layout: [3i+0] rgb=field at crown bottom, w=weight; [3i+1] rgb=field at top;
+// Layout: [3i+0..1] rgb=field at crown bottom/top, w=weight at that height;
 //         [3i+2] x=bottom world Y, y=1/(top-bottom).
 layout(set = 0, binding = 5, std430) readonly buffer TreeGIBuf { vec4 treeGI[]; };   // 3/4 are the cube tier
 #endif
@@ -63,6 +64,7 @@ layout(location = 0) out vec2 vUV;
 layout(location = 1) out vec3  vLight;
 layout(location = 2) out vec3  vFogC;   // 10-10: the fog's share of the colour (nxFogColor x fog); vLight carries (1 - fog)
 #else
+layout(location = 6) out float vCrownHeight;
 layout(location = 5) flat out uint vTreeClass;
 layout(location = 1) flat out float vHemi;   // per-tree baked sky openness — FLAT: it comes from the instance
 layout(location = 2) out vec3 vWPos;         // world-space position (shadow lookup)
@@ -108,7 +110,7 @@ void main()
         const float hemi = clamp(t.c_scale_hemi + t.c_bias_hemi, 0.3, 1.5);
         float sunVisV = 1.0;   // nfs43: per-vertex live sun shadow (puddle_geo.w > 0.5 = no maps this frame)
         if (L.puddle_geo.w < 0.5) { float cov; sunVisV = nxSunShadowCov(worldPos.xyz, cov); }
-        vLight = pc.vHemiColor.rgb * (hemi * L.sky_params.y) * 0.75 + L.ambient.rgb + pc.vSunColor.rgb * (hemi * 0.88 * sunVisV);
+        vLight = pc.vHemiColor.rgb * (hemi * L.sky_params.y) * 0.75 + L.ambient.rgb + (L.sun_color.w > 0.0 ? L.sun_color.rgb : pc.vSunColor.rgb) * (hemi * 0.88 * sunVisV);
         const float camDist = distance(worldPos.xyz, L.eye_pos.xyz);
         const float fog = clamp(camDist * L.fog_params.w + L.fog_params.x, 0.0, 1.0);
         // 10-09 the dynamic lights (the flashlight at night), per vertex like the rest of this crown: tree.frag's
@@ -117,23 +119,10 @@ void main()
         const float tier = (pc.shadeDist <= 0.0) ? 1.0 : 1.0 - smoothstep(pc.shadeDist * 0.75, pc.shadeDist, camDist);
         const int   nDyn = int(L.counts.x + 0.5);
         for (int i = 0; i < nDyn && tier > 0.0031; ++i) {
-            const vec3  dv = L.lights[i].pos.xyz - worldPos.xyz;
-            const float r  = L.lights[i].pos.w;
-            const float d2 = dot(dv, dv);
-            if (d2 >= r * r) continue;
-            const float d = sqrt(max(d2, 1e-6));
-            float att;
-            if (L.lights[i].color.w > 0.5 && L.lights[i].dir.w > 0.87) { att = 1.0 - d2 / (r * r); att *= att; }
-            else                                                          { att = 1.0 - d / r;       att *= att; }
-            if (L.lights[i].color.w > 0.5) {
-                const float ca = dot(-dv / d, L.lights[i].dir.xyz);
-                const float ci = L.lights[i].dir.w;
-                if (ci > 0.87) {
-                    const float co = 2.0 * ci * ci - 1.0;
-                    att *= clamp((ca - co) / max(ci - co, 1e-3), 0.0, 1.0);
-                } else
-                    att *= clamp((ca - ci) / max(1.0 - ci, 1e-3), 0.0, 1.0);
-            }
+            vec3 ld; float d, ndl;
+            float att = dynLightAtten(L.lights[i].pos, L.lights[i].color, L.lights[i].dir,
+                                      worldPos.xyz, vec3(0), ld, d, ndl);
+            if (att <= 0.0) continue;
             vLight += L.lights[i].color.rgb * (att * 0.7 * tier);
         }
         vLight *= nxWetFoliageLight(worldPos.xyz, hemi);   // v317: a wet crown is a darker albedo -- under every light
@@ -151,7 +140,7 @@ void main()
         const vec4  giHi  = treeGI[3u * uint(gl_InstanceIndex) + 1u];
         const vec4  giMap = treeGI[3u * uint(gl_InstanceIndex) + 2u];
         const float h     = clamp((worldPos.y - giMap.x) * giMap.y, 0.0, 1.0);
-        vGI = vec4(mix(giLo.rgb, giHi.rgb, h), giLo.w);
+        vGI = mix(giLo, giHi, h);
     }
 #else
     vGI = ddgiFieldWeighted(worldPos.xyz, vec3(0.0, 1.0, 0.0),
@@ -167,7 +156,8 @@ void main()
     // is the tuned crown level — foliage ran ×1.1 against the world's ×1.25 — so it
     // still lives, in tree.frag, next to the shadow tap that attenuates it).
 #ifndef TREE_R1
-    vTreeClass = t._p0;
+    vTreeClass = t._p0 & 255u;
+    vCrownHeight = H;
     vHemi = clamp(t.c_scale_hemi + t.c_bias_hemi, 0.3, 1.5);
     vWPos = worldPos.xyz;
 #endif

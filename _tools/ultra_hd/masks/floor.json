@@ -1,0 +1,19 @@
+{
+  "external_mesh": true,
+  "regions": [
+    {
+      "texture": "wood\\wood_plank7",
+      "lightmap": "lmap#8_2",
+      "min": [
+        -172.23,
+        -20.02,
+        -132.5
+      ],
+      "max": [
+        -166.31,
+        -20,
+        -128.36
+      ]
+    }
+  ]
+}

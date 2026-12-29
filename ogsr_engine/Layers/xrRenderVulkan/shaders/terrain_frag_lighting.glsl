@@ -9,13 +9,10 @@
     // The WHOLE block sits under SPEC_SNOW: the no-snow variant used to keep the
     // covThr noise (3 vNoise octaves), the albedo/Nw mixes and the SnowFootprint
     // machinery live for a value that was constant 0. The runtime sf_params.w
-    // gate stays inside because SF_SkyExposure() is ~9 rainVis gathers and a
-    // winter pipeline still renders frames before the first flake settles.
+    // gate makes a snow variant draw a snowless frame exactly like the lean one.
     float snow = 0.0;
-    if (SPEC_SNOW) {
-        float snowBase = 0.0;
-        if (L.sf_params.w > 0.0)
-            snowBase = SC_SnowAmount(SC_Refine(SC_GROUND, geomN), geomN, SF_SkyExposure(vWorldPos));
+    if (SPEC_SNOW && L.sf_params.w > 0.0) {
+        float snowBase = SC_SnowAmount(SC_Refine(SC_GROUND, geomN), geomN, SF_SkyExposure(vWorldPos));
         // Organic growth: vary the coverage ONSET per world-location (multi-scale noise) so
         // partial snow fills in irregular PATCHES, not per-terrain-triangle. At full coverage
         // (sf_params.w -> 1) every threshold is met -> uniform snow.
@@ -30,7 +27,7 @@
 
     float rawNL   = max(dot(Nw, normalize(-L.sun_dir.xyz)), 0.0);   // unshadowed sun N.L
     float sunMask = rawNL;
-    if (sunMask > 0.005) {
+    if (sunMask > 0.0) {
         float sunSh = (L.shadow_params.w > 0.5) ? vsmSunShadow(gl_FragCoord.xy * L.ao_params.xy)
                                                 : sunShadow(vWorldPos);
         // BEAM-GAP RECOVERY (r_sun_beam, VSM only): the screen mask above is temporally
@@ -72,6 +69,7 @@
 
     // Hemisphere sky fill (R4 hmodel). sun_color/ambient arrive final from vk_env_light.
     float visibility = gtaoVis();
+    if (SPEC_DEBUG && L.zoff_params.z == 108.0) albedo = vec3(0.75);
     vec3 surfaceAO = coloredAO(visibility, albedo);
     vec3 localDetail = pomAO * ssilBoost();
     float hemiOccL = hemiOcc;
@@ -94,20 +92,29 @@
     vec3 ambFill = skyFill;
     float flatK = 1.0;
     vec3 indirect = skyFill * occ;
-    if (SPEC_DDGI)
-        indirect = ddgiSurfaceAmbient(skyFill, vWorldPos, Nw, ambientNormal, hemiOccL,
+    if (SPEC_DDGI && L.ddgi_params.x > 0.0)
+        indirect = ddgiSurfaceAmbient(skyFill, vWorldPos, Nw, vec3(0.0), ambientNormal, hemiOccL,
                                       visibility, surfaceAO, localDetail, flatK, ambFill);
     // ⭐ flatK == 0 (r_ddgi_light/gather weight 1, deep inside the volume): the flat fill is fully displaced by the
     // field and this term is an exact zero, so its 13-tap rain-map gate is not evaluated. Bit-identical (the gate is
     // clamped 0..1, the product was +0.0); flatK < 0 or > 0 takes the unchanged expression.
     vec3 flatFill = (flatK != 0.0) ? L.ambient.rgb * occ * skyAmbientGate(vWorldPos) * flatK : vec3(0.0);
+    vec3 thinSun=vec3(0.);
+    if(L.shadow_params.w>.5 && rawNL>sunMask && distance(vWorldPos,L.eye_pos.xyz)<18.) {
+        float hits;
+        sampleLeafShadow(vWorldPos,0.,hits,thinSun);
+        thinSun*=min(rawNL*max(0.,pomShadow),max(0.,rawNL-sunMask-beamGround)/max(.001,hits));
+    }
     vec3 lighting = indirect
-                  + L.sun_color.rgb  * (sunMask + beamGround)   // + sun-beam ground deposit
+                  + L.sun_color.rgb  * (sunMask + beamGround + thinSun)   // + sun-beam ground deposit
                   + flatFill   // flat sky fill, faded by the field
                   + dynLightsTerrain(vWorldPos, Nw);
 
     // r_shade_debug (zoff_params.z) — same view numbers as world_lmap.frag.
     int ldbg = SPEC_DEBUG ? int(L.zoff_params.z + 0.5) : 0;   // SPEC_DEBUG off -> shade-debug branches DCE
+    float diagnosticSun = sunMask + beamGround;
+    float diagnosticAlpha = base.a;
+#include "gi_debug.glsl"
     if (ldbg > 0) {
         vec3 dbg =
             (ldbg == 1) ? albedo :

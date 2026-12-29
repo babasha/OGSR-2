@@ -38,7 +38,8 @@ void CUIMultiTextStatic::Draw()
 
     for (Phrases_it it = m_vPhrases.begin(); it != m_vPhrases.end(); ++it)
     {
-        it->effect.Out(it->outX + p.x, it->outY + p.y, *it->str);
+        if (*it->str)
+            it->effect.Out(it->outX + p.x, it->outY + p.y, "%s", *it->str);
     }
 
     inherited::Draw();

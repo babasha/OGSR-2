@@ -53,6 +53,12 @@ void MemoryBarrier(VkCommandBuffer cmd,
     VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
     VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess);
 
+// Global memory barrier on the legacy (sync1) vkCmdPipelineBarrier, for the passes
+// written against its flags. Argument order differs from MemoryBarrier above:
+// access pair first, then stage pair.
+void MemBarrier(VkCommandBuffer cmd, VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+    VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage);
+
 // Inter-pass ordering for the shared color+depth swapchain attachments WITHOUT a
 // layout change. With the single-layout convention (image stays COLOR_ATTACHMENT
 // the whole frame) two consecutive dynamic-rendering passes that LOAD the same

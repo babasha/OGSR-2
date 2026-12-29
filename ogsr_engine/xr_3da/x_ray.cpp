@@ -171,7 +171,8 @@ extern bool g_ed_embedded;
 
 // Embedded in a host UI (the SDK): input must be NON-exclusive, otherwise DirectInput
 // takes the mouse away from the host's own menus/panels and hides the cursor.
-void InitInput() { pInput = xr_new<CInput>(!g_ed_embedded); }
+extern bool BackgroundRun(); // device.cpp, XROS_BACKGROUND
+void InitInput() { pInput = xr_new<CInput>(!g_ed_embedded && !BackgroundRun()); }
 void destroyInput() { xr_delete(pInput); }
 
 void InitSound1() { CSound_manager_interface::_create(0); }
@@ -217,6 +218,8 @@ void execUserScript()
 
         Console->ExecuteScript(default_full_name);
     }
+    // After user.ltx: if the saved preset's file changed since the profile applied it, apply it again over the saved values.
+    Console->Execute("_preset_sync");
 
 #ifdef __ANDROID__
     // Bring-up: the phone starts on the console's preset (the safest known floor, Vulkan paths proven on a mobile GPU);
@@ -550,7 +553,8 @@ int APIENTRY WinMain_impl(HINSTANCE hInstance, HINSTANCE hPrevInstance, char* lp
 
     DisableProcessWindowsGhosting();
 
-    ShowSplash(hInstance);
+    if (!BackgroundRun())
+        ShowSplash(hInstance);
 
     LPCSTR fsgame_ltx_name = "-fsltx ";
     string_path fsgame = "";

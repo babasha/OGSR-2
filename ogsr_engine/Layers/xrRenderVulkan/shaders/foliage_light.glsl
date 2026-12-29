@@ -18,3 +18,13 @@ vec3 foliageSun(vec3 albedo, vec3 world, float snow, float blade)
     return mix(vec3(1.0), vec3(0.87,0.94,0.90)
              + vec3(0.53,0.69,0.24) * transmission, thin);
 }
+
+// What a crown card gives back of the sun: tree.frag, and the pictures of far trees (lod_imposter.frag).
+// The card stands for many leaves with a spread of orientations. view = toward the eye.
+vec3 crownSun(vec3 albedo, vec3 world, vec3 view, vec3 n, float snow)
+{
+    if (dot(n, view) < 0.0) n = -n;
+    float nl = dot(n, -L.sun_dir.xyz);
+    vec3 scatter = thinScatter(albedo, nl, dot(L.sun_dir.xyz, view), snow);
+    return mix(foliageSun(albedo, world, snow, 0.0), vec3(max(0.0, nl) * 0.96) + scatter / max(albedo, vec3(0.008)), 0.52);
+}

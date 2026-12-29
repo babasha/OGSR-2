@@ -1,4 +1,7 @@
 #version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#define RT_RIGID_GI
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : require   // the RT diffuse array is indexed per invocation
 #extension GL_GOOGLE_include_directive : require
@@ -57,6 +60,8 @@
 #define WRC_B_LIST   12
 #define WRC_B_CTRL   13
 #include "wrc_common.glsl"
+#include "wrc_material.glsl"
+#include "gi_leaf.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -71,30 +76,47 @@ vec3 wrcHemisphere(int i, int count, uint seed)
     return vec3(sqrt(u) * vec2(cos(phi), sin(phi)), sqrt(1.0 - u));
 }
 
-// Only secondary material lookups use this boost. The cell itself already
-// carries its packed albedo. Keep exactly one cap direction per shading cell.
-void wrcSetBounceBoost(uint idx, RTHit h)
+#define OPENING_BINDING 14
+#include "level_openings.glsl"
+
+// A neighbour that has not been published yet still reflects daylight.
+// One cosine sample estimates visible sky / pi in irradiance units.
+// Use independent randomness so this direction is not tied to the parent ray.
+vec3 pendingDaylight(RTHit hit, vec3 rho, float len, uint seed)
 {
-    if (abs(ddgi.indoor.x - 1.0) > 0.001) {
-        const vec2 j = vec2(fract(float(idx) * 0.7548776662), fract(float(idx) * 0.5698402909));
-        rtAlbedoBoost *= mix(1.0, ddgi.indoor.x, rtIndoorUp(h.pos + h.nrm * 0.05, ddgi.indoor.y, j));
-    }
+    vec3 up = abs(hit.nrm.y) < 0.95 ? vec3(0,1,0) : vec3(1,0,0);
+    vec3 t = normalize(cross(up, hit.nrm));
+    vec3 s = wrcHemisphere(0, 1, seed);
+    vec3 d = normalize(t*s.x + cross(hit.nrm,t)*s.y + hit.nrm*s.z);
+    // r_gi_escape: a sky sample has to get out, not merely run out of reach.
+    const float reach = giBalanced && (int(wrc.params4.z) & 1) != 0 ? max(len, wrc.params4.y) : len;
+    vec3 sky = rtOccluded(hit.pos + hit.nrm*0.003, d, 0.001, reach)
+        ? vec3(0.0) : ddgiSkyRadiance(d);
+    return rho * (sky + ddgi.sunColor.rgb * rtDirectSun(hit, ddgi.sunDir.xyz, ddgi.sunDir.w));
+}
+
+// ReportStats divides all three sums by the covered cell count.
+void wrcRecordClamp(float budget, float spend)
+{
+    atomicAdd(wrcCtrl.clampCovered, 1u);
+    if (spend > budget) atomicAdd(wrcCtrl.clampBitten, 1u);
+    atomicAdd(wrcCtrl.clampBudgetM, uint(min(budget, 16.0) * 1000.0));
+    atomicAdd(wrcCtrl.clampSpendM, uint(min(spend, 16.0) * 1000.0));
 }
 
 void main()
 {
     // GI-only reflectance scale (r_rt_albedo), shipped as an int x256 in the slot
     // that used to be reserved. Used only when resolving a diffuse material.
+    giBalanced = ddgi.edge.w < 0.0;
+    giCalibrateDiffuse = ddgi.edge.w == -2.0;
+    giWhiteMaterial = ddgi.edge2.w == 8.0 || ddgi.edge2.w == 29.0;
     rtAlbedoBoost = float(ddgi.casc.w) * (1.0 / 256.0);
     const uint gid = gl_GlobalInvocationID.x;
 
-    // The queue can ask for more than the cap allows; entries past it were never
-    // written, so the count has to be clamped before anything indexes the list.
-    const uint n = min(wrcCtrl.listCount, wrc.ctl.z);
-    if (gid == 0u) wrcCtrl.shadedLast = n;
-    if (gid >= n) return;
-
-    const uint idx = wrcList[gid];
+    if (gid >= wrcCtrl.shadedLast) return;
+    const uint idx = wrcList[wrc.ctl.z + gid];
+    const uint resultSlot = 2u * wrc.ctl.z + gid;
     if (idx > wrc.ctl.x) return;                 // never trust an index out of a buffer
 
     // Evicted between the request and now (the decay sweep runs just before this
@@ -106,7 +128,7 @@ void main()
     h.hit    = true;
     h.pos    = vec3(wrcCell[idx].px, wrcCell[idx].py, wrcCell[idx].pz);
     h.nrm    = wrcUnpackNrm(surf);
-    h.albedo = wrcUnpackAlb(surf);
+    h.albedo = wrcStoredRho(surf);
 
     h.dist   = 0.0;                              // unused by the shading; a hit is a hit
 
@@ -143,6 +165,12 @@ void main()
     // r_wrc_field_clamp state (sky_field mode only). fieldK < 0 = the field term
     // stays inside giShadeSurface exactly as before; >= 0 = it was sampled out
     // here (fieldIrr) and the ceiling is already folded into fieldK.
+    // Debug-only tail. One writer per dirty cell. The gather reads this
+    // after the shade/publish barrier. Cells using the probe field cannot
+    // distinguish sky from previous bounces and carry an unknown marker.
+    uint plane = 3u * wrc.ctl.z + idx;
+    bool split = plane < uint(wrcList.length());
+    vec3 firstSky = vec3(0.0);
     vec3 coveredReturn = vec3(0.0);
     float fieldK   = -1.0;
     vec3  fieldIrr = vec3(0.0);
@@ -208,18 +236,9 @@ void main()
         // injection, and there the result is dark-on-dark. Steady state in an
         // enclosure is bounded by injected/(1-albedo); with the boosted albedo
         // near its 0.9 cap that is ~2x injection — the default clampK.
-        // ⚠⚠ GATED, AND OPAQUE-ONLY, because the naive hemisphere here was
-        // MEASURED AT 31 MS of a 60 ms frame (the very reason sky_field became
-        // the default): 8 closest rays per cell drowning in 1.27M alpha-tested
-        // leaf cards, every candidate leaving traversal for a texture fetch.
-        // Two masks keep that from coming back:
-        //  (1) only a cell with SOLID COVER overhead runs the hemisphere at all
-        //      — one rtIndoorUp-class ray (mask 0x01 + ForceOpaque, the cheapest
-        //      ray in the frame). An open-sky cell's budget would dwarf any
-        //      field read anyway, so skipping it changes nothing but the bill.
-        //  (2) the hemisphere itself traces mask 0x01: a leaf card is not a wall
-        //      (the relocation pass draws the same line), so the forest never
-        //      pays and the clamp simply never fires under a canopy.
+        // Legacy sky clamp uses opaque rays under solid cover only.
+        // Balanced bounce also integrates open cells. Include alpha-tested
+        // blockers here as in Gather. Leaf transmission remains opt-in.
         // A NEGATIVE k is the DIAGNOSTIC MODE: the ceiling is computed with |k|,
         // but the cell stores its own budget breakdown instead of radiance —
         // R = the sky part of the injection, G = the shaded-neighbour part,
@@ -232,15 +251,19 @@ void main()
         // there, it is the ambient itself — and it must run even with the field
         // bounce at zero (ddgi.params.w), because the field is not what feeds it.
         if (svRays > 0 && (cacheBounce || (clampK > 0.0 && ddgi.params.w > 0.0))) {
-            atomicAdd(wrcCtrl.clampSeen, 1u);
+            const bool audit = (int(wrc.params4.z) & 8) != 0;
+            if (audit) atomicAdd(wrcCtrl.clampSeen, 1u);
             // The cached point is an RT triangle hit. A centimetre-scale push
             // can cross the return wall or window lining at an inside corner.
             const vec3  ro = h.pos + h.nrm * 0.003;
             const float len = max(wrc.params2.x, 0.5);
             const vec2  jc = vec2(fract(float(idx) * 0.3183098862), fract(float(idx) * 0.8660254038));
-            if (rtIndoorUp(ro, max(len, 4.0), jc) > 0.5) {
-                atomicAdd(wrcCtrl.clampCovered, 1u);
-                wrcSetBounceBoost(idx, h);
+            // In balanced mode the upward test selects aperture guidance only.
+            // Outdoor ground and reveals need the same sky integral as the floor.
+            const bool covered = rtIndoorUp(ro, max(len, 4.0), jc) > 0.5;
+            const bool daylight = giBalanced && cacheBounce;
+            if (covered || daylight) {
+                if (!covered) roof = 0.0;
                 uint rnd = wrcMix(idx ^ wrcMix(wrc.ctl.y));
                 const vec3 up = abs(h.nrm.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
                 const vec3 T  = normalize(cross(up, h.nrm));
@@ -248,76 +271,89 @@ void main()
                 const float bounceW = clamp(wrc.params2.y, 0.0, 1.0);
                 vec3 injSky = vec3(0.0);
                 vec3 injNb  = vec3(0.0);
-                float skySamples = 0.0;
+                OpeningPlanes planes = OpeningPlanes(vec4(0.0),vec4(0.0));
+                vec4 cone = vec4(0.0);
+                bool windows = cacheBounce && wrc.params3.y > 0.0 && ddgi.prevBase[4].w == 3;
+                vec4 second = vec4(0.0);
+                vec3 windowEnergy = vec3(0.0), skyEnergy = vec3(0.0);
+                vec2 ranges = vec2(0.0), widths = vec2(0.0);
+                bool guide = giBalanced ? covered && cacheBounce && ddgi.prevBase[4].w == 3 : windows;
+                if (guide && wrc.params3.w > 0.0 && svRays >= 2)
+                    cone = openingCone(ro, h.nrm, second, ranges, widths, planes);
+                float sparse = windows ? sparseAperture(widths, ranges) : 0.0;
+                int aimed = cone.w > 0.0 ? min(svRays/2, max(1,int(wrc.params3.w * 1.5))) : 0;
                 for (int i = 0; i < svRays; ++i) {
-                    const vec3 local = wrcHemisphere(i, svRays, rnd);
-                    const vec3 d = normalize(T * local.x + B * local.y + h.nrm * local.z);
+                    const vec3 local = wrcHemisphere(i, svRays-aimed, rnd);
+                    vec3 d = normalize(T * local.x + B * local.y + h.nrm * local.z);
+                    float weight = openingSample(cone, second, planes, ranges, h.nrm, i, svRays, aimed,
+                        float(rnd & 65535u)/65536.0, local.z*local.z, d);
+                    if (weight <= 0.0) continue;
                     vec2 bary;
-                    const RTHit hs = rtTraceGeometry(ro, d, 0.001, len, 0x01u, bary);
-                    if (!hs.hit) { injSky += ddgiSkyRadiance(d); skySamples += 1.0; continue; }
+                    const uint smask = (daylight || giLeavesEnabled()) ? 0x03u : 0x01u;
+                    RTHit hs = rtTraceGeometry(ro, d, 0.001, len, smask, bary);
+                    // Out of reach is not open sky (r_gi_escape): continue the ray.
+                    if (!hs.hit && giBalanced && (int(wrc.params4.z) & 1) != 0 && wrc.params4.y > len) {
+                        vec2 fb;
+                        RTHit far = rtTraceGeometry(ro, d, len, wrc.params4.y, smask, fb);
+                        if (far.hit) { hs = far; bary = fb; }
+                    }
+                    bool through = windows && throughOpening(cone,second,ranges,d,hs.dist);
+                    if (!hs.hit) {
+                        vec3 sky = ddgiSkyRadiance(d);
+                        if (windows && d.y > 0.0) {
+                            if (through) {
+                                windowEnergy += sky * sky * weight;
+                                if (split) skyEnergy += sky * sky * weight;
+                            }
+                            sky *= 1.0 + (through ? 1.0-sparse : 1.0) * wrc.params3.y;
+                        }
+                        injSky += sky * weight;
+                        continue;
+                    }
+                    if (through && bounceW > 0.0) {
+                        vec3 reflected = exteriorReturn(hs,bary,d) * bounceW;
+                        windowEnergy += reflected * reflected * weight;
+                    }
                     // The query also REGISTERS the neighbour cell, and that is
                     // what makes the budget converge room-by-room inward from
                     // the openings — one re-shade interval per hop.
                     vec3 cached; uint ckey;
                     uint updateIdx;
                     const float cw = wrcQuery(hs.pos, hs.nrm, cached, ckey, updateIdx);
+                    vec3 rho = vec3(0.0);
+                    bool pending = daylight && cw < 1.0 && bounceW > 0.0;
+                    if (pending || updateIdx != WRC_NO_UPDATE) rho = wrcHitAlbedo(hs, bary);
                     if (updateIdx != WRC_NO_UPDATE)
-                        wrcSubmit(updateIdx, hs.pos, hs.nrm, rtHitAlbedo(hs.prim, bary, hs.dist));
-                    injNb += cached * (cw * bounceW);
+                        wrcSubmitLinear(updateIdx, hs.pos, hs.nrm, rho);
+                    vec3 incoming = cached * cw;
+                    if (pending)
+                        incoming += (1.0 - cw) * pendingDaylight(hs, rho, len, wrcMix(rnd + uint(i)));
+                    if (giLeavesEnabled() && bounceW > 0.0)
+                        incoming += giLeafLight(hs,bary,rnd ^ wrcMix(uint(i)));
+                    injNb += incoming * (bounceW * weight);
                 }
                 injSky *= 1.0 / float(svRays);
                 injNb  *= 1.0 / float(svRays);
 
                 const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
                 if (cacheBounce) {
-                    // The measured injection IS the ambient; the field never
-                    // enters. No clampK on anything: k modelled the multi-bounce
-                    // gain of an enclosure for a BUDGET, but here the further
-                    // bounces arise physically — neighbour feeds neighbour, one
-                    // re-shade interval per hop — and the 0.9 albedo cap
-                    // (rt_shade.glsl) holds the loop gain below unity. The
-                    // compounding measured 22-08 was the FIELD added on top of an
-                    // integrated hemisphere; the field is exactly what is gone.
-                    // An unshaded neighbour still contributes ZERO — the clamp's
-                    // no-field-fallback rule, for the same laundering reason —
-                    // so a deep room starts dark and converges inward from its
-                    // openings instead of starting street-bright and never
-                    // coming down. r_wrc_skyvis_bounce (already inside injNb)
-                    // stays the damper on the cell<->cell loop.
-                    // Compensate the aperture once. Only escaping rays get
-                    // the gamma-domain correction sqrt(visibility)/visibility.
-                    // An unoccluded hemisphere has unit gain. Never repeat
-                    // this correction on light returned by another cell.
-                    float opening = skySamples / float(svRays);
-                    float gain = inversesqrt(max(opening, 0.125));
-                    float outside = dot(ddgi.skyColor.rgb + ddgi.sunColor.rgb *
-                                        max(ddgi.sunDir.y, 0.0), lw);
-                    // Fade compensation out under an overhang open to the yard.
-                    float daylight = smoothstep(0.195, 0.38, outside)
-                                   * (1.0 - smoothstep(0.125, 0.50, opening));
-                    // Only boost the first sky injection in subdued daylight.
-                    // Multiplying injNb here would compound the gain at each bounce.
-                    gain *= 1.0 + 0.90 * (1.0 - smoothstep(0.52, 0.92, outside));
-                    skyIrr = injSky * mix(1.0, gain, daylight) + injNb;
-                    // Keep the secondary diffuse response below 60 percent
-                    // while retaining the material colour. A closed cell only
-                    // receives what its traced neighbours actually returned.
-                    vec3 rho = min(h.albedo * 1.40, vec3(0.59));
-                    rho = mix(rho,vec3(dot(rho,lw)),0.18);
-                    vec3 diffuse = mix(h.albedo,rho,daylight);
-                    coveredReturn = diffuse * skyIrr;
+                    vec3 directSky = injSky + sqrt(windowEnergy / float(svRays)) * (sparse * wrc.params3.y);
+                    if (split)
+                        firstSky = injSky + sqrt(skyEnergy / float(svRays)) * (sparse * wrc.params3.y);
+                    // The neighbour already owns its source material. Reflect once here,
+                    // preserving RGB ratios even for bright, saturated textures. Limit only
+                    // recursive transport, independently of sky exposure and time of day.
+                    float peak = max(h.albedo.r, max(h.albedo.g, h.albedo.b));
+                    vec3 feedback = giBalanced ? h.albedo : h.albedo * (0.8 / max(peak, 0.8));
+                    coveredReturn = h.albedo * directSky + feedback * injNb;
                     fieldK = 0.0;   // fieldIrr stays 0: the field term below is a no-op
-                    // Same audit counters, same reading across modes: budget =
-                    // the measured ambient, spend = what the field WOULD have
-                    // delivered, bitten = the field would have been brighter.
-                    const float amb = dot(skyIrr, lw);
-                    skyIrr = vec3(0.0);
-                    float spend = 0.0;
-                    if (ddgi.params.w > 0.0)
-                        spend = dot(ddgiSampleIrradiance(h.pos, h.nrm, h.nrm), lw) * ddgi.params.w;
-                    if (spend > amb) atomicAdd(wrcCtrl.clampBitten, 1u);
-                    atomicAdd(wrcCtrl.clampBudgetM, uint(min(amb,   16.0) * 1000.0));
-                    atomicAdd(wrcCtrl.clampSpendM,  uint(min(spend, 16.0) * 1000.0));
+                    // Only the audit needs the field estimate in cache mode.
+                    if (audit && covered) {
+                        float spend = 0.0;
+                        if (ddgi.params.w > 0.0)
+                            spend = dot(ddgiSampleIrradiance(h.pos, h.nrm, h.nrm), lw) * ddgi.params.w;
+                        wrcRecordClamp(dot(directSky + injNb, lw), spend);
+                    }
                 } else {
                     fieldIrr = ddgiSampleIrradiance(h.pos, h.nrm, h.nrm);
                     const float spend  = dot(fieldIrr, lw) * ddgi.params.w;
@@ -333,12 +369,9 @@ void main()
                     // equilibrium collapses; the dark (honest) one is what remains.
                     const float budget = dot(injSky, lw) * clampK + dot(injNb, lw);
                     fieldK = ddgi.params.w;
-                    if (spend > budget) {
+                    if (spend > budget)
                         fieldK *= budget / max(spend, 1e-6);
-                        atomicAdd(wrcCtrl.clampBitten, 1u);
-                    }
-                    atomicAdd(wrcCtrl.clampBudgetM, uint(min(budget, 16.0) * 1000.0));
-                    atomicAdd(wrcCtrl.clampSpendM,  uint(min(spend,  16.0) * 1000.0));
+                    if (audit) wrcRecordClamp(budget, spend);
                 }
                 diagOut = vec3(dot(injSky, lw), dot(injNb, lw), 1.0);
             } else {
@@ -356,14 +389,13 @@ void main()
         const vec3 B  = cross(h.nrm, T);
         const vec3 o  = h.pos + h.nrm * 0.02;
         const float len = max(wrc.params2.x, 0.5);
-        // r_wrc_skyvis_bounce: what a ray that HITS is worth. Zero is the binary
+        // r_wrc_bounce: what a ray that HITS is worth. Zero is the binary
         // occluder this started as; above zero the ray asks the cache what that
         // surface is radiating, which is the ONLY way the sunlit yard five metres
         // outside the window stops counting as a wall. See the note in
-        // vk_console_min.cpp over ps_r_wrc_skyvis_bounce.
+        // vk_console_min.cpp over ps_r_wrc_bounce.
         const float bounceW = clamp(wrc.params2.y, 0.0, 1.0);
         bounceApplied = bounceW;
-        if (bounceW > 0.0) wrcSetBounceBoost(idx, h);
         vec3 sum = vec3(0.0);
         for (int i = 0; i < svRays; ++i) {
             const vec3 local = wrcHemisphere(i, svRays, rnd);
@@ -388,9 +420,9 @@ void main()
             const float cw = wrcQuery(hs.pos, hs.nrm, cached, ckey, updateIdx);
             vec3 albedo = vec3(0.0);
             if (cw < 1.0 || updateIdx != WRC_NO_UPDATE)
-                albedo = rtHitAlbedo(hs.prim, bary, hs.dist);
+                albedo = wrcHitAlbedo(hs, bary);
             if (updateIdx != WRC_NO_UPDATE)
-                wrcSubmit(updateIdx, hs.pos, hs.nrm, albedo);
+                wrcSubmitLinear(updateIdx, hs.pos, hs.nrm, albedo);
             if (cw >= 1.0) {
                 sum += cached * bounceW;
             } else {
@@ -415,21 +447,28 @@ void main()
     // firefly clamp — so what the dump prints is THIS shade's measurement, not a
     // history of several. See the diag note above.
     if (diag && wrc.params2.z > 0.5) {
-        wrcCell[idx].rad    = wrcPackRad(diagOut);
-        wrcCell[idx].shaded = wrc.ctl.y + 1u;
+        wrcList[resultSlot] = wrcPackRad(diagOut);
         return;
     }
 
-    vec3 r;
+    vec3 r, reflectedSun, first = vec3(0.0);
     if (fieldK >= 0.0) {
         // The clamp path: the SAME term giShadeSurface would add (same lookup,
         // same V = h.nrm), sampled out here so the ceiling can be applied to it.
         // With r_wrc_field_clamp at 0 fieldK stays -1 and the else below is the
         // old arithmetic bit for bit.
-        r = giShadeSurface(h, h.nrm, skyIrr, 0.0, roof);
+        r = giShadeSurface(h, h.nrm, skyIrr, 0.0, roof, reflectedSun);
+        if (split) first = r + h.albedo * firstSky;
         r += coveredReturn + h.albedo * fieldIrr * fieldK;
     } else {
-        r = giShadeSurface(h, h.nrm, skyIrr, ddgi.params.w * (1.0 - bounceApplied), roof);
+        r = giShadeSurface(h, h.nrm, skyIrr, ddgi.params.w * (1.0 - bounceApplied), roof, reflectedSun);
+    }
+    // In normal play the plane holds the cell's reflected sun for Gather's
+    // near-field replacement (r_gather_near_sun). Same clamp and EMA.
+    const bool sunPlane = split && (ddgi.edge2.w == 31.0 || (ddgi.edge2.w == 0.0 && wrc.params4.x > 0.0));
+    if (sunPlane) {
+        // GP06 follows the same clamp and EMA as total cell radiance.
+        first = reflectedSun;
     }
 
     // Mode 2 reads cells FROM cells, so one poisoned answer would be re-inhaled
@@ -438,14 +477,20 @@ void main()
     // produces finite garbage at any brightness, so the guard has to run before
     // the pack, not after. Dropping the store just re-queues the cell:
     // `shaded` keeps saying "no answer yet" and readers keep falling back.
-    if (any(isnan(r)) || any(isinf(r))) return;
+    if (any(isnan(r)) || any(isinf(r))) {
+        wrcList[wrc.ctl.z + gid] = WRC_NO_UPDATE;
+        return;
+    }
 
     // The same clamp the probe rays apply, for the same reason and then some: a
     // firefly in a probe lives for the ~30 frames of its hysteresis, but a firefly
     // in a CELL is read by every ray that lands there until the cell is re-shaded,
     // so it would be a bright dot fixed to a place in the world.
     const float m = max(max(r.r, r.g), r.b);
-    if (m > ddgi.params.z) r *= ddgi.params.z / m;
+    if (m > ddgi.params.z) {
+        r *= ddgi.params.z / m;
+        if (split) first *= ddgi.params.z / m;
+    }
 
     // Blend against what the cell already held. A cell is re-shaded every few
     // frames, and its two neighbours in time can differ by a shadow edge sweeping
@@ -481,14 +526,25 @@ void main()
         // x4 darkening bias up close, where the 8-ray aperture lottery is the
         // SAME shot noise but the receiver reads the cell directly. Level 0-1
         // (inside ~25 m) stays symmetric; the distant-room cure keeps level >= 2.
-        if (dot(r, lw) > dot(old, lw) && wrcLevel(h.pos) >= 2) w *= clamp(wrc.params3.x, 0.01, 1.0);
+        // The level alone moved that 25 m: a 6.25 cm base cell starts level 2 at
+        // 12.5 m, and the Agroprom tunnel past it came out 35% under path tracing
+        // (15 Dec 2026). Test the distance too.
+        const bool distant = wrcLevel(h.pos) >= 2 && distance(h.pos, wrc.camPos.xyz) >= 25.0;
+        if (dot(r, lw) > dot(old, lw) && distant) w *= clamp(wrc.params3.x, 0.01, 1.0);
+        // Only accelerate a material change in radiance during a lighting
+        // transition. Keep low-amplitude sampling noise on the normal EMA.
+        if (!distant && wrc.params3.z > 0.0) {
+            float change = dot(abs(r - old), lw) / max(dot(r + old, lw), 0.025);
+            float fresh = 0.72 + 0.14 * max(0.0, wrc.params3.z - 1.0);
+            w = mix(w, max(w, fresh), min(wrc.params3.z, 1.0) * smoothstep(0.10, 0.40, change));
+        }
+        if (split && wrcList[plane] != 0xffffffffu)
+            first = mix(wrcUnpackRad(wrcList[plane]), first, w);
         r = mix(old, r, w);
     }
 
-    wrcCell[idx].rad = wrcPackRad(r);
-    // `shaded != 0` IS the cell's validity flag — the one thing every reader
-    // tests before trusting the radiance above. No reader runs inside this
-    // dispatch, so the two stores need no ordering between them; the pass's
-    // barrier publishes both together, which is what makes the flag honest.
-    wrcCell[idx].shaded = wrc.ctl.y + 1u;
+    // The publish dispatch commits all results after neighbour reads finish.
+    if (split)
+        wrcList[plane] = (sunPlane || (ddgi.edge2.w != 0.0 && wrc.params2.z > 1.5 && fieldK == 0.0)) ? wrcPackRad(first) : 0xffffffffu;
+    wrcList[resultSlot] = wrcPackRad(r);
 }

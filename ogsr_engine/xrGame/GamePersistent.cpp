@@ -121,8 +121,12 @@ void CGamePersistent::RegisterModel(IRenderVisual* V)
             CBoneData& bd = K->LL_GetData(k);
             if (*(bd.game_mtl_name))
             {
-                bd.game_mtl_idx = GMLib.GetMaterialIdx(*bd.game_mtl_name);
-                R_ASSERT2(GMLib.GetMaterialByIdx(bd.game_mtl_idx)->Flags.is(SGameMtl::flDynamic), "Required dynamic game material");
+                // A mod's model may name a material this library has not: say so once per bone and go on.
+                const GameMtlIt mtl = GMLib.GetMaterialIt(bd.game_mtl_name);
+                const bool known = mtl != GMLib.LastMaterial() && (*mtl)->Flags.is(SGameMtl::flDynamic);
+                if (!known)
+                    Msg("! [RegisterModel] bone '%s': game material '%s' is unknown or not dynamic, default_object is used", K->LL_BoneName(k), *bd.game_mtl_name);
+                bd.game_mtl_idx = known ? u16(mtl - GMLib.FirstMaterial()) : def_idx;
             }
             else
             {

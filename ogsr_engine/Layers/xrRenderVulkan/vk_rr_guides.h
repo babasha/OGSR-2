@@ -72,6 +72,9 @@ bool Wanted();
 // instead of to a half-bound framebuffer.
 bool Ready();
 
+// Wanted() and Ready() differ because the pipelines for the change are still compiling.
+bool Preparing();
+
 void EnsureSize(VkExtent2D extent);   // (re)create on render-extent change
 void Destroy();                       // targets only (the r_dlss_rr toggle path)
 void Shutdown();                      // targets + the lazily built debug viewer (renderer teardown)
@@ -104,6 +107,7 @@ void Attach(RenderingBuilder& rb);
 // guide-carrying scope. That is what makes the rollout incremental instead of one
 // 20-shader commit. No-op unless Ready().
 void PipelineTargets(GfxPipelineBuilder& pb, bool write);
+void PipelineTargets(GfxPipelineBuilder& pb, bool write, bool enabled);
 
 // ---- NGX hand-off -----------------------------------------------------------
 // COLOR_ATTACHMENT -> GENERAL before the RR evaluate and back after, mirroring the

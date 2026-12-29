@@ -21,6 +21,7 @@
 
 #include "vk_core.h"
 #include "vk_Visual.h"
+#include "vk_pass_particles.h"
 #include "../../Include/xrRender/ParticleCustom.h"
 
 namespace FVF { struct LIT; }
@@ -84,6 +85,12 @@ public:
     Fvector m_InitialPosition{};
     Fmatrix m_XFORM;
 
+    bool    m_Glows         = false;   // Lights::SetGlow knows this effect
+    VK::ParticlePass::SpriteShape m_SpriteShape{};
+    bool m_HasSpriteShape = false;
+    bool Additive() const;
+    void AskSpriteShape();
+
     // Cached texture descriptor set (shared, owned by the particle pass cache).
     VkDescriptorSet m_TextureSet = VK_NULL_HANDLE;
     bool            m_TextureResolved = false;
@@ -93,6 +100,8 @@ public:
     // (-2 = unresolved, -1 = unsupported → CPU fallback, >=0 = slot) and
     // m_GpuAccum carries the fractional emit count between frames.
     int   m_GpuProgram = -2;
+    bool  m_Burns = false;       // a blended picture of fire, known with m_Solid
+    bool  m_Solid = false;       // SolidSprite, known once the picture is there
     float m_GpuAccum   = 0.0f;
 
     // #6: group-owned emitters with on-birth/on-play/on-dead children must keep
@@ -129,6 +138,10 @@ public:
 
     PS::CPEDef* GetDefinition() const { return m_Def; }
     int         GetHandleEffect() const { return m_HandleEffect; }
+    bool Blood() const;          // r_blood: drops, not smoke -- shaded as a surface, no fog of their own
+    bool LitBillboard() const;
+    bool Soft() const;  // smoke, not a solid thing: thins out before a wall and the eye (particle.frag, softPuff)
+    bool Fog() const;   // an effect authored as standing fog (its own name says so), not smoke or steam
     EParticleBlendMode GetBlendMode() const { return m_BlendMode; }
 
     // Resolve (lazily) and return the shared texture descriptor set.

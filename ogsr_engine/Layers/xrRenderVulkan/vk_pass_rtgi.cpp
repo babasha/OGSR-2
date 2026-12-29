@@ -55,6 +55,7 @@ struct Bound {
     VkBuffer    consts = VK_NULL_HANDLE;
     VkImageView irr    = VK_NULL_HANDLE;
     VkImageView dep    = VK_NULL_HANDLE;
+    u64         probeGen = 0;   // new atlases may get the view values of the old ones
 };
 Bound s_bound[kFramesInFlight];
 
@@ -196,7 +197,7 @@ void Execute(FrameContext& ctx)
     if (range < 1.f) return;   // just after a level change / rebuild
 
     const u32 slot = CommandManager.GetCurrentFrame() % kFramesInFlight;
-    Bound want{ tlas, verts, mats, alb, ddgiC, irrV, depV };
+    Bound want{ tlas, verts, mats, alb, ddgiC, irrV, depV, DDGI::Generation() };
     if (memcmp(&s_bound[slot], &want, sizeof(Bound)) != 0) {
         VkWriteDescriptorSetAccelerationStructureKHR asInfo{};
         asInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;

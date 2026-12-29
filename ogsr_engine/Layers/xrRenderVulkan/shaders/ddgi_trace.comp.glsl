@@ -1,4 +1,7 @@
 #version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#define RT_RIGID_GI
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : require   // the RT diffuse array is indexed per invocation
 #extension GL_GOOGLE_include_directive : require
@@ -47,6 +50,8 @@
 #define DDGI_B_DEP    9
 #define DDGI_SAMPLE
 #include "ddgi_common.glsl"
+#define WORK_SET 2
+#include "ddgi_work.glsl"
 
 layout(std430, set = 0, binding = 5) writeonly buffer DDGIRays { vec4 rayOut[]; };
 // Per-ray hints for probe relocation (binding 15) — see the write at the bottom.
@@ -76,6 +81,8 @@ layout(std430, set = 0, binding = 15) writeonly buffer DDGIRelocHints { uint hin
 #define WRC_B_LIST   13
 #define WRC_B_CTRL   14
 #include "wrc_common.glsl"
+#include "wrc_material.glsl"
+#include "gi_leaf.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -83,18 +90,32 @@ void main()
 {
     // GI-only reflectance scale (r_rt_albedo), shipped as an int x256 in the slot
     // that used to be reserved. Used only when resolving a diffuse material.
+    giBalanced = ddgi.edge.w < 0.0;
+    giCalibrateDiffuse = ddgi.edge.w == -2.0;
+    giWhiteMaterial = ddgi.edge2.w == 8.0 || ddgi.edge2.w == 29.0;
     rtAlbedoBoost = float(ddgi.casc.w) * (1.0 / 256.0);
     const int rays  = ddgi.dims.w;
     const int total = ddgi.casc.y * rays;      // ONE cascade's worth of work per frame
-    const int gid   = int(gl_GlobalInvocationID.x);
-    if (gid >= total) return;
+    const int laneID = int(gl_GlobalInvocationID.x);
+    if (laneID >= total) return;
 
     const int casc  = ddgi.layout_.w;          // the cascade this frame updates
-    const int probe = gid / rays;
-    const int ray   = gid - probe * rays;
+    uint qi = uint(laneID / rays);
+    int probe = scheduledProbe(qi);
+    if (probe >= ddgi.casc.y) return;
+    int ray = laneID % rays;
+    const int gid = probe * rays + ray;
+    int delta = rayDelta(qi);
+    if (delta < 0 && ray >= rays + delta) {
+        qi = work.args[3] - 1u - qi;
+        probe = scheduledProbe(qi);
+        ray -= delta;
+        delta = -delta;
+    }
+    int rotated = ddgiBlendRays() + delta;
 
     const ivec3 slot = ddgiSlotCoord(probe);
-    const ivec3 absC = ddgiSlotToAbs(slot, ddgi.base[casc].xyz);
+    const ivec3 absC = ddgiSlotToAbs(slot, casc);
     const int   gp   = ddgiGlobalProbe(casc, probe);
     // ⚠ A SLOT THAT SCROLLED IN THIS UPDATE TRACES FROM THE BARE LATTICE. Its
     // stored offset belongs to the PREVIOUS occupant of this slot and describes
@@ -104,7 +125,7 @@ void main()
     const bool  isNew = ddgiSlotIsNew(absC, casc);
     const vec4  st    = isNew ? vec4(0.0) : ddgiProbeState(gp);
     const vec3  P     = ddgiLatticePos(absC, casc) + st.xyz;
-    const vec3  dir   = ddgiProbeRayDir(ray);
+    const vec3  dir   = ray < ddgiFixedRays() ? ddgiProbeRayDir(ray) : guidedRay(ray - ddgiFixedRays(), rotated, guideCode(qi)).xyz;
 
     // ---- FIXED RAYS: geometry only ------------------------------------------
     // Rays [0, F) exist for relocation and classification, which read nothing but
@@ -134,6 +155,10 @@ void main()
     if (fixedRay) {
         radiance = vec3(0.0);   // never blended, and the ray view skips it
         dist     = h.hit ? h.dist : ddgiProbeDist(casc);
+    } else if (ddgi.edge2.w == 30.0) {
+        // GP03: white Lambertian first sun bounce only, including black misses.
+        radiance = h.hit ? 0.75 * ddgi.sunColor.rgb * rtDirectSun(h,ddgi.sunDir.xyz,ddgi.sunDir.w) : vec3(0);
+        dist = h.hit ? h.dist : ddgiProbeDist(casc);
     } else if (h.hit) {
         // Sun through a shadow ray + the SH9 sky along the hit's normal + the RT
         // world's dynamic lights + the previous frame's field for the further
@@ -155,16 +180,9 @@ void main()
         uint updateIdx;
         const float cw = wrcQuery(h.pos, h.nrm, cached, ckey, updateIdx);
         if (cw < 0.999 || updateIdx != WRC_NO_UPDATE) {
-            // Indoor compensation only affects diffuse reflectance. Preserve the
-            // original per-ray cap direction independently of cache occupancy.
-            if (abs(ddgi.indoor.x - 1.0) > 0.001) {
-                const int rr = ray - ddgiFixedRays();
-                const vec2 j = vec2(float(rr) / float(max(ddgiBlendRays(), 1)), fract(float(rr) * 0.6180339887));
-                rtAlbedoBoost *= mix(1.0, ddgi.indoor.x, rtIndoorUp(P, ddgi.indoor.y, j));
-            }
-            h.albedo = rtHitAlbedo(h.prim, bary, h.dist);
+            h.albedo = wrcHitAlbedo(h, bary);
             if (updateIdx != WRC_NO_UPDATE)
-                wrcSubmit(updateIdx, h.pos, h.nrm, h.albedo);
+                wrcSubmitLinear(updateIdx, h.pos, h.nrm, h.albedo);
         }
         if (cw >= 0.999) {
             radiance = cached;                       // nothing is shaded on this ray
@@ -196,10 +214,13 @@ void main()
                 fieldW = ddgi.params.w * ddgiVolumeFade(h.pos);
                 skyIrr *= 1.0 - fieldW;
             }
-            radiance = giShadeSurface(h, -dir, skyIrr, fieldW, -1.0);
+            vec3 unusedSun;
+            radiance = giShadeSurface(h, -dir, skyIrr, fieldW, -1.0, unusedSun);
             if (cw > 0.0) radiance = mix(radiance, cached, cw);
         }
 
+        if (giLeavesEnabled())
+            radiance += giLeafLight(h,bary,uint(gid));
         dist = h.dist;
     } else {
         radiance = ddgiSkyRadiance(dir);
@@ -233,8 +254,8 @@ void main()
     // A miss and a leaf are both 0: neither is evidence of being buried.
     // ⭐The opaque/cutout split is a triangle-index comparison because both
     // structures were built over ONE soup, opaque first (vk_rt_scene.cpp).
-    // reloc.w is 0 on the collision path, where there are no cutouts at all.
+    // Zero opaque triangles means every world hit is a cutout.
     const uint opaqueEnd = uint(max(ddgi.reloc.w, 0));
-    const bool solid = h.hit && (ddgi.reloc.w <= 0 || h.prim < opaqueEnd);
+    const bool solid = h.hit && ((h.prim>>30u)!=0u || h.prim < opaqueEnd);
     hintOut[gid] = solid ? (1u | (h.back ? 2u : 0u)) : 0u;
 }

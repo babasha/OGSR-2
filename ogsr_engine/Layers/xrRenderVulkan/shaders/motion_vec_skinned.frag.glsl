@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common_math.glsl"
 // xrRenderVulkan — skinned NPC motion vectors (MV Phase 2a). Pairs with
 // motion_vec_skinned.vert. Turns the cur/prev clip positions into a screen-space
 // motion vector, using the SAME convention as the fullscreen camera pass
@@ -11,8 +13,6 @@ layout(location = 2) in vec2 vUV;
 layout(set = 1, binding = 0) uniform sampler2D uTexDiffuse;   // same diffuse as skinned.frag
 
 layout(location = 0) out vec2 outMV;
-
-vec2 ndc2uv(vec2 n) { return vec2(n.x * 0.5 + 0.5, 0.5 - 0.5 * n.y); }
 
 void main()
 {

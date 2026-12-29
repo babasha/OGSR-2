@@ -47,16 +47,34 @@ void Particles_Extract();
 void Particles_ExtractFinish();
 // This frame's smoke-media list (empty when Particles_Extract did not run for the current frame).
 const xr_vector<VK::Vol::SmokeParticle>& SmokeParticlesFrame();
+// r_vol is 0 and smoke is seen this frame: the froxel grid runs for it, as its only light.
+// Decided at the end of the extract; the haze itself stays with r_vol.
+bool SmokeNeedsAir();
 
 // Resources shared with the particle visual classes.
 namespace ParticlePass {
+    void             FinishTextureUploads(); // before the shutdown device wait
     bool             Ready();
     VkPipelineLayout GetLayout();
     VkPipeline       GetPipeline(EParticleBlendMode mode);     // lazy per-mode
+    bool             BindOverlayInputs(VkCommandBuffer cmd, VkPipeline pipe, const Fmatrix& vp);
+    bool             HasSoft();                                // particle_soft.frag is there (vkCParticleEffect::Soft)
+    VkPipeline       GetBloodFilmPipeline();                   // r_blood; null: not on this GPU
+// Deepest points (uv) of a blood mark. False: its layer has not been loaded yet.
+bool GetBloodDense(const char* texture_name, xr_vector<Fvector2>& out);
     // Load (or fetch from cache) the sprite texture's descriptor set, keyed by
     // texture name. Returns VK_NULL_HANDLE if the texture can't be loaded.
     VkDescriptorSet  GetTextureSet(const char* texture_name);
-    // The same, but a cache miss is read on a background thread: VK_NULL_HANDLE with *pending = true until
+    // The light in a sprite: its mean (linear), where its centre is and how wide it spreads,
+    // in sprite sizes from the middle, y up. Read from the file once per picture.
+    struct SpriteShape { float light = 1.f, mean[2] = {}, var[2] = { 1.f / 12.f, 1.f / 12.f }; };
+    // False while the picture is read on the background thread; the first call for it starts that.
+    bool GetSpriteShape(const char* texture_name, float frameU, float frameV, bool alpha, SpriteShape& out);
+    // A picture of solid things (leaves, cartridges, splinters), not of smoke: nearly all that is seen of it is
+    // opaque, and it has an outline. Read from the file once per picture.
+    // burns: a part of it has the colour of fire.
+    bool SolidSprite(const char* texture_name, bool* burns = nullptr);
+    // The same as GetTextureSet, but a cache miss is read on a background thread: VK_NULL_HANDLE with *pending = true until
     // it is ready -- draw nothing of it meanwhile, ask again next frame. For the frame's own users (wallmarks,
     // rain, sprites): a first use no longer reads the SD inside the record.
     VkDescriptorSet  GetTextureSetAsync(const char* texture_name, bool* pending);
@@ -70,6 +88,7 @@ namespace ParticlePass {
     // 0.5, written by Pass_Particles, consumed by the tonemap composite which
     // offsets the scene UVs by (rg - 0.5) * kDistortAmount. Created lazily the
     // first frame a distort effect is visible; null until then (tonemap skips).
+    bool             DistortActive();       // recorded this frame
     VkImageView      GetDistortView();
     u32              DistortGeneration();   // bumps on (re)create — rebind trigger
 

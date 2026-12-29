@@ -128,7 +128,17 @@ namespace VK
     //
     void SceneDepthToSampled(VkCommandBuffer cmd,
                              VkPipelineStageFlags2 readers = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+    void SceneDepthToReadOnly(VkCommandBuffer cmd);   // tested by the attachment and sampled by the shader of one scope
     void SceneDepthToAttachment(VkCommandBuffer cmd);
+
+    // The frame ends with the scene depth in SHADER_READ. Its last reader records the image here, so
+    // CRender::Begin acquires it from that layout instead of UNDEFINED and frame-start readers get
+    // last frame's depth. TakeKeptSceneDepth: true if `depth` is that image (and forgets it either way).
+    // ForgetKeptSceneDepth: the image was recreated.
+    void KeepSceneDepth(VkImage depth);
+    bool TakeKeptSceneDepth(VkImage depth);
+    void ForgetKeptSceneDepth();
+    bool SceneDepthCarried();   // this frame's attachment started as last frame's picture
 
     // Close a sample window in a pass that NEVER attaches the depth itself — the
     // water surface and the light cones sample it and are done. Which is the whole

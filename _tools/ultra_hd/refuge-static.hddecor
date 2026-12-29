@@ -1,0 +1,23 @@
+; Cordon room floor. Remove the matching refuge_planks placement from level.decor.
+[refuge_floor]
+mesh = cordon_hd\refuge_boards
+position = -169.270, -18.894, -130.378
+rotation = 0, 0, 0
+category = structural
+lod_group = interior_floor
+cast_shadow = true
+ray_tracing = true
+mode = REPLACE
+material = worn_boards
+target_texture = wood\wood_plank7
+target_lightmap = lmap#8_2
+target_min = -172.223,-20.0127,-132.490
+target_max = -166.318,-20.0127,-128.370
+tolerance = 0.010
+legacy_mesh = cordon_hd\refuge_planks
+
+[window_trim]
+mode = ADD
+mesh = cordon_hd\refuge_trim
+position = -169.270, -18.894, -130.378
+category = architectural

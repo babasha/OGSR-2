@@ -7,6 +7,7 @@
 
 #include "stdafx.h"
 #include "vk_render_view.h"
+#include "vk_glass_backdrop.h"      // what the glass sees behind itself
 #include "vk_rendering.h"
 #include "vk_rr_guides.h"          // VK::RRGuide — guide G-buffer on the opaque scope
 #include "vk_pass_world.h"
@@ -25,12 +26,15 @@
 #include "vk_motionvec.h"     // MV written by the depth prepass (r_mv_prepass) + the resolve before SSAO
 #include "vk_framegraph.h"     // VK::g_FrameGraph — frame-wide depth/color state (depth-thrash coalescing)
 #include "vk_pass_ssao.h"      // GTAO from the prepass depth (before the color pass)
+#include "vk_lamp_rays.h"
+#include "vk_surface_rays.h"
 #include "vk_pass_gather.h"    // final gather (step 4): per-pixel indirect, same prepass inputs
 #include "vk_TreeManager.h"    // trees join the prepass depth (GTAO occluders + early-Z)
 #include "vk_profiler.h"       // VK::Prof sub-zones (Depth/SSAO/Color/Statics/Skinned breakdown)
 #include "vk_pass_registry.h"  // VK_REC_SUB -- подстатьи записи в циклах
 #include "vk_vrs.h"            // VK::VRS — variable rate shading (depth-driven SRI)
 #include "vk_pass_shadow.h"    // nfs46: VK::SunMask
+#include "vk_ddgi.h"
 #include "vk_vsm.h"            // VK::VSM — virtual shadow maps page marking (WIP, r_vsm)
 #include "vk_clustered.h"      // VK::Clustered — clustered forward light cull (r_clustered)
 #include "vk_volumetrics.h"    // VK::Vol — froxel volumetric inject/integrate (r_vol)
@@ -52,6 +56,7 @@ void NxGpuMark(VkCommandBuffer cmd, const char* name);   // CRender_Vulkan.cpp: 
 #define NX_GPU_MARK(cmd, name) ((void)0)
 #endif
 
+extern int ps_r_prewarm_async;   // vk_console_min.cpp
 // Global scope (not in namespace VK → avoid VK::ps_r_cull mangling), like the rain externs.
 extern int ps_r_cull;
 extern int ps_r_gpu_world;   // GPU-driven static world forward path (A/B with 0)
@@ -74,6 +79,7 @@ extern int ps_r_fsinv_split; // diag: 4-way FS-invocation attribution in World/C
 extern int ps_r_tree_prepass;  // r_tree_prepass 0: skip only the trees in the depth prepass
 extern int ps_r_grass;          // nfs41 vk_console_min.cpp: r_grass (file scope -- inside namespace VK it would be VK::ps_r_grass)
 extern int ps_r_depth_prepass; // r_depth_prepass 0: keep the prepass scope (it clears depth) but draw nothing into it (R1 had no prepass)
+extern int ps_r_sample_lamps;
 extern int ps_r_z_prepass;   // statics color: no z-write → early-Z with discard (live A/B)
 
 namespace VK {
@@ -218,37 +224,27 @@ struct WorldPush
 };
 static_assert(sizeof(WorldPush) == 80, "WorldPush must match GLSL PushConstants block (80 bytes)");
 
-void Pass_World(FrameContext& ctx)
+static void BeginNormalTarget(VkCommandBuffer cmd)
 {
-    if (ctx.cmd == VK_NULL_HANDLE)         return;
-    if (!RImplementation.b_loaded)         return;        // No level loaded yet
-    if (RImplementation.Visuals.empty())   return;
-    if (PipelineCache::GetLayout()    == VK_NULL_HANDLE) return;
-    if (PipelineCache::WorldLmapVS() == VK_NULL_HANDLE) return;
-    NX_GPU_MARK(ctx.cmd, "w.begin");   // [nx gpu slow]: everything between the previous pass and the World pass
-    if (PipelineCache::WorldVlitVS() == VK_NULL_HANDLE) return;
+    // Discard the old pixels, but wait for the previous frame's readers.
+    ImageBarrier(cmd, SSAOPass::GetNormalImage(), VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+}
 
-    VkCommandBuffer cmd = ctx.cmd;
+static void EndNormalTarget(VkCommandBuffer cmd)
+{
+    ImageBarrier(cmd, SSAOPass::GetNormalImage(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
 
-    // ⭐⭐CPU probes that TILE this function. The 31-07 hitch hunt got exactly
-    // this far and stopped: the frames a player calls a stutter spend 40 ms of
-    // CPU in the World zone while World/Depth+Color+Statics sum to 6 ms and the
-    // GPU is idle-normal. The 34 ms lives in the gap BETWEEN the measured
-    // children — a gap no existing meter brackets. So probe every block and
-    // print W/all too: `W/all - (the named ones)` is then a number, not a
-    // shrug, and the next run cannot come back with "it is in the gap again".
-    VK_CPU_PROBE("W/all");
-    VK_REC_SUB("W/<whole body>");
-
-    // (The late-glass and water lists are reset in CRender::Calculate now -- this
-    // pass returns early without a level, and that left the lists alive into the
-    // main menu pointing at deleted visuals. See the comment there.)
-
-    // (The shared depth pipelines are baked for D32 — if the driver fell back to
-    // another depth format, skip the prepass rather than mismatch formats.)
-    const bool prepass = PipelineCache::GetDepthLayout() != VK_NULL_HANDLE
-                      && Swapchain.m_DepthFormat == VK_FORMAT_D32_SFLOAT;
-
+static void PrepareWorldTargets(FrameContext& ctx, VkCommandBuffer cmd, bool prepass)
+{
     // SSAO targets must exist BEFORE EnvLight::Update binds the AO view at
     // binding 8 — a resize re-creates them here, not mid-frame after the bind.
     // Only when the prepass will run: without it Execute never transitions the
@@ -267,6 +263,7 @@ void Pass_World(FrameContext& ctx)
     // VSM (r_vsm): compute this frame's clipmap params + ensure the screen-space mask
     // target BEFORE EnvLight binds it on the receiver set (the actual mark/alloc/render/
     // resolve happen in the prepass below; this only sets up params + the mask image).
+    VK::VSM::BeginSunFrame();
     if (VK::VSM::Wanted())
     {
         VK_CPU_PROBE("W/pro/vsm");
@@ -289,20 +286,13 @@ void Pass_World(FrameContext& ctx)
     // `cmd` here is what lets the sky-probe refresh ride this frame's command buffer
     // instead of a blocking immediate submit: this point is outside any render pass and
     // ahead of every sampler of bindings 26/31. See vk_ibl.h.
+    SurfaceRays::Begin(cmd, ctx.extent);   // its buffers are bound by the next line
     { VK_CPU_PROBE("W/pro/env"); EnvLight::Update(CommandManager.GetCurrentFrame(), cmd); }
     NX_GPU_MARK(cmd, "w.envLight");
+}
 
-    // Collect the static queue up front — the depth prepass and the color pass
-    // below both consume it. With r_gpu_world the GPU draws the eligible static set
-    // (Cull below) and the CPU touches ONLY the pre-built non-GPU static leaves
-    // (wmark/tess/no-diffuse) — no per-frame walk over all level visuals, no
-    // hierarchy double-submit. This DECOUPLES per-frame static CPU from total
-    // object count (the thing that walls detail-heavy levels). Without it (A/B),
-    // the old full walk runs.
-    // Pool compaction freed the GPU-set meshes' CPU slices — the old full-walk
-    // path can no longer draw them, so the GPU path stays forced on. For a true
-    // r_gpu_world A/B set r_pool_compact 0 and reload the level.
-    const bool gpuWorld = (ps_r_gpu_world || WorldGPU::PoolsCompacted()) && WorldGPU::Built();
+static double CollectWorldStatics(FrameContext& ctx, bool gpuWorld)
+{
     if (!ps_r_gpu_world && gpuWorld) {
         static u32 s_warned = 0;
         if (RV().dwTimeGlobal > s_warned + 5000) { s_warned = RV().dwTimeGlobal;
@@ -320,7 +310,9 @@ void Pass_World(FrameContext& ctx)
     Fmatrix identity;
     identity.identity();
     g_RenderQueue.Clear();
-    const bool doCull = (ps_r_cull != 0);
+    // Behind the load screen every pane and decal of the level asks for its
+    // pipeline, not only those the spawn point sees.
+    const bool doCull = ps_r_cull != 0 && !PipelineCache::LoadScreen();
     if (gpuWorld) {
         // Only the small pre-built non-GPU static set (frustum-culled). The GPU set
         // is compute-culled + drawn by WorldGPU::Draw* (no CPU walk for it at all).
@@ -348,43 +340,11 @@ void Pass_World(FrameContext& ctx)
     { static u32 s_log = 0; if (RV().dwTimeGlobal > s_log + 3000) { s_log = RV().dwTimeGlobal;
         if (gpuWorld) Msg("[VK WorldGPU] CPU set drawn=%u (GPU set %u on GPU), material groups=%u", cullTotal, WorldGPU::SetSize(), WorldGPU::GroupCount());
         else          Msg("[VK Cull] world statics: %u/%u drawn (%u culled)", cullTotal - cullSkipped, cullTotal, cullSkipped); } }
+    return cpuCollectMs;
+}
 
-    // ---- Two-phase occlusion for the DEPTH PREPASS (r_hzb_prepass) ----------
-    // The single-phase path can only cull the COLOUR pass, because its pyramid is
-    // a reduction of the FINISHED prepass depth — the prepass has to draw
-    // everything to produce it. Two-phase breaks that circle with LAST frame's
-    // pyramid, and the prepass then rasters roughly what is visible instead of
-    // the whole frustum set (measured 5069 -> 2755 here, i.e. 45% waste).
-    //
-    // It also SUPERSEDES r_hzb_cull rather than stacking with it: the prepass set
-    // ends up as EARLY u LATE, which IS the colour set, so CullColor's own scan of
-    // all 830k entries (66 MB read for ~5k draws) is not run at all. That deleted
-    // scan is the larger half of what this buys.
-    //
-    // ⚠ Off when Stage-D compose clones exist. The clone loop re-culls into set A
-    // with each clone's matrix and leaves the LAST clone's commands there, which
-    // would destroy the EARLY set the colour pass still needs. r_compose defaults
-    // to 0; when it is not, we say so rather than let the cvar look dead — a
-    // silently inert switch is exactly how r_tree_hzb wasted an A/B once.
-    const bool twoPhase = gpuWorld && prepass && ps_r_depth_prepass && ps_r_hzb_prepass
-                       && WorldGPU::TwoPhaseReady()
-                       && RImplementation.Details && RImplementation.Details->HZBReady()
-                       && Compose::CloneCount() == 0;
-    if (gpuWorld && prepass && ps_r_hzb_prepass && !twoPhase) {
-        static u32 s_warnTwo = 0;
-        if (RV().dwTimeGlobal > s_warnTwo + 5000) { s_warnTwo = RV().dwTimeGlobal;
-            Msg("![VK WorldGPU] r_hzb_prepass ignored: %s",
-                !WorldGPU::TwoPhaseReady() ? "two-phase pipeline unavailable"
-                : (!RImplementation.Details || !RImplementation.Details->HZBReady()) ? "no Hi-Z pyramid"
-                : "r_compose clones are active"); }
-    }
-
-    // The set that reproduces the DEPTH PREPASS exactly: two-phase drew A then B,
-    // single-phase drew A. The AO normal re-raster must use THIS and not the
-    // colour set — it depth-tests against the prepass depth, so a mesh missing
-    // from it leaves GTAO reading a depth derivative where a real normal belongs.
-    const WorldGPU::DrawSet prepassSet = twoPhase ? WorldGPU::DrawSet::AB : WorldGPU::DrawSet::A;
-
+static void CullWorldAndInjectVolumes(FrameContext& ctx, VkCommandBuffer cmd, bool gpuWorld, bool twoPhase, double cpuCollectMs)
+{
     // nfs41: the grass generation here, with the other frame-start compute and before any raster, instead of between
     // the Trees and LODs passes (a graphics -> compute -> graphics switch in the middle of the frame). Same work, same
     // result, earlier; GenerateEarly is a no-op unless the lean2 generator is built (the HZB paths need the depth and
@@ -432,8 +392,10 @@ void Pass_World(FrameContext& ctx)
     // (compute, OUTSIDE the render pass). Needs NO scene depth — the froxel world
     // pos is analytic — so it runs here, before the prepass. EnvLight::Update +
     // the earlier Pass_SunShadow already produced the sun cascade maps it samples.
-    // The composite is folded into the tonemap pass (gated on r_vol).
-    if (VK::Vol::Wanted() && VK::Vol::Ready()) {
+    // The composite is folded into the tonemap pass (gated on r_vol). With r_vol 0 a small
+    // grid runs in the frames where smoke is seen: it has no other light.
+    const bool smokeOnly = !VK::Vol::Wanted() && VK::SmokeNeedsAir();
+    if ((VK::Vol::Wanted() || smokeOnly) && VK::Vol::Ready()) {
         VK_CPU_PROBE("W/pro/vol");
         const VK::ProjTerms vpt = VK::DeriveProjTerms(*ctx.viewProj);
         // Stage-1 VMS: gather this frame's alpha-smoke particles to inject as media.
@@ -455,17 +417,18 @@ void Pass_World(FrameContext& ctx)
         // Graphics-only prerequisites (terrain-height render + canopy upload) FIRST,
         // on the graphics buffer — they used to live inside Execute, which put a render
         // pass onto the compute queue under async and killed the device.
-        VK::Vol::RecordGraphicsBakes(cmd);
+        // They place the ground fog, which smoke has no part in.
+        if (!smokeOnly) VK::Vol::RecordGraphicsBakes(cmd);
 
         VkCommandBuffer volCmd  = cmd;
         bool            onAsync = false;
-        if (VK::Vol::AsyncInjectReady())
+        if (!ps_r_clustered && !VSM::GetSunField() && VK::Vol::AsyncInjectReady())
             if (VkCommandBuffer ac = VK::Async::Begin()) { volCmd = ac; onAsync = true; }
 
         VK::Vol::Execute(volCmd, vpt, CommandManager.GetCurrentFrame(),
                          s_smoke.empty() ? nullptr : s_smoke.data(), (u32)s_smoke.size(),
                          onAsync ? VK_NULL_HANDLE : ctx.depthView,   // prev-frame depth → froxel depth rejection
-                         onAsync);
+                         onAsync, ps_r_clustered && VK::Clustered::Ready(), smokeOnly);
 
         if (onAsync) VK::Async::Submit();
     }
@@ -495,7 +458,224 @@ void Pass_World(FrameContext& ctx)
             s_accColl = 0; s_accN = 0; s_accLast = RV().dwTimeGlobal;
         }
     }
+}
 
+static void ResolveWorldDepth(FrameContext& ctx, VkCommandBuffer cmd, bool gpuWorld, WorldGPU::DrawSet prepassSet, bool mvPre)
+{
+    // NOTE: Stage D clone depth is DELIBERATELY NOT drawn here. Clones are
+    // distant backdrop; letting their (6+ km) depth into the scene buffer
+    // before SSAO / VSM MarkPages / Hi-Z would pollute those home-only
+    // screen-space passes (VSM would mark pages 6 km away and starve the home
+    // pages → home surfaces fall back to "fully lit" = bright white patches).
+    // The clone depth+color is drawn AFTER those consumers, just before the
+    // home color pass — see the Compose block below.
+
+    // NPC NORMAL G-buffer for GTAO: render the near-camera skinned casters into
+    // the SSAO normal RT, depth-tested against the prepass depth (no depth write).
+    // Gives GTAO real per-pixel normals where NPCs are visible → no depth-
+    // derivative speckle on characters; statics/trees fall back to depth recon.
+    // The RT is always CLEARed (defined for the GTAO sample) even if the draw is
+    // gated off.
+    // ⚠ ResourcesWanted, not Enabled: GTAO was this buffer's first reader but is
+    // no longer its only one — the final gather takes its ray origins and its
+    // cosine lobe from the same image. Gated on the AO switch, turning AO off
+    // left the gather with no normals and killed GLOBAL ILLUMINATION silently.
+    // See the note on SSAOPass::ResourcesWanted.
+    if (SSAOPass::GetNormalView() != VK_NULL_HANDLE)
+    {
+        const int zNrm = VK::Prof::ZoneBegin(cmd, "World/AOnormal");
+        BeginNormalTarget(cmd);
+
+        // Colour CLEAR → a=0 everywhere = the GTAO fallback; depth LOADed to
+        // test prepass Z. Keep it intact for the remaining passes.
+        VK::RenderingBuilder(ctx.extent)
+            .ColorClear(SSAOPass::GetNormalView(), VkClearColorValue{ { 0.f, 0.f, 0.f, 0.f } })
+            .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_NONE)
+            .Begin(cmd);
+
+        VkViewport nvp{ 0.f, (float)ctx.extent.height, (float)ctx.extent.width, -(float)ctx.extent.height, 0.f, 1.f };
+        vkCmdSetViewport(cmd, 0, 1, &nvp);
+        VkRect2D nsc{ {}, ctx.extent };
+        vkCmdSetScissor(cmd, 0, 1, &nsc);
+
+        // STATICS normals: the level geometry the
+        // prepass just drew, re-rastered with the vertex normal. Both halves
+        // of the static set — the CPU queue AND the GPU-driven indirect path
+        // — so the normal coverage matches the depth it tests against.
+        // Terrain is skipped inside both (its prepass depth is tessellated
+        // and snow-displaced; a flat re-raster would fail LEQUAL).
+        g_RenderQueue.FlushNormals(cmd, *ctx.viewProj);
+        if (gpuWorld) { VK_REC_SUB("W/DrawNormals"); WorldGPU::DrawNormals(cmd, *ctx.viewProj, prepassSet); }
+
+        Skinned_RenderNormalPrepass(cmd, *ctx.viewProj);
+
+        vkCmdEndRendering(cmd);
+        EndNormalTarget(cmd);
+        VK::Prof::ZoneEnd(cmd, zNrm);
+        NX_GPU_MARK(cmd, "w.aoNormal");
+    }
+
+    // --- SCENE-DEPTH READ WINDOW (framegraph seam) ---------------------
+    // SSAO, VRS, VSM-mark and VSM-resolve all sample THIS prepass depth. Each
+    // historically did its own ATTACHMENT->SHADER_READ->ATTACHMENT round-trip
+    // (4 round-trips = 8 depth barriers that serialize the GPU). The ImageState
+    // tracker coalesces them: with r_fg_coalesce the depth flips to SHADER_READ
+    // once, every consumer runs, then it flips back once before the color pass.
+    // VSM::RenderAtlas rasters into its OWN atlas depth (never scene depth), so
+    // it rides happily inside the read window. r_fg_coalesce 0 = the exact old
+    // per-consumer round-trips (A/B fallback). The read barrier now includes
+    // COMPUTE (SSAO/VRS/VSM are compute dispatches) — stricter than the old auto
+    // ImageBarrier's FRAGMENT-only derivation, closing a latent sync hole [#3].
+    // The depth state is the frame-wide g_FrameGraph.Depth() (seeded to
+    // DEPTH_ATTACHMENT in CRender::Begin; the prepass just wrote it in that same
+    // layout) — routing through the graph so any later pass sees the true state.
+    VK::ImageState& depthState = VK::g_FrameGraph.Depth();
+    const bool fgCoalesce = (ps_r_fg_coalesce != 0);
+    // The two states are defined once in vk_framegraph (the same pair the water,
+    // light-cone and motion-vector passes now use); these keep the local names
+    // the window below reads with. COMPUTE is in the read scope because SSAO/VRS/
+    // VSM-mark are compute dispatches — the FRAGMENT-only default is for the
+    // fullscreen/forward consumers outside this pass.
+    auto depthToRead = [&]() {
+        VK::SceneDepthToSampled(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                                   | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+    };
+    auto depthToAttach = [&]() { VK::SceneDepthToAttachment(cmd); };
+
+    // MOTION VECTOR RESOLVE (r_mv_prepass) — FIRST consumer of the depth read
+    // window, and deliberately ahead of SSAO: the AO temporal history reprojects
+    // through this field, and its whole defect was reading a field produced after
+    // the world pass, i.e. one frame old. Sentinel texels (everything statics laid)
+    // are reconstructed from this depth; texels the canopy wrote in the prepass keep
+    // their own motion. No-op when the path is off.
+    if (mvPre) {
+        const int zMV = VK::Prof::ZoneBegin(cmd, "World/MVresolve");
+        depthToRead();
+        MotionVec::ResolveEarly(cmd, ctx.extent);
+        if (!fgCoalesce) depthToAttach();
+        VK::Prof::ZoneEnd(cmd, zMV);
+        NX_GPU_MARK(cmd, "w.mv");
+    }
+
+    // GTAO from the prepass depth (R4 SSAO analog): render half-res AO + blur.
+    // The color pass below samples the result via EnvLight binding 8 (ambient/hemi).
+    const int zSSAO = VK::Prof::ZoneBegin(cmd, "World/SSAO");
+    if (SSAOPass::Enabled()) {
+        depthToRead();
+        SSAOPass::Execute(cmd, ctx.extent);
+        if (!fgCoalesce) depthToAttach();
+    }
+    VK::Prof::ZoneEnd(cmd, zSSAO);
+    NX_GPU_MARK(cmd, "w.ssao");
+
+    // FINAL GATHER (r_gather): one traced ray per half-res pixel, resolving the
+    // ambient this pixel actually receives instead of interpolating it off the
+    // probe lattice. It reads the SAME prepass depth and the SAME normal
+    // G-buffer GTAO just used — hence this slot, right after SSAO — and the
+    // colour pass below samples the result via EnvLight binding 37.
+    // ⚠⚠ NO GATE OF ITS OWN HERE, AND THAT IS THE POINT. ReportGate asks every
+    // condition the pass depends on — user intent, the BVH bubble, the probe
+    // volume, the normal G-buffer that happens to belong to the SSAO pass — and
+    // NAMES the one that is closed. Testing any of them out here instead would
+    // skip the pass without entering it, so the pass could not report its own
+    // failure: precisely how a dead final gather spent a whole session looking
+    // like a merely weak one. It still returns before the two depth layout
+    // transitions, so a switched-off feature costs nothing.
+    if (!GatherPass::ReportGate(ctx.depthView, SSAOPass::GetNormalView())) {
+        depthToRead();
+        GatherPass::Execute(cmd, ctx.extent, ctx.depthView, SSAOPass::GetNormalView(),
+                            VK::DeriveProjTerms(RV().mFullTransformUnjit), *ctx.viewProj);
+        if (!fgCoalesce) depthToAttach();
+    }
+    // Motion vectors moved OUT of the World pass: the static depth-reconstruction
+    // now runs in MotionVec::ExecuteDynamic (registered after LODs), where the
+    // depth holds ALL opaque geometry — so trees (rigid → exact) and grass get
+    // correct camera motion for free, not the background's. See vk_motionvec.cpp.
+
+    // VRS: build this frame's depth-driven shading-rate image (compute reads the
+    // prepass depth → coarser rate with distance). Needs depth SHADER_READ.
+    if (VK::VRS::Wanted()) {
+        const int zVRS = VK::Prof::ZoneBegin(cmd, "World/VRSbuild");
+        depthToRead();
+        const VK::ProjTerms pt = VK::DeriveProjTerms(*ctx.viewProj);
+        VK::VRS::BuildFromDepth(cmd, CommandManager.GetCurrentFrame(), ctx.depthView,
+                                ctx.extent, pt.p43, pt.p33);
+        if (!fgCoalesce) depthToAttach();
+        VK::Prof::ZoneEnd(cmd, zVRS);
+        NX_GPU_MARK(cmd, "w.vrs");
+    }
+
+    // VSM page marking (WIP, r_vsm): which sun-clipmap pages do visible pixels
+    // need? Reads the prepass depth in SHADER_READ. Gated on Wanted() (the cvar,
+    // no Init dependency); MarkPages lazily Inits + no-ops if not yet Ready.
+    // NIGHT FREEZE: with the sun below the horizon it lights nothing, so the whole
+    // sun-shadow update (mark + atlas raster + resolve, ~1.7 ms) is pure waste. Skip
+    // it and keep the last daylit mask — receivers multiply it by sun_color≈0, so
+    // there is no visible change. Resumes automatically at dawn (NightFrozen() clears).
+    // nfs46 (r_sun_mask): the half-res sun mask for the R1 receivers (reads the prepass depth).
+    if (VK::SunMask::Active()) {
+        const int zSM = VK::Prof::ZoneBegin(cmd, "World/SunMask");
+        depthToRead();
+        VK::SunMask::Resolve(cmd, ctx.depthView, ctx.extent, *ctx.viewProj);
+        if (!fgCoalesce) depthToAttach();
+        VK::Prof::ZoneEnd(cmd, zSM);
+        NX_GPU_MARK(cmd, "w.sunMask");
+    }
+    if (VK::VSM::Wanted() && !VK::VSM::NightFrozen() && !VK::VSM::LoadScreenFrozen()) {
+        const int zVSM = VK::Prof::ZoneBegin(cmd, "World/VSMmark");
+        depthToRead();
+        VK::VSM::MarkPages(cmd, ctx.depthView, ctx.extent, *ctx.viewProj);
+        if (!fgCoalesce) depthToAttach();
+        VK::Prof::ZoneEnd(cmd, zVSM);
+        // Rasterize the casters into the VSM atlas (own render pass, own atlas
+        // depth — never touches scene depth, so it stays inside the read window).
+        const int zVSMr = VK::Prof::ZoneBegin(cmd, "World/VSMrender");
+        VK::VSM::RenderAtlas(cmd);
+        VK::Prof::ZoneEnd(cmd, zVSMr);
+        // Temporal resolve: sample the atlas per screen pixel + reproject history →
+        // the screen-space sun-shadow mask the receivers read. Also reads the
+        // prepass depth in SHADER_READ.
+        const int zVSMres = VK::Prof::ZoneBegin(cmd, "World/VSMresolve");
+        depthToRead();
+        VK::VSM::ResolveMask(cmd, ctx.depthView, ctx.extent, *ctx.viewProj);
+        if (!fgCoalesce) depthToAttach();
+        VK::Prof::ZoneEnd(cmd, zVSMres);
+    }
+
+    if (VK::DDGI::NeedsMark()) {
+        depthToRead();
+        VK::DDGI::MarkDepth(cmd, ctx.depthView, ctx.extent, *ctx.viewProj);
+        if (!fgCoalesce) depthToAttach();
+    }
+
+    // Last reader of the prepass depth: from here on it holds the grass too.
+    if (ps_r_sample_lamps == 2) {
+        const int zLamps = VK::Prof::ZoneBegin(cmd, "World/GrassEarly");
+        if (LampRays::Active() && ps_r_grass && RImplementation.Details && RImplementation.Details->IsLoaded()
+            && SSAOPass::GetNormalView() != VK_NULL_HANDLE) {
+            depthToAttach();
+            RImplementation.Details->DrawDepthEarly(ctx, SSAOPass::GetNormalImage(), SSAOPass::GetNormalView());
+        }
+        VK::Prof::ZoneEnd(cmd, zLamps);
+        depthToRead();
+        LampRays::Execute(cmd, ctx.extent, ctx.depthView, SSAOPass::GetNormalView(),
+                          VK::DeriveProjTerms(RV().mFullTransformUnjit), *ctx.viewProj);
+        if (!fgCoalesce) depthToAttach();
+    }
+
+    // Close the depth-read window: if any consumer left scene depth in
+    // SHADER_READ (the coalesced path defers the flip-back to here), restore
+    // DEPTH_ATTACHMENT once for the Hi-Z build + color pass — its src waits on
+    // the union of every reader above. Skipped when depth is already attachment
+    // (non-coalesced path restored it per consumer; all-disabled never opened
+    // the window) → default r_fg_coalesce 0 emits the SAME barriers as the
+    // original hand-placed code, no extras.
+    if (depthState.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        depthToAttach();
+}
+
+static void RenderWorldDepth(FrameContext& ctx, VkCommandBuffer cmd, bool prepass, bool gpuWorld, bool twoPhase, WorldGPU::DrawSet prepassSet)
+{
     // --- DEPTH PREPASS: statics into the scene depth (CLEAR). The color pass
     // then LOADs depth and early-Z rejects every occluded pixel BEFORE the
     // (heavy) forward fragment shader runs — kills overdraw cost. Alpha-tested
@@ -532,6 +712,11 @@ void Pass_World(FrameContext& ctx)
         // would keep the count at 1 and let the toggle be free of pipeline variants,
         // but it would also keep every shadow caster's pipeline out of step: these are
         // literally the same VkPipelines.)
+        // Last frame's depth is still in the attachment, with what the prepass never draws (grass,
+        // voxel crowns): those pixels request their shadow pages before it is cleared.
+        if (VK::SceneDepthCarried() && VK::VSM::Wanted() && !VK::VSM::NightFrozen() && !VK::VSM::LoadScreenFrozen())
+            VK::VSM::MarkLastFrame(cmd, ctx.depthView, ctx.extent);
+
         const VkImageView mvPreView = MotionVec::BeginPrepassTarget(cmd, ctx.extent);
         const bool        mvPre     = (mvPreView != VK_NULL_HANDLE);
 
@@ -552,7 +737,7 @@ void Pass_World(FrameContext& ctx)
         if (ps_r_world_geom_stats >= 2) VK::VRS::GeomStatsBegin(cmd, CommandManager.GetCurrentFrame(), 2);   // mode 2: statics only
         if (!noPreDraw)
             g_RenderQueue.FlushDepth(cmd, *ctx.viewProj, false /*include alpha-tested*/, false /*alphaTestedOnly*/, true /*displaceTerrain: snow volume matches color*/,
-                                     nullptr /*cull*/, mvPre);
+                                     nullptr /*cull*/, mvPre, true /*screen*/);
         if (gpuWorld && !noPreDraw) { VK_REC_SUB("W/DrawDepth A"); WorldGPU::DrawDepth(cmd, *ctx.viewProj, true /*displaceTerrain*/, WorldGPU::DrawSet::A, mvPre); }   // GPU static set into the prepass depth
         if (ps_r_world_geom_stats >= 2) VK::VRS::GeomStatsEnd(cmd, CommandManager.GetCurrentFrame(), 2);
 
@@ -591,7 +776,7 @@ void Pass_World(FrameContext& ctx)
                                                VK::TreeVoxCutDist(),
                                                (u32)_max(0, ps_r_tree_depth_sort),
                                                ps_r_tree_depth_gpu != 0, -1 /*gpuShadowTarget*/,
-                                               mvPre);
+                                               mvPre, nullptr, 0, true /*cameraDepth*/);
             RImplementation.Trees->StatsEndPass(cmd, VK::TP_DEPTH);
             if (zTD >= 0) VK::Prof::ZoneEnd(cmd, zTD);
         }
@@ -667,199 +852,12 @@ void Pass_World(FrameContext& ctx)
         VK::Prof::ZoneEnd(cmd, zDepth);
         NX_GPU_MARK(cmd, "w.depth");
 
-        // NOTE: Stage D clone depth is DELIBERATELY NOT drawn here. Clones are
-        // distant backdrop; letting their (6+ km) depth into the scene buffer
-        // before SSAO / VSM MarkPages / Hi-Z would pollute those home-only
-        // screen-space passes (VSM would mark pages 6 km away and starve the home
-        // pages → home surfaces fall back to "fully lit" = bright white patches).
-        // The clone depth+color is drawn AFTER those consumers, just before the
-        // home color pass — see the Compose block below.
-
-        // NPC NORMAL G-buffer for GTAO: render the near-camera skinned casters into
-        // the SSAO normal RT, depth-tested against the prepass depth (no depth write).
-        // Gives GTAO real per-pixel normals where NPCs are visible → no depth-
-        // derivative speckle on characters; statics/trees fall back to depth recon.
-        // The RT is always CLEARed (defined for the GTAO sample) even if the draw is
-        // gated off.
-        // ⚠ ResourcesWanted, not Enabled: GTAO was this buffer's first reader but is
-        // no longer its only one — the final gather takes its ray origins and its
-        // cosine lobe from the same image. Gated on the AO switch, turning AO off
-        // left the gather with no normals and killed GLOBAL ILLUMINATION silently.
-        // See the note on SSAOPass::ResourcesWanted.
-        if (SSAOPass::ResourcesWanted() && SSAOPass::GetNormalView() != VK_NULL_HANDLE)
-        {
-            const int zNrm = VK::Prof::ZoneBegin(cmd, "World/AOnormal");
-            ImageBarrier(cmd, SSAOPass::GetNormalImage(), VK_IMAGE_LAYOUT_UNDEFINED,
-                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-
-            // Colour CLEAR → a=0 everywhere = the GTAO fallback; depth LOADed to
-            // test the prepass z (the pipeline has depthWrite off, hence DONT_CARE).
-            VK::RenderingBuilder(ctx.extent)
-                .ColorClear(SSAOPass::GetNormalView(), VkClearColorValue{ { 0.f, 0.f, 0.f, 0.f } })
-                .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE)
-                .Begin(cmd);
-
-            VkViewport nvp{ 0.f, (float)ctx.extent.height, (float)ctx.extent.width, -(float)ctx.extent.height, 0.f, 1.f };
-            vkCmdSetViewport(cmd, 0, 1, &nvp);
-            VkRect2D nsc{ {}, ctx.extent };
-            vkCmdSetScissor(cmd, 0, 1, &nsc);
-
-            // STATICS normals: the level geometry the
-            // prepass just drew, re-rastered with the vertex normal. Both halves
-            // of the static set — the CPU queue AND the GPU-driven indirect path
-            // — so the normal coverage matches the depth it tests against.
-            // Terrain is skipped inside both (its prepass depth is tessellated
-            // and snow-displaced; a flat re-raster would fail LEQUAL).
-            g_RenderQueue.FlushNormals(cmd, *ctx.viewProj);
-            if (gpuWorld) { VK_REC_SUB("W/DrawNormals"); WorldGPU::DrawNormals(cmd, *ctx.viewProj, prepassSet); }
-
-            Skinned_RenderNormalPrepass(cmd, *ctx.viewProj);
-
-            vkCmdEndRendering(cmd);
-            ImageBarrier(cmd, SSAOPass::GetNormalImage(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            VK::Prof::ZoneEnd(cmd, zNrm);
-            NX_GPU_MARK(cmd, "w.aoNormal");
-        }
-
-        // --- SCENE-DEPTH READ WINDOW (framegraph seam) ---------------------
-        // SSAO, VRS, VSM-mark and VSM-resolve all sample THIS prepass depth. Each
-        // historically did its own ATTACHMENT->SHADER_READ->ATTACHMENT round-trip
-        // (4 round-trips = 8 depth barriers that serialize the GPU). The ImageState
-        // tracker coalesces them: with r_fg_coalesce the depth flips to SHADER_READ
-        // once, every consumer runs, then it flips back once before the color pass.
-        // VSM::RenderAtlas rasters into its OWN atlas depth (never scene depth), so
-        // it rides happily inside the read window. r_fg_coalesce 0 = the exact old
-        // per-consumer round-trips (A/B fallback). The read barrier now includes
-        // COMPUTE (SSAO/VRS/VSM are compute dispatches) — stricter than the old auto
-        // ImageBarrier's FRAGMENT-only derivation, closing a latent sync hole [#3].
-        // The depth state is the frame-wide g_FrameGraph.Depth() (seeded to
-        // DEPTH_ATTACHMENT in CRender::Begin; the prepass just wrote it in that same
-        // layout) — routing through the graph so any later pass sees the true state.
-        VK::ImageState& depthState = VK::g_FrameGraph.Depth();
-        const bool fgCoalesce = (ps_r_fg_coalesce != 0);
-        // The two states are defined once in vk_framegraph (the same pair the water,
-        // light-cone and motion-vector passes now use); these keep the local names
-        // the window below reads with. COMPUTE is in the read scope because SSAO/VRS/
-        // VSM-mark are compute dispatches — the FRAGMENT-only default is for the
-        // fullscreen/forward consumers outside this pass.
-        auto depthToRead = [&]() {
-            VK::SceneDepthToSampled(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                                       | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
-        };
-        auto depthToAttach = [&]() { VK::SceneDepthToAttachment(cmd); };
-
-        // MOTION VECTOR RESOLVE (r_mv_prepass) — FIRST consumer of the depth read
-        // window, and deliberately ahead of SSAO: the AO temporal history reprojects
-        // through this field, and its whole defect was reading a field produced after
-        // the world pass, i.e. one frame old. Sentinel texels (everything statics laid)
-        // are reconstructed from this depth; texels the canopy wrote in the prepass keep
-        // their own motion. No-op when the path is off.
-        if (mvPre) {
-            const int zMV = VK::Prof::ZoneBegin(cmd, "World/MVresolve");
-            depthToRead();
-            MotionVec::ResolveEarly(cmd, ctx.extent);
-            if (!fgCoalesce) depthToAttach();
-            VK::Prof::ZoneEnd(cmd, zMV);
-            NX_GPU_MARK(cmd, "w.mv");
-        }
-
-        // GTAO from the prepass depth (R4 SSAO analog): render half-res AO + blur.
-        // The color pass below samples the result via EnvLight binding 8 (ambient/hemi).
-        const int zSSAO = VK::Prof::ZoneBegin(cmd, "World/SSAO");
-        if (SSAOPass::Enabled()) {
-            depthToRead();
-            SSAOPass::Execute(cmd, ctx.extent);
-            if (!fgCoalesce) depthToAttach();
-        }
-        VK::Prof::ZoneEnd(cmd, zSSAO);
-        NX_GPU_MARK(cmd, "w.ssao");
-
-        // FINAL GATHER (r_gather): one traced ray per half-res pixel, resolving the
-        // ambient this pixel actually receives instead of interpolating it off the
-        // probe lattice. It reads the SAME prepass depth and the SAME normal
-        // G-buffer GTAO just used — hence this slot, right after SSAO — and the
-        // colour pass below samples the result via EnvLight binding 37.
-        // ⚠⚠ NO GATE OF ITS OWN HERE, AND THAT IS THE POINT. ReportGate asks every
-        // condition the pass depends on — user intent, the BVH bubble, the probe
-        // volume, the normal G-buffer that happens to belong to the SSAO pass — and
-        // NAMES the one that is closed. Testing any of them out here instead would
-        // skip the pass without entering it, so the pass could not report its own
-        // failure: precisely how a dead final gather spent a whole session looking
-        // like a merely weak one. It still returns before the two depth layout
-        // transitions, so a switched-off feature costs nothing.
-        if (!GatherPass::ReportGate(ctx.depthView, SSAOPass::GetNormalView())) {
-            depthToRead();
-            GatherPass::Execute(cmd, ctx.extent, ctx.depthView, SSAOPass::GetNormalView(),
-                                VK::DeriveProjTerms(*ctx.viewProj), *ctx.viewProj);
-            if (!fgCoalesce) depthToAttach();
-        }
-        // Motion vectors moved OUT of the World pass: the static depth-reconstruction
-        // now runs in MotionVec::ExecuteDynamic (registered after LODs), where the
-        // depth holds ALL opaque geometry — so trees (rigid → exact) and grass get
-        // correct camera motion for free, not the background's. See vk_motionvec.cpp.
-
-        // VRS: build this frame's depth-driven shading-rate image (compute reads the
-        // prepass depth → coarser rate with distance). Needs depth SHADER_READ.
-        if (VK::VRS::Wanted()) {
-            const int zVRS = VK::Prof::ZoneBegin(cmd, "World/VRSbuild");
-            depthToRead();
-            const VK::ProjTerms pt = VK::DeriveProjTerms(*ctx.viewProj);
-            VK::VRS::BuildFromDepth(cmd, CommandManager.GetCurrentFrame(), ctx.depthView,
-                                    ctx.extent, pt.p43, pt.p33);
-            if (!fgCoalesce) depthToAttach();
-            VK::Prof::ZoneEnd(cmd, zVRS);
-            NX_GPU_MARK(cmd, "w.vrs");
-        }
-
-        // VSM page marking (WIP, r_vsm): which sun-clipmap pages do visible pixels
-        // need? Reads the prepass depth in SHADER_READ. Gated on Wanted() (the cvar,
-        // no Init dependency); MarkPages lazily Inits + no-ops if not yet Ready.
-        // NIGHT FREEZE: with the sun below the horizon it lights nothing, so the whole
-        // sun-shadow update (mark + atlas raster + resolve, ~1.7 ms) is pure waste. Skip
-        // it and keep the last daylit mask — receivers multiply it by sun_color≈0, so
-        // there is no visible change. Resumes automatically at dawn (NightFrozen() clears).
-        // nfs46 (r_sun_mask): the half-res sun mask for the R1 receivers (reads the prepass depth).
-        if (VK::SunMask::Active()) {
-            const int zSM = VK::Prof::ZoneBegin(cmd, "World/SunMask");
-            depthToRead();
-            VK::SunMask::Resolve(cmd, ctx.depthView, ctx.extent, *ctx.viewProj);
-            if (!fgCoalesce) depthToAttach();
-            VK::Prof::ZoneEnd(cmd, zSM);
-            NX_GPU_MARK(cmd, "w.sunMask");
-        }
-        if (VK::VSM::Wanted() && !VK::VSM::NightFrozen() && !VK::VSM::LoadScreenFrozen()) {
-            const int zVSM = VK::Prof::ZoneBegin(cmd, "World/VSMmark");
-            depthToRead();
-            VK::VSM::MarkPages(cmd, ctx.depthView, ctx.extent, *ctx.viewProj);
-            if (!fgCoalesce) depthToAttach();
-            VK::Prof::ZoneEnd(cmd, zVSM);
-            // Rasterize the casters into the VSM atlas (own render pass, own atlas
-            // depth — never touches scene depth, so it stays inside the read window).
-            const int zVSMr = VK::Prof::ZoneBegin(cmd, "World/VSMrender");
-            VK::VSM::RenderAtlas(cmd);
-            VK::Prof::ZoneEnd(cmd, zVSMr);
-            // Temporal resolve: sample the atlas per screen pixel + reproject history →
-            // the screen-space sun-shadow mask the receivers read. Also reads the
-            // prepass depth in SHADER_READ.
-            const int zVSMres = VK::Prof::ZoneBegin(cmd, "World/VSMresolve");
-            depthToRead();
-            VK::VSM::ResolveMask(cmd, ctx.depthView, ctx.extent, *ctx.viewProj);
-            if (!fgCoalesce) depthToAttach();
-            VK::Prof::ZoneEnd(cmd, zVSMres);
-        }
-
-        // Close the depth-read window: if any consumer left scene depth in
-        // SHADER_READ (the coalesced path defers the flip-back to here), restore
-        // DEPTH_ATTACHMENT once for the Hi-Z build + color pass — its src waits on
-        // the union of every reader above. Skipped when depth is already attachment
-        // (non-coalesced path restored it per consumer; all-disabled never opened
-        // the window) → default r_fg_coalesce 0 emits the SAME barriers as the
-        // original hand-placed code, no extras.
-        if (depthState.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-            depthToAttach();
+        ResolveWorldDepth(ctx, cmd, gpuWorld, prepassSet, mvPre);
     }
+}
 
+static bool CullWorldColor(FrameContext& ctx, VkCommandBuffer cmd, bool prepass, bool gpuWorld, bool twoPhase)
+{
     // r_hzb_cull (Phase A): build the Hi-Z pyramid from THIS frame's PREPASS depth,
     // then occlusion-cull the GPU static set into a 2nd indirect buffer drawn only
     // by the color pass below — meshes fully behind nearer geometry skip the heavy
@@ -916,20 +914,131 @@ void Pass_World(FrameContext& ctx)
             NX_GPU_MARK(cmd, "w.hzbCull");
         }
     }
+    return worldOccluded;
+}
 
-    // Which culled set the COLOUR pass draws. With two-phase it is the prepass set
-    // itself — equality, so nothing can be written-but-unshaded (the black-
-    // silhouette failure) and nothing shaded that has no depth (geometry punching
-    // through). It is a slightly looser cut than CullColor's would be, because an
-    // entry that last frame's pyramid kept is drawn even if this frame's would
-    // drop it; with a depth prepass in front, occlusion buys the colour pass only
-    // vertex work anyway (measured 20-06: World/Color unchanged with and without
-    // it, early-Z had already killed the fragments), so that trade is the right
-    // way round.
-    const WorldGPU::DrawSet colorSet = twoPhase    ? WorldGPU::DrawSet::AB
-                                     : worldOccluded ? WorldGPU::DrawSet::B
-                                                     : WorldGPU::DrawSet::A;
+static void DrawWorldGeometry(FrameContext& ctx, VkCommandBuffer cmd, bool prepass, bool gpuWorld, WorldGPU::DrawSet colorSet, bool fsSplit)
+{
+    // Per-pass DIAG: counts visuals by type and stride. The 'unsupported'
+    // bucket is what's still rendered as a dummy — once it's zero on a given
+    // level we're done porting visual classes.
+    static bool s_diag_done = false;
+    if (!s_diag_done) {
+        u32 cntTotal=0, cntFV=0, cntHier=0, cntProg=0, cntSkel=0, cntTree=0, cntLOD=0, cntPart=0, cntOtherType=0;
+        u32 cntNoVB=0, cntStride12=0, cnt32=0, cnt36=0, cnt40=0, cnt44=0, cntOtherStride=0;
+        for (IRenderVisual* iv : RImplementation.Visuals) {
+            if (!iv) continue;
+            cntTotal++;
+            auto* rv = static_cast<vkRender_Visual*>(iv);
+            switch (rv->Type) {
+                case MT_HIERRARHY:           cntHier++; continue;
+                case MT_SKELETON_ANIM:
+                case MT_SKELETON_RIGID:      cntSkel++;  continue;
+                case MT_TREE_ST:
+                case MT_TREE_PM:             cntTree++;  continue;
+                case MT_LOD:                 cntLOD++;   continue;
+                case MT_PARTICLE_EFFECT:
+                case MT_PARTICLE_GROUP:      cntPart++;  continue;
+            }
+            if (rv->Type == MT_NORMAL || rv->Type == MT_PROGRESSIVE) {
+                if (rv->Type == MT_NORMAL)      cntFV++;
+                else                            cntProg++;
+                auto* fv = static_cast<vkFVisual*>(rv);
+                if (!fv->m_mesh.p_rm_Vertices) { cntNoVB++; continue; }
+                switch (fv->m_mesh.vStride) {
+                    case 12: cntStride12++;   break;
+                    case 32: cnt32++;         break;
+                    case 36: cnt36++;         break;
+                    case 40: cnt40++;         break;
+                    case 44: cnt44++;         break;
+                    default: cntOtherStride++;break;
+                }
+            } else cntOtherType++;
+        }
+        Msg("[VK World] DIAG types: total=%u FV=%u Prog=%u Hier=%u | Skel=%u Tree=%u LOD=%u Part=%u other=%u",
+            cntTotal, cntFV, cntProg, cntHier, cntSkel, cntTree, cntLOD, cntPart, cntOtherType);
+        Msg("[VK World] DIAG mesh:  noVB=%u s12=%u s32=%u s36=%u s40=%u s44=%u sOther=%u",
+            cntNoVB, cntStride12, cnt32, cnt36, cnt40, cnt44, cntOtherStride);
+        s_diag_done = true;
+    }
 
+    // Phase 3: Flush the statics queue collected (and sorted) above, before the
+    // prepass. With the prepass depth already in place, early-Z rejects every
+    // occluded fragment before the forward shader runs.
+    const int zStatics = VK::Prof::ZoneBegin(cmd, "World/Statics");
+    if (!fsSplit) VK::VRS::GeomStatsBegin(cmd, CommandManager.GetCurrentFrame(), 1);   // r_world_geom_stats slot 1
+    // AT statics ride the depth-EQUAL/no-write variant — valid only
+    // because the prepass above (FlushDepth + DrawDepth) wrote their final depth.
+    const bool atEq = prepass && ps_r_depth_prepass;
+    const bool zPre = prepass && ps_r_depth_prepass && ps_r_z_prepass > 0;
+    const u32  fsFrame = CommandManager.GetCurrentFrame();
+    g_RenderQueue.SetATEqual(atEq);
+    g_RenderQueue.SetPrepassZ(zPre);
+    if (fsSplit) VK::VRS::SubStatsBegin(cmd, fsFrame, 0);
+    NX_GPU_MARK(cmd, "w.colorBegin");   // [nx gpu avg]: the colour scope's begin (clears/loads) and everything since the last mark
+    { VK_CPU_PROBE("W/stat/flush");   // 18-09: Statics = 0.22-0.29 мс при ТРЁХ draw call — делим очередь CPU и косвенную отрисовку
+      g_RenderQueue.Flush(ctx); }
+    NX_GPU_MARK(cmd, "w.cpuFlush");     // the CPU statics queue (non-GPU leaves)
+    if (fsSplit) VK::VRS::SubStatsEnd(cmd, fsFrame, 0);
+    g_RenderQueue.SetATEqual(false);   // dynamics flush below is NOT in the prepass
+    g_RenderQueue.SetPrepassZ(false);
+    // GPU static set (drawn after the CPU flush so DrawColor's self-contained
+    // pushes don't disturb Flush's push state). EnvLight set = set 1. worldOccluded
+    // → draw the Hi-Z-culled set (CullColor ran above); else the frustum set.
+    if (fsSplit) VK::VRS::SubOccBegin(cmd, fsFrame);   // samples-passed over the GPU statics draw
+    if (gpuWorld) { VK_CPU_PROBE("W/stat/gpudraw"); VK_REC_SUB("W/DrawColor");
+        WorldGPU::DrawColor(cmd, *ctx.viewProj, EnvLight::GetCurrentSet(), colorSet, atEq, zPre,
+                                      fsSplit ? (int)fsFrame : -1);
+    }
+    else if (fsSplit) {   // keep all split queries begun+ended so the batch stays readable
+        VK::VRS::SubStatsBegin(cmd, fsFrame, 1); VK::VRS::SubStatsEnd(cmd, fsFrame, 1);
+        VK::VRS::SubStatsBegin(cmd, fsFrame, 2); VK::VRS::SubStatsEnd(cmd, fsFrame, 2);
+    }
+    if (fsSplit) VK::VRS::SubOccEnd(cmd, fsFrame);
+    // Cluster-LOD debug overlay (r_cluster_debug): the DAG cut made visible —
+    // clusters as flat colors (1) or wireframe (2), same indirect set as above.
+    if (gpuWorld && ps_r_cluster_debug) WorldGPU::DrawDebug(cmd, *ctx.viewProj, ps_r_cluster_debug, colorSet);
+    if (!fsSplit) VK::VRS::GeomStatsEnd(cmd, CommandManager.GetCurrentFrame(), 1);
+    VK::Prof::ZoneEnd(cmd, zStatics);
+    NX_GPU_MARK(cmd, "w.statics");
+
+    // Dynamic (spawned) visuals — collected by CRender::add_Visual this frame.
+    // Same render pass / depth as the statics; each carries its own world matrix,
+    // so Flush pushes a per-item MVP (= xform * viewProj). vkFHierrarhyVisual /
+    // CKinematics recurse into children inside Submit. Skinned leaves with no VB
+    // (index-only stopgap) self-skip in Submit until the skinned path is ported.
+    if (fsSplit) VK::VRS::SubStatsBegin(cmd, fsFrame, 3);
+    if (!DynamicVisuals().empty()) {
+        g_RenderQueue.Clear();
+        for (const DynVisual& d : DynamicVisuals()) {
+            if (d.vis) {
+                g_RenderQueue.SetSubmitHemi(d.hemi);   // per-object sky-ambient gate
+                d.vis->Submit(g_RenderQueue, d.xform, 0.0f);
+            }
+        }
+        g_RenderQueue.SetSubmitHemi(1.0f);             // reset for the next (static) flush
+        g_RenderQueue.SortByKey();
+        // No tessellation for dynamics: the world VS emits MODEL-space
+        // vWorldPos, so the TES camera-distance factor would be garbage
+        // under a non-identity model xform.
+        g_RenderQueue.SetAllowTess(false);
+        g_RenderQueue.Flush(ctx);
+        g_RenderQueue.SetAllowTess(true);
+    }
+    if (fsSplit) VK::VRS::SubStatsEnd(cmd, fsFrame, 3);
+
+    // Skinned dynamic leaves (NPCs / weapons / hands): GPU skinning, own pipeline +
+    // bone SSBO. Same render pass (color + depth) as the statics above.
+    const int zSkin = VK::Prof::ZoneBegin(cmd, "World/Skinned");
+    if (fsSplit) VK::VRS::SubStatsBegin(cmd, fsFrame, 4);
+    { VK_REC_SUB("W/Pass_Skinned"); Pass_Skinned(ctx); }
+    if (fsSplit) VK::VRS::SubStatsEnd(cmd, fsFrame, 4);
+    VK::Prof::ZoneEnd(cmd, zSkin);
+    NX_GPU_MARK(cmd, "w.skinned");
+}
+
+static void RenderWorldColor(FrameContext& ctx, VkCommandBuffer cmd, bool prepass, bool gpuWorld, bool worldOccluded, WorldGPU::DrawSet colorSet)
+{
     // Targets travel in FrameContext; both are already in their attachment layout
     // (Begin set them, ExecutePasses ordered prior passes). No transition here.
 
@@ -1048,122 +1157,7 @@ void Pass_World(FrameContext& ctx)
     vkCmdPushConstants(cmd, PipelineCache::GetLayout(), PipelineCache::GetPushStages(),
                        0, sizeof(WorldPush), &push);
 
-    // Per-pass DIAG: counts visuals by type and stride. The 'unsupported'
-    // bucket is what's still rendered as a dummy — once it's zero on a given
-    // level we're done porting visual classes.
-    static bool s_diag_done = false;
-    if (!s_diag_done) {
-        u32 cntTotal=0, cntFV=0, cntHier=0, cntProg=0, cntSkel=0, cntTree=0, cntLOD=0, cntPart=0, cntOtherType=0;
-        u32 cntNoVB=0, cntStride12=0, cnt32=0, cnt36=0, cnt40=0, cnt44=0, cntOtherStride=0;
-        for (IRenderVisual* iv : RImplementation.Visuals) {
-            if (!iv) continue;
-            cntTotal++;
-            auto* rv = static_cast<vkRender_Visual*>(iv);
-            switch (rv->Type) {
-                case MT_HIERRARHY:           cntHier++; continue;
-                case MT_SKELETON_ANIM:
-                case MT_SKELETON_RIGID:      cntSkel++;  continue;
-                case MT_TREE_ST:
-                case MT_TREE_PM:             cntTree++;  continue;
-                case MT_LOD:                 cntLOD++;   continue;
-                case MT_PARTICLE_EFFECT:
-                case MT_PARTICLE_GROUP:      cntPart++;  continue;
-            }
-            if (rv->Type == MT_NORMAL || rv->Type == MT_PROGRESSIVE) {
-                if (rv->Type == MT_NORMAL)      cntFV++;
-                else                            cntProg++;
-                auto* fv = static_cast<vkFVisual*>(rv);
-                if (!fv->m_mesh.p_rm_Vertices) { cntNoVB++; continue; }
-                switch (fv->m_mesh.vStride) {
-                    case 12: cntStride12++;   break;
-                    case 32: cnt32++;         break;
-                    case 36: cnt36++;         break;
-                    case 40: cnt40++;         break;
-                    case 44: cnt44++;         break;
-                    default: cntOtherStride++;break;
-                }
-            } else cntOtherType++;
-        }
-        Msg("[VK World] DIAG types: total=%u FV=%u Prog=%u Hier=%u | Skel=%u Tree=%u LOD=%u Part=%u other=%u",
-            cntTotal, cntFV, cntProg, cntHier, cntSkel, cntTree, cntLOD, cntPart, cntOtherType);
-        Msg("[VK World] DIAG mesh:  noVB=%u s12=%u s32=%u s36=%u s40=%u s44=%u sOther=%u",
-            cntNoVB, cntStride12, cnt32, cnt36, cnt40, cnt44, cntOtherStride);
-        s_diag_done = true;
-    }
-
-    // Phase 3: Flush the statics queue collected (and sorted) above, before the
-    // prepass. With the prepass depth already in place, early-Z rejects every
-    // occluded fragment before the forward shader runs.
-    const int zStatics = VK::Prof::ZoneBegin(cmd, "World/Statics");
-    if (!fsSplit) VK::VRS::GeomStatsBegin(cmd, CommandManager.GetCurrentFrame(), 1);   // r_world_geom_stats slot 1
-    // AT statics ride the depth-EQUAL/no-write variant — valid only
-    // because the prepass above (FlushDepth + DrawDepth) wrote their final depth.
-    const bool atEq = prepass && ps_r_depth_prepass;
-    const bool zPre = prepass && ps_r_depth_prepass && ps_r_z_prepass > 0;
-    const u32  fsFrame = CommandManager.GetCurrentFrame();
-    g_RenderQueue.SetATEqual(atEq);
-    g_RenderQueue.SetPrepassZ(zPre);
-    if (fsSplit) VK::VRS::SubStatsBegin(cmd, fsFrame, 0);
-    NX_GPU_MARK(cmd, "w.colorBegin");   // [nx gpu avg]: the colour scope's begin (clears/loads) and everything since the last mark
-    { VK_CPU_PROBE("W/stat/flush");   // 18-09: Statics = 0.22-0.29 мс при ТРЁХ draw call — делим очередь CPU и косвенную отрисовку
-      g_RenderQueue.Flush(ctx); }
-    NX_GPU_MARK(cmd, "w.cpuFlush");     // the CPU statics queue (non-GPU leaves)
-    if (fsSplit) VK::VRS::SubStatsEnd(cmd, fsFrame, 0);
-    g_RenderQueue.SetATEqual(false);   // dynamics flush below is NOT in the prepass
-    g_RenderQueue.SetPrepassZ(false);
-    // GPU static set (drawn after the CPU flush so DrawColor's self-contained
-    // pushes don't disturb Flush's push state). EnvLight set = set 1. worldOccluded
-    // → draw the Hi-Z-culled set (CullColor ran above); else the frustum set.
-    if (fsSplit) VK::VRS::SubOccBegin(cmd, fsFrame);   // samples-passed over the GPU statics draw
-    if (gpuWorld) { VK_CPU_PROBE("W/stat/gpudraw"); VK_REC_SUB("W/DrawColor");
-        WorldGPU::DrawColor(cmd, *ctx.viewProj, EnvLight::GetCurrentSet(), colorSet, atEq, zPre,
-                                      fsSplit ? (int)fsFrame : -1);
-    }
-    else if (fsSplit) {   // keep all split queries begun+ended so the batch stays readable
-        VK::VRS::SubStatsBegin(cmd, fsFrame, 1); VK::VRS::SubStatsEnd(cmd, fsFrame, 1);
-        VK::VRS::SubStatsBegin(cmd, fsFrame, 2); VK::VRS::SubStatsEnd(cmd, fsFrame, 2);
-    }
-    if (fsSplit) VK::VRS::SubOccEnd(cmd, fsFrame);
-    // Cluster-LOD debug overlay (r_cluster_debug): the DAG cut made visible —
-    // clusters as flat colors (1) or wireframe (2), same indirect set as above.
-    if (gpuWorld && ps_r_cluster_debug) WorldGPU::DrawDebug(cmd, *ctx.viewProj, ps_r_cluster_debug, colorSet);
-    if (!fsSplit) VK::VRS::GeomStatsEnd(cmd, CommandManager.GetCurrentFrame(), 1);
-    VK::Prof::ZoneEnd(cmd, zStatics);
-    NX_GPU_MARK(cmd, "w.statics");
-
-    // Dynamic (spawned) visuals — collected by CRender::add_Visual this frame.
-    // Same render pass / depth as the statics; each carries its own world matrix,
-    // so Flush pushes a per-item MVP (= xform * viewProj). vkFHierrarhyVisual /
-    // CKinematics recurse into children inside Submit. Skinned leaves with no VB
-    // (index-only stopgap) self-skip in Submit until the skinned path is ported.
-    if (fsSplit) VK::VRS::SubStatsBegin(cmd, fsFrame, 3);
-    if (!DynamicVisuals().empty()) {
-        g_RenderQueue.Clear();
-        for (const DynVisual& d : DynamicVisuals()) {
-            if (d.vis) {
-                g_RenderQueue.SetSubmitHemi(d.hemi);   // per-object sky-ambient gate
-                d.vis->Submit(g_RenderQueue, d.xform, 0.0f);
-            }
-        }
-        g_RenderQueue.SetSubmitHemi(1.0f);             // reset for the next (static) flush
-        g_RenderQueue.SortByKey();
-        // No tessellation for dynamics: the world VS emits MODEL-space
-        // vWorldPos, so the TES camera-distance factor would be garbage
-        // under a non-identity model xform.
-        g_RenderQueue.SetAllowTess(false);
-        g_RenderQueue.Flush(ctx);
-        g_RenderQueue.SetAllowTess(true);
-    }
-    if (fsSplit) VK::VRS::SubStatsEnd(cmd, fsFrame, 3);
-
-    // Skinned dynamic leaves (NPCs / weapons / hands): GPU skinning, own pipeline +
-    // bone SSBO. Same render pass (color + depth) as the statics above.
-    const int zSkin = VK::Prof::ZoneBegin(cmd, "World/Skinned");
-    if (fsSplit) VK::VRS::SubStatsBegin(cmd, fsFrame, 4);
-    { VK_REC_SUB("W/Pass_Skinned"); Pass_Skinned(ctx); }
-    if (fsSplit) VK::VRS::SubStatsEnd(cmd, fsFrame, 4);
-    VK::Prof::ZoneEnd(cmd, zSkin);
-    NX_GPU_MARK(cmd, "w.skinned");
+    DrawWorldGeometry(ctx, cmd, prepass, gpuWorld, colorSet, fsSplit);
 
     vkCmdEndRendering(cmd);
     VK::VRS::StatsEnd(cmd, CommandManager.GetCurrentFrame());   // no-op if StatsBegin didn't run
@@ -1182,8 +1176,17 @@ void Pass_World(FrameContext& ctx)
             if (s_prewarmCd) --s_prewarmCd;                                          // let the dry set build first
             else if (!PipelineCache::PrewarmWeatherVariants(1)) s_prewarmDone = true; // 1 pipeline/frame
         }
-        // r_prewarm_async: the worker hands its pipelines back here.
-        PipelineCache::PrewarmDrain();
+        // r_prewarm_async: behind the load screen the frame ends when its set is built.
+        // Objects and characters that come into view later ask for these.
+        if (ps_r_prewarm_async && PipelineCache::LoadScreen()) {
+            PipelineCache::Key k{};
+            k.stride = 32; k.tcOffset = 24; k.depthTest = true;
+            k.vs = PipelineCache::WorldLmapVS(); k.fs = PipelineCache::WorldLmapFS();
+            for (const u8 pom : { u8(0), u8(PipelineCache::WS_POM) }) { k.specMask = pom; PipelineCache::Get(k); }
+            Skinned_RequestPipelines();
+            if (!s_prewarmCd) VSM::RequestSunPipelines();
+        }
+        PipelineCache::WaitLoadBuilds();
     }
 
     // Stage D compose: clone chunks' COLOR. Own cull → LOAD color+depth pass per
@@ -1220,6 +1223,110 @@ void Pass_World(FrameContext& ctx)
     }
     // No exit transition: the image stays in COLOR_ATTACHMENT for the next pass.
     // ExecutePasses inserts the inter-pass barrier; End brings it to PRESENT.
+}
+
+void Pass_World(FrameContext& ctx)
+{
+    if (ctx.cmd == VK_NULL_HANDLE)         return;
+    if (!RImplementation.b_loaded)         return;        // No level loaded yet
+    if (RImplementation.Visuals.empty())   return;
+    if (PipelineCache::GetLayout()    == VK_NULL_HANDLE) return;
+    if (PipelineCache::WorldLmapVS() == VK_NULL_HANDLE) return;
+    NX_GPU_MARK(ctx.cmd, "w.begin");   // [nx gpu slow]: everything between the previous pass and the World pass
+    if (PipelineCache::WorldVlitVS() == VK_NULL_HANDLE) return;
+
+    VkCommandBuffer cmd = ctx.cmd;
+
+    // ⭐⭐CPU probes that TILE this function. The 31-07 hitch hunt got exactly
+    // this far and stopped: the frames a player calls a stutter spend 40 ms of
+    // CPU in the World zone while World/Depth+Color+Statics sum to 6 ms and the
+    // GPU is idle-normal. The 34 ms lives in the gap BETWEEN the measured
+    // children — a gap no existing meter brackets. So probe every block and
+    // print W/all too: `W/all - (the named ones)` is then a number, not a
+    // shrug, and the next run cannot come back with "it is in the gap again".
+    VK_CPU_PROBE("W/all");
+    VK_REC_SUB("W/<whole body>");
+
+    // (The late-glass and water lists are reset in CRender::Calculate now -- this
+    // pass returns early without a level, and that left the lists alive into the
+    // main menu pointing at deleted visuals. See the comment there.)
+
+    // (The shared depth pipelines are baked for D32 — if the driver fell back to
+    // another depth format, skip the prepass rather than mismatch formats.)
+    const bool prepass = PipelineCache::GetDepthLayout() != VK_NULL_HANDLE
+                      && Swapchain.m_DepthFormat == VK_FORMAT_D32_SFLOAT;
+
+    PrepareWorldTargets(ctx, cmd, prepass);
+
+    // Collect the static queue up front — the depth prepass and the color pass
+    // below both consume it. With r_gpu_world the GPU draws the eligible static set
+    // (Cull below) and the CPU touches ONLY the pre-built non-GPU static leaves
+    // (wmark/tess/no-diffuse) — no per-frame walk over all level visuals, no
+    // hierarchy double-submit. This DECOUPLES per-frame static CPU from total
+    // object count (the thing that walls detail-heavy levels). Without it (A/B),
+    // the old full walk runs.
+    // Pool compaction freed the GPU-set meshes' CPU slices — the old full-walk
+    // path can no longer draw them, so the GPU path stays forced on. For a true
+    // r_gpu_world A/B set r_pool_compact 0 and reload the level.
+    const bool gpuWorld = (ps_r_gpu_world || WorldGPU::PoolsCompacted()) && WorldGPU::Built();
+    const double cpuCollectMs = CollectWorldStatics(ctx, gpuWorld);
+
+    // ---- Two-phase occlusion for the DEPTH PREPASS (r_hzb_prepass) ----------
+    // The single-phase path can only cull the COLOUR pass, because its pyramid is
+    // a reduction of the FINISHED prepass depth — the prepass has to draw
+    // everything to produce it. Two-phase breaks that circle with LAST frame's
+    // pyramid, and the prepass then rasters roughly what is visible instead of
+    // the whole frustum set (measured 5069 -> 2755 here, i.e. 45% waste).
+    //
+    // It also SUPERSEDES r_hzb_cull rather than stacking with it: the prepass set
+    // ends up as EARLY u LATE, which IS the colour set, so CullColor's own scan of
+    // all 830k entries (66 MB read for ~5k draws) is not run at all. That deleted
+    // scan is the larger half of what this buys.
+    //
+    // ⚠ Off when Stage-D compose clones exist. The clone loop re-culls into set A
+    // with each clone's matrix and leaves the LAST clone's commands there, which
+    // would destroy the EARLY set the colour pass still needs. r_compose defaults
+    // to 0; when it is not, we say so rather than let the cvar look dead — a
+    // silently inert switch is exactly how r_tree_hzb wasted an A/B once.
+    const bool twoPhase = gpuWorld && prepass && ps_r_depth_prepass && ps_r_hzb_prepass
+                       && WorldGPU::TwoPhaseReady()
+                       && RImplementation.Details && RImplementation.Details->HZBReady()
+                       && Compose::CloneCount() == 0;
+    if (gpuWorld && prepass && ps_r_hzb_prepass && !twoPhase) {
+        static u32 s_warnTwo = 0;
+        if (RV().dwTimeGlobal > s_warnTwo + 5000) { s_warnTwo = RV().dwTimeGlobal;
+            Msg("![VK WorldGPU] r_hzb_prepass ignored: %s",
+                !WorldGPU::TwoPhaseReady() ? "two-phase pipeline unavailable"
+                : (!RImplementation.Details || !RImplementation.Details->HZBReady()) ? "no Hi-Z pyramid"
+                : "r_compose clones are active"); }
+    }
+
+    // The set that reproduces the DEPTH PREPASS exactly: two-phase drew A then B,
+    // single-phase drew A. The AO normal re-raster must use THIS and not the
+    // colour set — it depth-tests against the prepass depth, so a mesh missing
+    // from it leaves GTAO reading a depth derivative where a real normal belongs.
+    const WorldGPU::DrawSet prepassSet = twoPhase ? WorldGPU::DrawSet::AB : WorldGPU::DrawSet::A;
+
+    CullWorldAndInjectVolumes(ctx, cmd, gpuWorld, twoPhase, cpuCollectMs);
+
+    RenderWorldDepth(ctx, cmd, prepass, gpuWorld, twoPhase, prepassSet);
+
+    const bool worldOccluded = CullWorldColor(ctx, cmd, prepass, gpuWorld, twoPhase);
+
+    // Which culled set the COLOUR pass draws. With two-phase it is the prepass set
+    // itself — equality, so nothing can be written-but-unshaded (the black-
+    // silhouette failure) and nothing shaded that has no depth (geometry punching
+    // through). It is a slightly looser cut than CullColor's would be, because an
+    // entry that last frame's pyramid kept is drawn even if this frame's would
+    // drop it; with a depth prepass in front, occlusion buys the colour pass only
+    // vertex work anyway (measured 20-06: World/Color unchanged with and without
+    // it, early-Z had already killed the fragments), so that trade is the right
+    // way round.
+    const WorldGPU::DrawSet colorSet = twoPhase    ? WorldGPU::DrawSet::AB
+                                     : worldOccluded ? WorldGPU::DrawSet::B
+                                                     : WorldGPU::DrawSet::A;
+
+    RenderWorldColor(ctx, cmd, prepass, gpuWorld, worldOccluded, colorSet);
 }
 
 // PHASE B (editor-on-Vulkan, chunk 2): draw the add_Visual'd model(s) with no level.
@@ -1314,7 +1421,7 @@ void Pass_EditorDynamics(FrameContext& ctx)
         vkCmdSetScissor(cmd, 0, 1, &psc);
         vkCmdSetDepthBias(cmd, 0.f, 0.f, 0.f);
 
-        g_RenderQueue.FlushDepth(cmd, *ctx.viewProj);
+        g_RenderQueue.FlushDepth(cmd, *ctx.viewProj, false, false, false, nullptr, false, true /*screen*/);
         InstanceGPU::DrawColorDepth(cmd, *ctx.viewProj);   // indirect, opaque host instances
         Skinned_RenderDepthPrepass(cmd, *ctx.viewProj);
 
@@ -1324,6 +1431,15 @@ void Pass_EditorDynamics(FrameContext& ctx)
 
         if (SSAOPass::Enabled())
         {
+            // No normal raster in the editor. Alpha zero selects depth reconstruction.
+            if (SSAOPass::GetNormalView() != VK_NULL_HANDLE) {
+                BeginNormalTarget(cmd);
+                VK::RenderingBuilder(ctx.extent)
+                    .ColorClear(SSAOPass::GetNormalView(), VkClearColorValue{})
+                    .Begin(cmd);
+                vkCmdEndRendering(cmd);
+                EndNormalTarget(cmd);
+            }
             VK::SceneDepthToSampled(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
                                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
             SSAOPass::Execute(cmd, ctx.extent);
@@ -1373,6 +1489,7 @@ void Pass_EditorDynamics(FrameContext& ctx)
 #ifdef __SWITCH__
 extern "C" int g_xr_nx_skip_glass;
 #endif
+void DrawHDPanes(FrameContext& ctx);
 void Pass_WorldGlass(FrameContext& ctx)
 {
     if (ctx.cmd == VK_NULL_HANDLE) return;
@@ -1380,13 +1497,41 @@ void Pass_WorldGlass(FrameContext& ctx)
     if (g_xr_nx_skip_glass) return;
 #endif
     const bool skinGlass = ctx.viewProj && Skinned_HasLateGlass();   // models\window kinematics: panes, invisible bloodsucker
+    if (g_RenderQueue.HasGlass()) DrawHDPanes(ctx);
     if (!g_RenderQueue.HasGlass() && !skinGlass) return;
     VkCommandBuffer cmd = ctx.cmd;
+    GlassBackdrop::Capture(ctx);   // what the panes and bottles below see through themselves
     const int z = VK::Prof::ZoneBegin(cmd, "World/Glass");
+    if (g_RenderQueue.HasGlass()) {   // painted frames are wood and metal: they own their depth
+        RenderingBuilder(ctx.extent).Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD).BeginFlipped(cmd);
+        vkCmdSetDepthBias(cmd, 0.f, 0.f, 0.f);
+        g_RenderQueue.FlushGlassFrames(cmd, *ctx.viewProj);
+        vkCmdEndRendering(cmd);
+        VkMemoryBarrier2 mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+        mb.srcStageMask  = mb.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        dep.memoryBarrierCount = 1; dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
     // LOAD colour+depth, depth test vs the finished opaque scene, no depth write
     // (the glass pipelines are the wmark variants — no z-write by construction).
-    BeginOverlayRendering(cmd, ctx, VK_ATTACHMENT_STORE_OP_DONT_CARE);
-    if (g_RenderQueue.HasGlass()) g_RenderQueue.FlushGlass(ctx);
+    BeginOverlayRendering(cmd, ctx);
+    if (g_RenderQueue.HasGlass()) {
+        // Flush pushes the MVP and the material tail, never uvScale: that one is the pass's own
+        // push (Pass_World). Without it a pane reads whatever the last layout left there, and the
+        // whole window samples a single texel: no painted frame, no dirt.
+        WorldPush push{};
+        push.mvp         = *ctx.viewProj;
+        push.uvScale[0]  = 1.0f / 1024.0f;
+        push.uvScale[1]  = 1.0f / 1024.0f;
+        push.alphaRef    = -1.0f;
+        push.detailScale = 0.0f;
+        vkCmdPushConstants(cmd, PipelineCache::GetLayout(), PipelineCache::GetPushStages(),
+                           0, sizeof(WorldPush), &push);
+        g_RenderQueue.FlushGlass(ctx);
+    }
     if (skinGlass) Skinned_RenderGlassLate(cmd, *ctx.viewProj);
     vkCmdEndRendering(cmd);
     VK::Prof::ZoneEnd(cmd, z);

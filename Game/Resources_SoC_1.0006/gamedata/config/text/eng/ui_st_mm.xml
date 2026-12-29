@@ -200,6 +200,9 @@
 	<string id="ui_mm_need_restart">
 		<text>Changes will take effect only after game restart</text>
 	</string>
+	<string id="ui_mm_switch_no_vsm">
+		<text>Full shadows do not work with the Switch preset: it draws the world with simplified lighting and uses only its own cheap sun shadows. Pick the Low preset or higher.</text>
+	</string>
 	<string id="hint_name_text">
 		<text>Description of settings</text>
 	</string>
@@ -728,7 +731,7 @@
 		<text>Anti-aliasing on dynamic lighting - r2_aa</text>
 	</string>
 	<string id="video_settings_name_19">
-		<text>Type of Anti-aliasing - r2_aa_mode</text>
+		<text>Upscaler and quality - r_upscaler, r_upscale_quality</text>
 	</string>
 	<string id="video_settings_name_20">
 		<text>Sharpness after antialiasing - r_aa_cas</text>
@@ -936,7 +939,7 @@
 		<text>This setting enables shader smoothing on dynamic lighting.</text>
 	</string>
 	<string id="video_settings_desc_19">
-        <text>This setting switches the anti-aliasing type. Available options are NVIDIA DLSS (Deep learning super sampling), AMD FSR2 (FidelityFX Super Resolution 2), TAA (Temporal anti-aliasing), SMAA (Subpixel Morphological AntiAliasing). \n \nNVIDIA DLSS (Deep Learning Super Sampling) is a revolutionary AI-powered rendering technology that improves graphics quality by using specialized tensor cores in GeForce RTX graphics cards. The technology became available in desktop and mobile graphics cards with the arrival of the RTX20 series. Anti-aliasing using DLSS produces results superior in quality to MSAA 8x, without causing performance drops. \n \nFSR is a less demanding and lower quality analogue from AMD. FSR 2.0 is supported by all AMD video cards from the RX 400 series and newer, as well as NVIDIA video cards from the 1000 series.</text>
+        <text>The upscaler renders the scene smaller and reconstructs it to the screen resolution. DLSS 4 and DLSS 4.5 need an NVIDIA RTX card. FSR 3.1 works on any card. FSR 1 is the cheapest: it stretches a single frame and does not anti-alias. \n \nQuality: how many times smaller than the screen the scene is per axis - native 1.0, quality 1.5, balanced 1.7, performance 2.0, ultra 3.0.</text>
 	</string>
 	<string id="video_settings_desc_20">
 		<text>""</text>
@@ -1075,4 +1078,40 @@
 		<text>If DLSS or FSR is enabled, this setting adjusts the scaling of the image in the 3D scopes to improve its clarity. %c[yellow] \nWhen set to 1, the image is not scaled. %c[green] \nOptimal value: 2. %c[red] \nValues ??greater than 2 may noticeably reduce FPS.</text>
 	</string>
 
+	<string id="ui_mm_r_upscaler">
+		<text>Upscaler</text>
+	</string>
+	<string id="ui_mm_r_upscale_quality">
+		<text>Quality</text>
+	</string>
+	<string id="native">
+		<text>Native (DLAA)</text>
+	</string>
+	<string id="quality">
+		<text>Quality</text>
+	</string>
+	<string id="balanced">
+		<text>Balanced</text>
+	</string>
+	<string id="performance">
+		<text>Performance</text>
+	</string>
+	<string id="ultra_perf">
+		<text>Ultra</text>
+	</string>
+	<string id="dlss4">
+		<text>DLSS 4</text>
+	</string>
+	<string id="dlss45">
+		<text>DLSS 4.5</text>
+	</string>
+	<string id="fsr1">
+		<text>FSR 1</text>
+	</string>
+	<string id="fsr31">
+		<text>FSR 3.1</text>
+	</string>
+	<string id="fsr41">
+		<text>FSR 4.1</text>
+	</string>
 </string_table>

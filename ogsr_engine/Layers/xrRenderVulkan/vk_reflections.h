@@ -30,7 +30,7 @@ struct ReflectionPass {
     VkPushConstantRange push = {};
     bool failed = false;
 
-    bool Prepare(VkCommandBuffer cmd, VkDescriptorSetLayout local, VkDescriptorSetLayout env, const char* shader, const char* scalar = nullptr)
+    bool Prepare(VkCommandBuffer cmd, VkDescriptorSetLayout local, VkDescriptorSetLayout env, const char* shader, const char* scalar)
     {
         if (failed || !env || !RTScene::Ready()) return false;
         const auto tlas = RTScene::TLAS();
@@ -46,7 +46,7 @@ struct ReflectionPass {
             vkGetPhysicalDeviceProperties2(VulkanHW.m_PhysicalDevice, &props);
             constexpr auto ops = VK_SUBGROUP_FEATURE_QUAD_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT;
             if (!(sg.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) || (sg.supportedOperations & ops) != ops)
-                shader = scalar ? scalar : !strcmp(shader, "water_rt.frag.spv") ? "water_rt_scalar.frag.spv" : "tonemap_rt_scalar.frag.spv";
+                shader = scalar;
             if (!textures || !(fs = g_ShaderManager->Load(shader))) return false;
             if (!MakeDescriptorSets({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,

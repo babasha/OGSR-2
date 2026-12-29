@@ -96,7 +96,7 @@ public:
 
     // execute
     void ExecuteAnimate(PAPI::Particle* particles, u32 p_cnt, float dt) const;
-    void ExecuteCollision(PAPI::Particle* particles, u32 p_cnt, float dt, CParticleEffect* owner) const;
+    void ExecuteCollision(PAPI::Particle* particles, u32& p_cnt, float dt, int effect) const;   // effect: PAPI handle, for dfCollisionDel
 
     CPEDef();
     ~CPEDef();

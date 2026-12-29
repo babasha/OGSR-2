@@ -3,7 +3,7 @@
 // Coverage and discard are identical for visible grass and its motion vectors.
 // BC1 punch-through atlases filter transparent black into RGB, so unweight
 // the chosen colour by its OWN alpha, never by the corrected silhouette.
-vec4 sampleGrass(sampler2D tex, vec2 uv, float distanceM, vec2 cutout)
+vec4 sampleGrass(sampler2D tex, vec2 uv, float distanceM, vec2 cutout, bool straightAlpha)
 {
     float threshold = cutout.x > 0.001 ? cutout.x : 0.5;
     float strength = cutout.y;
@@ -42,5 +42,12 @@ vec4 sampleGrass(sampler2D tex, vec2 uv, float distanceM, vec2 cutout)
         cutoff += (fract(lodDither() + sampleIndex) - 0.5) * width;
     }
     if (coverage < cutoff) discard;
+    // Pilot RGBA atlases dilate RGB across transparent borders.
+    if (straightAlpha) return vec4(color.rgb, coverage);
     return vec4(color.rgb / max(color.a, 1.0 / 255.0), coverage);
+}
+
+vec4 sampleGrass(sampler2D tex, vec2 uv, float distanceM, vec2 cutout)
+{
+    return sampleGrass(tex, uv, distanceM, cutout, false);
 }

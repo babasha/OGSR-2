@@ -9,6 +9,7 @@
 #include "vk_image.h"
 #include "vk_profiler.h"   // VK::Prof::NameImage
 #include "HW_Vulkan.h"     // VulkanHW (device + allocator)
+#include "vk_vram_stats.h" // Vram::DestroyImage
 
 namespace VK
 {
@@ -104,6 +105,12 @@ VkImageView CreateImageView(VkImage image, VkFormat format,
         return VK_NULL_HANDLE;
     }
     return view;
+}
+
+void DestroyImageBuf(ImageBuf& b)
+{
+    if (b.view) { vkDestroyImageView(VulkanHW.m_Device, b.view, nullptr); b.view = VK_NULL_HANDLE; }
+    if (b.img)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, b.img, b.alloc); b.img = VK_NULL_HANDLE; }
 }
 
 } // namespace VK

@@ -120,6 +120,8 @@ const u32* HostBits();
 // against the value they built with to notice that streaming moved underneath
 // them - the alternative is a structure built on a cold cache and kept forever.
 u32 ResidencyGen();
+// On the render thread, test changed drawable/leaf bounds since the last snapshot.
+bool ChangedInSphere(u32 generation, const Fvector& center, float radius);
 
 // Dump the entry's member/child group state incl. every missing page (why is
 // this cohort broken / why does this entry draw as a streaming leaf).

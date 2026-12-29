@@ -12,7 +12,7 @@ layout(set=0, binding=9) uniform sampler2D uPrevDirection;
 // 10 m behind it).
 
 layout(location = 0) out vec4 outAO;   // r = AO, g = view depth (b = variance, a = history length)
-layout(location = 1) out vec4 outIL;   // rgb = blurred SSIL indirect light
+layout(location = 1) out vec4 outIL;   // rgb = blurred SSIL indirect light, a = visibility past moving objects (RTAO)
 
 layout(set = 0, binding = 0) uniform sampler2D uDepth;   // full-res scene depth
 layout(set = 0, binding = 1) uniform sampler2D uAO;      // half-res raw visibility
@@ -35,12 +35,12 @@ layout(push_constant) uniform PC {
     // ssao.frag (declaring only {zp, res} made zp alias camDir and res alias
     // camRightT → uv exploded past [0,1] → the whole output collapsed to one
     // clamped edge texel; that was the "AO map is uniformly flat" bug).
-    vec4 camDir;     // unused here
-    vec4 camRightT;  // unused here
-    vec4 camTopT;    // unused here
+    vec4 camDir;     // xyz = forward for history reprojection
+    vec4 camRightT;  // xyz = right * tan(fovX / 2)
+    vec4 camTopT;    // xyz = up * tan(fovY / 2)
     vec4 zp;         // x = proj _33, y = proj _43
     vec4 res;        // xy = AO target size, zw = 1 / AO target size
-    vec4 dbg;        // unused here
+    vec4 dbg;        // y = SSIL enabled
     vec4 temporal;   // x = EMA α (0 = off); y = jitter phase (unused here); z = reprojection mode (2 = depth+prevVP, 1 = MV target, 0 = same pixel); w = history valid
     vec4 filterParams; // RT filter, SSIL persistence, skip GTAO, valid IL history
 } pc;
@@ -113,12 +113,14 @@ void main()
 
     // AO: tight 3×3 (preserves contact-shadow detail).
     bool rt = pc.filterParams.x > 0.5;
-    vec3 N = surfaceNormal(uv);
-    bool skinned = rt && textureLod(uNormal, uv, 0.0).a > 0.875;
+    vec4 gb = textureLod(uNormal, uv, 0.0);
+    vec3 N = surfaceNormal(gb);
+    bool skinned = rt && gb.a > 0.875;
     vec3 tilt = vec3(0.0);
     float moment = 0.0;
     float sum = 0.0;
     float wsum = 0.0;
+    float moving = 0.0, movingMin = 1.0, movingMax = 0.0;
     float aoMin = 1.0, aoMax = 0.0;   // current-frame neighbourhood bounds (temporal anti-ghost clamp)
     for (int y = -1; y <= 1; ++y)
         for (int x = -1; x <= 1; ++x) {
@@ -131,6 +133,9 @@ void main()
             if (rt) {
                 w *= normalWeight(N, surfaceNormal(uv + o));
                 tilt += sampleAO.gba * w;
+                float m = texture(uILraw, uv + o).a;
+                moving += m * w;
+                movingMin = min(movingMin, m); movingMax = max(movingMax, m);
             }
             float t = sampleAO.r;
             moment += t * t * w;
@@ -178,6 +183,7 @@ void main()
     // screen reprojection falls back to the current frame.
     float alpha = pc.temporal.x;
     tilt /= max(wsum, 1e-4);
+    moving /= max(wsum, 1e-4);
     float mean = sum / max(wsum, 1e-4);
     float variance = rt ? max(moment / max(wsum, 1e-4) - mean * mean, 0.0) : 0.0;
     float count = rt ? 1.0 : 0.0;
@@ -230,6 +236,7 @@ void main()
                 agreement *= 1.0 - openGround * smoothstep(0.008, 0.055, mean - hist.r);
                 float weight = resolveRT(ao, variance, count, hist, length(motion * pc.res.xy), agreement);
                 tilt += weight * clamp(prevTilt - tilt, vec3(-0.35), vec3(0.35));
+                moving = mix(moving, clamp(textureLod(uILhist, prevUV, 0.0).a, movingMin, movingMax), weight);
             } else if (useAO) {
                 float aoRange = max(aoMax - aoMin, 0.05);
                 ao = mix(ao, clamp(hist.r, aoMin - aoRange, aoMax + aoRange), alpha * trust);
@@ -242,6 +249,6 @@ void main()
     }
 
     outAO = vec4(clamp(ao, 0.0, 1.0), z0, variance, skinned ? -count : count);   // .g = view depth → next frame's disocclusion test
-    outIL = vec4(ilOut, 1.0);
+    outIL = vec4(ilOut, rt ? moving : 1.0);
     outDirection = vec4(tilt, encodeGuide(N));
 }

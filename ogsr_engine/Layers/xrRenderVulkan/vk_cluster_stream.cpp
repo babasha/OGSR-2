@@ -70,7 +70,6 @@ struct PageState {
     u32 slot = kNone;        // slot in its type's IB pool
     u32 vbSlot = kNone;      // slot in the VB pool (kNone when raw / eager)
     u32 lastTouch = 0;       // RV().frameIndex of the last GPU touch (readback)
-    u32 queuedFrame = 0;     // RV().frameIndex when `queued` was set (leak watchdog)
     u8  resident = 0;
     u8  queued = 0;          // read scheduled / in flight / pending install
     xr_vector<u32> entries;  // final-meta entry ids in this page
@@ -163,6 +162,8 @@ u32 s_tickEpoch = 0;
 // flies out through its walls into open sky. One counter is all that pass needs
 // to notice the world changed under it.
 u32 s_resGen = 0;
+u32 s_beforeFrame = 0;
+xr_vector<u32> s_changedEntries;
 
 // Stats
 u32 s_statInstalled = 0, s_statEvicted = 0, s_statStarved = 0, s_statReqs = 0;
@@ -187,7 +188,11 @@ inline void UpdateEntryBits(u32 e)
     const u32 word = e >> 4u, shift = (e & 15u) * 2u;
     const u32 old = s_bitsHost[word];
     const u32 nw  = (old & ~(3u << shift)) | (v << shift);
-    if (nw != old) { s_bitsHost[word] = nw; s_stateDirty = true; }
+    if (nw != old) {
+        s_bitsHost[word] = nw;
+        s_stateDirty = true;
+        if (s_active) s_changedEntries.push_back(e);
+    }
 }
 
 inline void WlPush(u32 g)
@@ -1131,6 +1136,10 @@ bool BuildState(const xr_vector<GpuMeshMeta>& finalMeta)
                 { Msg("![VK ClPage] readback alloc failed"); Destroy(); return false; }
             s_readbackPtr = (u8*)ai.pMappedData;
             memset(s_readbackPtr, 0, (size_t)(s_readbackStride * F));
+            if (vmaFlushAllocation(VulkanHW.m_Allocator, s_readbackAlloc, 0, VK_WHOLE_SIZE) != VK_SUCCESS) {
+                Msg("![VK ClPage] readback init flush failed");
+                Destroy(); return false;
+            }
         }
         s_stagePages = xr_new<CVulkanBuffer>();
         s_stagePages->Create((VkDeviceSize)F * kMaxInstallsTick * (kPageBytes + kPageVbBytes), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
@@ -1160,6 +1169,9 @@ void Destroy()
     }
     if (s_ioFile) { fclose(s_ioFile); s_ioFile = nullptr; }
     s_ioQueue.clear(); s_ioDone.clear(); s_doneBacklog.clear(); s_ops.clear(); s_wl.clear();
+    // A partial build can still have pool uploads recorded or in flight.
+    if (!s_active && (s_pool[0] || s_pool[1] || s_vbPool || s_bits))
+        CommandManager.FlushUploadsAndWait();
     DestroyBuffers();
     s_pages.clear(); s_groups.clear(); s_groupSeen.clear(); s_tickEpoch = 0; s_resGen = 0;
     s_entryPage.clear(); s_entryMember.clear(); s_entryChild.clear();
@@ -1167,6 +1179,7 @@ void Destroy()
     s_freeSlots[0].clear(); s_freeSlots[1].clear(); s_freeSlots[2].clear();
     s_slotCount[0] = s_slotCount[1] = s_slotCount[2] = 0;
     s_blobOffVb = 0;
+    s_changedEntries.clear(); s_beforeFrame = 0;
     s_active = s_streaming = false; s_total = 0; s_stateDirty = false;
     s_filePath[0] = 0;
 }
@@ -1181,6 +1194,20 @@ VkBuffer SlotBaseBuffer() { return s_slotBase ? s_slotBase->GetHandle() : VK_NUL
 VkBuffer RequestBuffer()  { return s_requests ? s_requests->GetHandle() : VK_NULL_HANDLE; }
 VkBuffer TouchedBuffer()  { return s_touched  ? s_touched->GetHandle()  : VK_NULL_HANDLE; }
 const u32* HostBits()     { return s_active   ? s_bitsHost.data()       : nullptr; }
+bool ChangedInSphere(u32 generation, const Fvector& center, float radius)
+{
+    if (generation == s_resGen) return false;
+    if (generation != s_beforeFrame) return true; // cache skipped a streaming update
+    const auto& meta = WorldGPU::HostMeta();
+    for (u32 e : s_changedEntries) {
+        if (e >= meta.size()) return true;
+        const auto& m = meta[e];
+        const float reach = radius + m.sphere_R;
+        if (m.sphere_P.distance_to_sqr(center) <= reach * reach) return true;
+    }
+    return false;
+}
+
 u32 ResidencyGen()        { return s_resGen; }
 
 // White-polygon hunt: dump WHY an entry's cohort is broken — the member group
@@ -1218,6 +1245,8 @@ void DebugEntryChain(u32 e)
 void Frame()
 {
     VK::Vram::Scope _vram_scope("Clusters");
+    s_beforeFrame = s_resGen;
+    s_changedEntries.clear();
     if (!s_active || !s_streaming) return;
     VK_CPU_PROBE("ClPage");
     const u32 frame = CommandManager.GetCurrentFrame();
@@ -1359,7 +1388,6 @@ void Frame()
         for (auto& w : wants) {
             if (s_ioQueue.size() >= kMaxIoInflight) break;
             s_pages[w.first].queued = 1;
-            s_pages[w.first].queuedFrame = now;
             s_ioQueue.push_back({ w.first, w.second });
         }
         // The worker pops from the BACK — keep the queue ascending by urgency.
@@ -1386,15 +1414,8 @@ void Frame()
         s_statLogLast = RV().dwTimeGlobal;
         const bool loud = ps_r_profiler > 0;
 
-        // Queued-leak watchdog: a page flagged `queued` must pass through the IO
-        // thread within moments; ~15s without delivery = a leaked flag silently
-        // blocking every future want() of that page — re-arm it and say so.
-        u32 leaked = 0;
-        for (u32 p = 1; p < (u32)s_pages.size(); ++p) {
-            PageState& ps = s_pages[p];
-            if (ps.queued && !ps.resident && now > ps.queuedFrame + 900) { ps.queued = 0; ++leaked; }
-        }
-
+        // A page can legitimately wait in the install backlog indefinitely.
+        // Only failed reads and completed installs clear queued.
 
         // Deep forensics for the stuck web BEFORE the resync heals it: walk the
         // dead closure and classify — a group with real missing pages (chase/IO
@@ -1428,9 +1449,8 @@ void Frame()
         // Runs regardless of the profiler (the game must converge either way).
         u32 fixedMiss = 0, liveFlips = 0;
         FullResync(fixedMiss, liveFlips);
-        if (fixedMiss || liveFlips || leaked)
-            Msg("[VK ClPage]   resync: %u miss-counters fixed, %u live flips, %u queued leaks re-armed",
-                fixedMiss, liveFlips, leaked);
+        if (fixedMiss || liveFlips)
+            Msg("[VK ClPage]   resync: %u miss-counters fixed, %u live flips", fixedMiss, liveFlips);
 
         // White-polygon hunt: force a FULL bits+slotBase re-upload every stats
         // tick (~240 KB / 3 s). The CPU draw-contract validator only sees the
@@ -1479,8 +1499,10 @@ void RecordFrameOps(VkCommandBuffer cmd, u32 frameSlot)
         VkBufferCopy r1{ 0, dst + (VkDeviceSize)(1 + kMaxRequests) * 4, (VkDeviceSize)s_touchedWords * 4 };
         vkCmdCopyBuffer(cmd, s_touched->GetHandle(), s_readback, 1, &r1);
     }
-    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    // Make the resolved slot visible to the host as well as ordering the reset.
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
     vkCmdFillBuffer(cmd, s_requests->GetHandle(), 0, 4, 0u);   // reset the append counter
     vkCmdFillBuffer(cmd, s_touched->GetHandle(), 0, VK_WHOLE_SIZE, 0u);
 

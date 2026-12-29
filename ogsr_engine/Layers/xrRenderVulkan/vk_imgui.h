@@ -33,7 +33,7 @@ namespace VK { namespace ImGuiVK {
 // call every frame; no-ops if r_profiler < 2 or init fails. `dt` = real frame
 // seconds (Device.fTimeDeltaReal).
 void ShotResult(const char* path);
-void DrawOverlay(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2D extent, float dt, bool capturing);
+void DrawOverlay(VkCommandBuffer cmd, u32 imageIndex, VkExtent2D extent, float dt, bool capturing);
 
 // A2.4 (editor): append one line to the editor Log window (shown over the viewport in
 // -vk_editor mode). `isError` tints it red. The host (SDK) mirrors its own log here via
@@ -71,7 +71,7 @@ bool GizmoWantsMouse();  // hovering a handle or dragging — suppress picking b
 // DrawGame     : CRender::End, next to DrawOverlay -- records it over the finished frame.
 void GameNewFrame();
 void GameSubmit(ImDrawData* dd);
-void DrawGame(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2D extent);
+void DrawGame(VkCommandBuffer cmd, u32 imageIndex, VkExtent2D extent);
 
 void Shutdown();
 

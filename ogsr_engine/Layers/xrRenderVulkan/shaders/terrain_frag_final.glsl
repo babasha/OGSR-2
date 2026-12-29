@@ -3,11 +3,16 @@
 // overlays; DLSS-RR guide writes; the final outColor.
 // Reads: albedo, lighting, Nw, glossT, sunMask, snow, pud, base, microH.
 
+    float pooled=streetWeight*smoothstep(.52,.89,streetShape.a)*(1.-snow);
+    float damp=streetWeight*smoothstep(.025,.56,streetShape.a)*(1.-snow);
+    albedo*=1.-.39*damp;
     // Dry sun gloss (R4 gloss in bump .r): material-aware Blinn specular -
     // asphalt/gravel glint, grass matte. Fades out as the ground wets.
     // Match the dry specular lobe, prefiltered environment and RR guide.
     float baseRough = dot(bw, vec4(0.91,0.78,0.94,0.83));
     float roughI = clamp(baseRough - 0.42*clamp(glossT,0.0,1.0) + 0.07*cav,0.35,0.98);
+    roughI = mix(roughI,streetShape.b,streetWeight);
+    roughI = mix(roughI,.52,damp);
     roughI = mix(roughI,0.92,snow);
     vec3  drySpec  = vec3(0.0);
     float glossStr = L.pom_params5.x;
@@ -24,7 +29,7 @@
 
     // Mirror the terrain mixture used for the ground albedo and roughness.
     vec3 wetRefl = vec3(0.0);
-    if (SPEC_WET)
+    if (SPEC_WET && WET_FRAME)
     {
         vec4 wetMat = terrainWetMaterial(bw,groundH,groundDist);
         float standing = max(pud*wetMat.w,mudWater)*(1.0-snow);
@@ -33,8 +38,31 @@
         // the soil in between them soaks up the first rain.
         float absorption = dot(bw,vec4(0.37,0.71,0.96,0.76));
         absorption *= (1.0-snow)*(1.0-reliefFade*(0.34*(grit-0.5)+0.28*patches));
-        wetRefl = applyWetnessTerrain(albedo,vWorldPos,Nw,standing,sunMask,
-                                      gtaoBentN(geomN),gtaoVisRaw(),absorption,roughI);
+        // Residual rain in a rut survives dry weather. Use the same wet BRDF,
+        // never a second additive reflection when the regular rain pass is on.
+        if(damp>0. && L.rain_params.y<.005) {
+            // Absorbing wet bank, broad sky lobe only on standing water.
+            vec3 eye=normalize(L.eye_pos.xyz-vWorldPos);
+            vec3 nr=normalize(mix(Nw,vec3(0,1,0),.94));
+            vec3 rr=reflect(-eye,nr);
+            vec3 sky=mix(textureLod(uSky0,rr,2.5).rgb,textureLod(uSky1,rr,2.5).rgb,clamp(L.sky_params.x,0.,1.));
+            // Bent visibility attenuates the sky near occluders. A street tree
+            // canopy cast into the field lowers the incident sky in shaded ruts.
+            // Project the reflected ray to two canopy heights. Bound the
+            // estimate at grazing angles and keep samples inside this atlas.
+            vec2 delta=rr.xz/max(.29,rr.y);
+            vec2 rayUV=streetFieldUV+delta*(2.4/32.);
+            vec2 farUV=streetFieldUV+delta*(5.0/32.);
+            float a=textureLod(uStreetDetail,vec2(.5,0.)+clamp(rayUV*.5,.003,.497),3.).a;
+            float b=textureLod(uStreetDetail,vec2(.5,0.)+clamp(farUV*.5,.003,.497),4.).a;
+            sky*=mix(vec3(.29,.35,.20),vec3(1.),min(a,b));
+            float fresnel=.02+.98*pow(1.-clamp(dot(eye,nr),0.,1.),5.);
+            float reflectance=pooled*fresnel*specOcclusion(gtaoBentN(geomN),rr,gtaoVisRaw());
+            wetRefl=sky*reflectance*vec3(.93,.91,.86);
+            albedo*=1.-reflectance;
+        }
+        else wetRefl = applyWetnessTerrain(albedo,vWorldPos,Nw,standing,sunMask,
+                                      gtaoBentN(geomN),gtaoVisRaw(),absorption,roughI,puddleRainVis);
     }
 
     // Sky specular IBL (r_ibl): grazing sky reflection on the ground. SKY ONLY —
@@ -66,6 +94,11 @@
 
     // Distance fog (R4).
     // Energy: the mirrored fraction is not also transmitted (see iblSpecWeight).
+    // The legacy gloss input is a specular amplitude. Soil scan roughness
+    // controls the lobe width only, not the strength of that lobe.
+    drySpec *= (1.-damp)*mix(1.,.04,streetWeight);
+    specIBL *= 1.-damp;
+    specE *= 1.-damp;
     vec3 col = albedo * lighting * (1.0 - specE) + drySpec + wetRefl + specIBL;
     float fog = clamp(length(vWorldPos - L.eye_pos.xyz) * L.fog_params.w + L.fog_params.x, 0.0, 1.0);
     col = mix(col, L.fog_color.rgb, fog);

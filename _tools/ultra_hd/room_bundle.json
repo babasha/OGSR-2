@@ -1,0 +1,508 @@
+{
+  "version": 1,
+  "level": "l01_escape",
+  "budget_mb": 500,
+  "houses": {
+    "veranda": {
+      "max_triangles": 150000,
+      "budget_mb": 160
+    },
+    "neighbour": {
+      "max_triangles": 150000,
+      "budget_mb": 160
+    }
+  },
+  "categories": {
+    "props": {
+      "max_triangles": 30000,
+      "lod": true
+    },
+    "furniture": {
+      "max_triangles": 30000,
+      "lod": true
+    },
+    "clutter": {
+      "max_triangles": 30000,
+      "lod": true
+    },
+    "structural": {
+      "max_triangles": 30000,
+      "lod": false
+    },
+    "architectural": {
+      "max_triangles": 30000,
+      "lod": false
+    }
+  },
+  "surfaces": [
+    "wood",
+    "metal",
+    "fabric",
+    "brick",
+    "mixed",
+    "ceramic",
+    "paper"
+  ],
+  "models": {
+    "cordon_hd\\refuge_boards": {
+      "category": "structural",
+      "sha256": "70dc4d17369f51e7b97b6b7010cbf93698ab8e549c384c6751fda0ff0b8722e8",
+      "surface": "wood"
+    },
+    "cordon_hd\\refuge_trim": {
+      "category": "architectural",
+      "sha256": "774af414380d505b02dbc1c869a4875a4cacf3f9f0948d2b63170284801ac434",
+      "surface": "wood"
+    },
+    "cordon_hd\\refuge_desk": {
+      "category": "furniture",
+      "sha256": "15770bd6e50531e7a6ade3e0fada8d092f4fb58b2293a51659e473cb127a70c6",
+      "surface": "wood",
+      "rt": "cordon_hd\\refuge_desk_rt",
+      "simplify": {
+        "ratio": 1.0,
+        "weld": true,
+        "error_limit": 0.006,
+        "lock": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette"
+    },
+    "cordon_hd\\oil_lamp": {
+      "category": "props",
+      "sha256": "933b1ad4e68d653c5a52c09233956f411e27b2043c54ae4f15760254407ddd89",
+      "surface": "metal",
+      "rt": "cordon_hd\\oil_lamp_rt",
+      "simplify": {
+        "ratio": 0.13,
+        "weld": false,
+        "error_limit": 0.015,
+        "lock": false,
+        "restore": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette",
+      "legacy_counts": [
+        0,
+        584,
+        729
+      ]
+    },
+    "cordon_hd\\kitchen_krujka": {
+      "category": "props",
+      "sha256": "7883c3bd0371cd4095cec72ea421d4f747f49bcf3c93b6f02772603995f16e4e",
+      "surface": "metal",
+      "rt": "cordon_hd\\kitchen_krujka_rt",
+      "simplify": {
+        "ratio": 0.14,
+        "weld": false,
+        "error_limit": 0.015,
+        "lock": false,
+        "restore": false
+      },
+      "legacy_counts": [
+        0,
+        0,
+        2
+      ]
+    },
+    "cordon_hd\\refuge_cot_smooth": {
+      "category": "furniture",
+      "sha256": "451acc4297ce313ed65af1084c156f6cb8170f941f136af4d2cc6377ad4fa5b1",
+      "surface": "fabric",
+      "rt": "cordon_hd\\refuge_cot_smooth_rt",
+      "simplify": {
+        "ratio": 0.55,
+        "weld": true,
+        "error_limit": 0.006,
+        "lock": false,
+        "restore": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette"
+    },
+    "cordon_hd\\refuge_throw_smooth": {
+      "category": "furniture",
+      "sha256": "c13221bdb5132d2392de8a1acf070dfa8912d632fd315f1076bc8ca7c615925e",
+      "surface": "fabric",
+      "rt": "cordon_hd\\refuge_throw_smooth_rt",
+      "simplify": {
+        "ratio": 0.75,
+        "weld": true,
+        "error_limit": 0.006,
+        "lock": false,
+        "restore": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette"
+    },
+    "cordon_hd\\stul_wood_01": {
+      "category": "furniture",
+      "sha256": "d998277e4cfa8760bf44d37b8530d48c171af8c27af747775768ef106c96feec",
+      "surface": "wood",
+      "rt": "cordon_hd\\stul_wood_01_rt",
+      "simplify": {
+        "ratio": 0.55,
+        "weld": true,
+        "error_limit": 0.015,
+        "lock": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette",
+      "legacy_counts": [
+        0,
+        0,
+        28
+      ]
+    },
+    "cordon_hd\\taburet_wood_01": {
+      "category": "furniture",
+      "sha256": "99ca1071e4001aeaf08051cc0a18275cc2a6b57fbc284a9c87a036ecb13b7c28",
+      "surface": "wood",
+      "rt": "cordon_hd\\taburet_wood_01_rt",
+      "simplify": {
+        "ratio": 0.45,
+        "weld": true,
+        "error_limit": 0.015,
+        "lock": false
+      },
+      "exception": "approved legacy proxy, preserve support and silhouette"
+    },
+    "cordon_hd\\teapot_1": {
+      "category": "props",
+      "sha256": "3af5d1d2134f00f4ecc49720d5caea45b61c2528107d43e4ae0c13badf9e1bf9",
+      "surface": "ceramic",
+      "rt": "cordon_hd\\teapot_1_rt",
+      "simplify": {
+        "ratio": 0.12,
+        "weld": false,
+        "error_limit": 0.015,
+        "lock": false,
+        "restore": false
+      },
+      "legacy_counts": [
+        8,
+        64,
+        252
+      ]
+    },
+    "physics\\decor\\priemnik_gorizont": {
+      "category": "props",
+      "sha256": "9d661828743f573a5ef4569ee0b0585a4f28fbf9fa4be899e79cfd0a53a42bad",
+      "surface": "mixed",
+      "use_full": true,
+      "lod": false,
+      "exception": "full geometry after silhouette or bounds rejection, stage 8",
+      "legacy_counts": [
+        0,
+        1,
+        144
+      ]
+    },
+    "cordon_hd\\refuge_gear": {
+      "category": "props",
+      "sha256": "dea55eb7dc7cf661af7edcbbcbd6196b4931335843930e6921fb71461a5c589c",
+      "surface": "fabric",
+      "use_full": true,
+      "exception": "full geometry after silhouette or bounds rejection, stage 8"
+    },
+    "cordon_hd\\desk_paper": {
+      "category": "clutter",
+      "sha256": "a0d438e9de1738637f8b83cf0e858b86eb9c9ace9125191a60677173ae046ead",
+      "surface": "paper",
+      "source": "cordon_hd\\refuge_notes",
+      "subset": [
+        0,
+        1,
+        2
+      ]
+    },
+    "cordon_hd\\desk_tins": {
+      "category": "props",
+      "sha256": "ad4a7ed98fb44c1e01c30cb66c9dda6bd038567109cefcca7f842682925822a7",
+      "surface": "metal",
+      "use_full": true,
+      "exception": "full geometry after silhouette or bounds rejection, stage 8",
+      "source": "cordon_hd\\refuge_notes",
+      "subset": [
+        3,
+        4
+      ]
+    },
+    "cordon_hd\\refuge_stove": {
+      "category": "furniture",
+      "sha256": "fd8056ed2e9e05d26109aa95c317c01a1b725759c506c57afcbffa701a05283c",
+      "surface": "metal",
+      "use_full": true,
+      "exception": "full geometry after silhouette rejection, stage 8"
+    },
+    "cordon_hd\\refuge_logs": {
+      "category": "props",
+      "sha256": "8d66ff986f1cdf943924c6613eb372749b48c4972e848e023a48abf048b2ab7f",
+      "surface": "wood",
+      "use_full": true,
+      "exception": "full geometry after silhouette or bounds rejection, stage 8"
+    },
+    "cordon_hd\\refuge_litter": {
+      "category": "clutter",
+      "sha256": "b7cdf16d6fae1da103d178ca6b167b875d19a2dde12f58c6a42a04144a274c00",
+      "surface": "mixed"
+    }
+  },
+  "placements": {
+    "refuge_floor": {
+      "mesh": "cordon_hd\\refuge_boards",
+      "position": "-169.270, -18.894, -130.378",
+      "rotation": "0, 0, 0",
+      "category": "structural",
+      "lod_group": "interior_floor",
+      "cast_shadow": "true",
+      "ray_tracing": "true",
+      "mode": "REPLACE",
+      "mask": "floor",
+      "material": "worn_boards",
+      "target_texture": "wood\\wood_plank7",
+      "target_lightmap": "lmap#8_2",
+      "target_min": "-172.223,-20.0127,-132.490",
+      "target_max": "-166.318,-20.0127,-128.370",
+      "tolerance": "0.010",
+      "legacy_mesh": "cordon_hd\\refuge_planks",
+      "house": "veranda"
+    },
+    "window_trim": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_trim",
+      "position": "-169.270, -18.894, -130.378",
+      "category": "architectural",
+      "house": "veranda"
+    },
+    "refuge_desk_0": {
+      "mode": "ADD",
+      "category": "furniture",
+      "mesh": "cordon_hd\\refuge_desk",
+      "position": "-171.293,-19.62,-128.825",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "oil_lamp_1": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\oil_lamp",
+      "position": "-171.493,-19.2347,-128.655",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "kitchen_krujka_2": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\kitchen_krujka",
+      "position": "-170.613,-19.2357,-128.912",
+      "rotation": "0,24.0,0",
+      "house": "veranda"
+    },
+    "refuge_cot_3": {
+      "mode": "ADD",
+      "category": "furniture",
+      "legacy_mesh": "cordon_hd\\refuge_cot",
+      "mesh": "cordon_hd\\refuge_cot_smooth",
+      "position": "-169.234,-19.669,-128.955",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_throw_4": {
+      "mode": "ADD",
+      "category": "furniture",
+      "legacy_mesh": "cordon_hd\\refuge_throw",
+      "mesh": "cordon_hd\\refuge_throw_smooth",
+      "position": "-169.7,-19.59,-128.958",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "stul_wood_01_5": {
+      "mode": "ADD",
+      "category": "furniture",
+      "mesh": "cordon_hd\\stul_wood_01",
+      "position": "-171.79,-20.005,-129.795",
+      "rotation": "0,-12,0",
+      "house": "veranda"
+    },
+    "stul_wood_01_6": {
+      "mode": "ADD",
+      "category": "furniture",
+      "mesh": "cordon_hd\\stul_wood_01",
+      "position": "-166.8,-20.005,-130.46",
+      "rotation": "0,-75,0",
+      "house": "veranda"
+    },
+    "taburet_wood_01_7": {
+      "mode": "ADD",
+      "category": "furniture",
+      "mesh": "cordon_hd\\taburet_wood_01",
+      "position": "-170.74,-20.005,-129.69",
+      "rotation": "0,16,0",
+      "house": "veranda"
+    },
+    "teapot_1_8": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\teapot_1",
+      "position": "-171.12,-19.226,-128.963",
+      "rotation": "0,-6,0",
+      "house": "veranda"
+    },
+    "kitchen_krujka_9": {
+      "mode": "ADD",
+      "category": "props",
+      "mesh": "cordon_hd\\kitchen_krujka",
+      "position": "-171.468,-19.226,-129.045",
+      "rotation": "0,-53,0",
+      "house": "veranda"
+    },
+    "priemnik_gorizont_0": {
+      "mode": "ADD",
+      "mesh": "physics\\decor\\priemnik_gorizont",
+      "category": "props",
+      "position": "-171.846,-19.2347,-128.936",
+      "rotation": "0,-11.0,0",
+      "house": "veranda"
+    },
+    "refuge_gear_0": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_gear",
+      "category": "props",
+      "position": "-171.852,-19.162,-128.721",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_notes_0": {
+      "legacy_mesh": "cordon_hd\\refuge_notes",
+      "mode": "OVERLAY",
+      "overlay_normal": "0,1,0",
+      "overlay_point": "-171.421,-19.236,-128.975",
+      "mesh": "cordon_hd\\desk_paper",
+      "category": "clutter",
+      "position": "-171.421,-19.561,-128.975",
+      "rotation": "0,0.0,0",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "refuge_notes_1": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\desk_tins",
+      "category": "props",
+      "position": "-171.421,-19.561,-128.975",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_stove_0": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_stove",
+      "category": "furniture",
+      "position": "-166.919,-18.708,-128.854",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_logs_0": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_logs",
+      "category": "props",
+      "position": "-167.197,-19.842,-129.351",
+      "rotation": "0,0.0,0",
+      "house": "veranda"
+    },
+    "refuge_litter_0": {
+      "mode": "ADD",
+      "mesh": "cordon_hd\\refuge_litter",
+      "category": "clutter",
+      "position": "-169.28,-19.988,-130.298",
+      "rotation": "0,0.0,0",
+      "ray_tracing": "false",
+      "house": "veranda"
+    },
+    "window_corner": {
+      "mode": "REPLACE",
+      "mask": "corner",
+      "legacy_mesh": "cordon_hd\\refuge_patch",
+      "position": "-167.632,-18.823,-128.343",
+      "house": "veranda"
+    },
+    "second_house": {
+      "mode": "REPLACE",
+      "mask": "second",
+      "house": "neighbour"
+    }
+  },
+  "files": [
+    "textures/hd_pbr/agedwood_h.dds",
+    "textures/hd_pbr/agedwood_n.dds",
+    "textures/hd_pbr/agedwood_orm.dds",
+    "textures/hd_pbr/brick_h.dds",
+    "textures/hd_pbr/brick_n.dds",
+    "textures/hd_pbr/brick_orm.dds",
+    "textures/hd_pbr/ceramic_h.dds",
+    "textures/hd_pbr/ceramic_n.dds",
+    "textures/hd_pbr/ceramic_orm.dds",
+    "textures/hd_pbr/fabric_h.dds",
+    "textures/hd_pbr/fabric_n.dds",
+    "textures/hd_pbr/fabric_orm.dds",
+    "textures/hd_pbr/floorplanks_h.dds",
+    "textures/hd_pbr/floorplanks_n.dds",
+    "textures/hd_pbr/floorplanks_orm.dds",
+    "textures/hd_pbr/glass_h.dds",
+    "textures/hd_pbr/glass_n.dds",
+    "textures/hd_pbr/glass_orm.dds",
+    "textures/hd_pbr/glazedtile_h.dds",
+    "textures/hd_pbr/glazedtile_n.dds",
+    "textures/hd_pbr/glazedtile_orm.dds",
+    "textures/hd_pbr/library.txt",
+    "textures/hd_pbr/linen.dds",
+    "textures/hd_pbr/oldwallpaper_h.dds",
+    "textures/hd_pbr/oldwallpaper_n.dds",
+    "textures/hd_pbr/oldwallpaper_orm.dds",
+    "textures/hd_pbr/paintedwood_h.dds",
+    "textures/hd_pbr/paintedwood_n.dds",
+    "textures/hd_pbr/paintedwood_orm.dds",
+    "textures/hd_pbr/plaster_h.dds",
+    "textures/hd_pbr/plaster_n.dds",
+    "textures/hd_pbr/plaster_orm.dds",
+    "textures/hd_pbr/rustedmetal_h.dds",
+    "textures/hd_pbr/rustedmetal_n.dds",
+    "textures/hd_pbr/rustedmetal_orm.dds"
+  ],
+  "cloth": [
+    {
+      "placements": [
+        "refuge_cot_3",
+        "refuge_throw_4"
+      ],
+      "first_contact": 2,
+      "hem": [
+        2,
+        0.23,
+        0.11,
+        0.025
+      ],
+      "smooth": [
+        [
+          2,
+          3
+        ],
+        [
+          0
+        ]
+      ],
+      "replace": {
+        "cordon_hd\\porch_linen": "hd_pbr\\linen"
+      }
+    }
+  ],
+  "masks": {
+    "floor": {
+      "sha256": "6152712ac6827f19895fde9f709e457a738cf4c436a2f9e42355b15cd26bb092",
+      "inserted": 0
+    },
+    "corner": {
+      "sha256": "9bbde02279c9299bf884ed42befcddb03f15fd6f0e5f44053f2b7c6660f3c80c",
+      "inserted": 1095
+    },
+    "second": {
+      "sha256": "9100be158ac95f30d22a43de74153689622cdc92cc0f669a9121bcac684be86f",
+      "inserted": 654
+    }
+  }
+}

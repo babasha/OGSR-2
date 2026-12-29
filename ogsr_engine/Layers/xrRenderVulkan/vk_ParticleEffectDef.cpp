@@ -139,16 +139,13 @@ void CPEDef::ExecuteAnimate(Particle* particles, u32 p_cnt, float dt) const
     }
 }
 
-// NOTE: the R4 implementation removes particles on dfCollisionDel via
-// owner->m_HandleEffect. We deliberately do not pull in the R4 CParticleEffect
-// type here, so the collision-delete branch is skipped (these effects are very
-// rare in STALKER). Bounce/friction collision is preserved.
-void CPEDef::ExecuteCollision(PAPI::Particle* particles, u32 p_cnt, float dt, CParticleEffect* /*owner*/) const
+// A removed particle's place is taken by the last one, which this walk has already done.
+void CPEDef::ExecuteCollision(PAPI::Particle* particles, u32& p_cnt, float dt, int effect) const
 {
     if (!g_pGameLevel)
         return;
 
-    pVector pt{}, n{};
+    pVector n{};
     for (int i = p_cnt - 1; i >= 0; i--)
     {
         Particle& m = particles[i];
@@ -170,7 +167,13 @@ void CPEDef::ExecuteCollision(PAPI::Particle* particles, u32 p_cnt, float dt, CP
                 VK::PartStats::AddRays(this, 1);
                 if (g_pGameLevel->ObjectSpace.RayPick(m.posB, dir, dist, RT, RQ, nullptr))
                 {
-                    pt.mad(m.posB, dir, RQ.range);
+                    if (m_Flags.is(dfCollisionDel))
+                    {
+                        ParticleManager()->RemoveParticle(effect, u32(i));
+                        --p_cnt;
+                        break;
+                    }
+
                     if (RQ.O)
                     {
                         n.set(0.f, 1.f, 0.f);
@@ -183,12 +186,6 @@ void CPEDef::ExecuteCollision(PAPI::Particle* particles, u32 p_cnt, float dt, CP
                     }
 
                     pick_cnt++;
-
-                    if (m_Flags.is(dfCollisionDel))
-                    {
-                        // collision-delete unsupported on the Vulkan path (no owner handle).
-                        break;
-                    }
 
                     const float nmag = m.vel * n;
                     pVector vn(n * nmag);

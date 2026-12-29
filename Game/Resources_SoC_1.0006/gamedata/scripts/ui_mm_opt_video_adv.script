@@ -11,7 +11,8 @@ local adv_vid_opt_params = {
 	{ "fov",                   "track", 0, hint_colors.green , "video_settings_name_61", "video_settings_desc_61" },
 	{ "hud_fov",               "track", 0, hint_colors.green , "video_settings_name_62", "video_settings_desc_62" },
 	--
-	{ "aa",                    "list",  0, hint_colors.green , "video_settings_name_19", "video_settings_desc_19" },
+	{ "upscaler",              "list",  0, hint_colors.green , "video_settings_name_19", "video_settings_desc_19" },
+	{ "upscale_q",             "list",  0, hint_colors.green , "video_settings_name_19", "video_settings_desc_19" },
 	{ "cas",                   "track", 0, hint_colors.green , "video_settings_name_20", "video_settings_desc_20" },
 --	{ "3dss_scale_factor",     "track", 0, hint_colors.yellow, "video_settings_name_69", "video_settings_desc_69" },
 	--

@@ -60,5 +60,5 @@ void main()
     cmds[base + o].instanceCount = 1u;
     cmds[base + o].firstIndex    = firstIndex;
     cmds[base + o].vertexOffset  = int(m.firstVertex);
-    cmds[base + o].firstInstance = 0u;
+    cmds[base + o].firstInstance = m._pad0;
 }

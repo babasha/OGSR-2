@@ -30,7 +30,7 @@ constexpr u32 kMaxGpuLights = Lights::kMaxLights;   // nearest active dynamic li
 // Must match the `Lighting` UBO block in the world / skinned fragment shaders.
 struct LightUBO {
     float sun_dir[4];     // xyz = travel dir (downward, .y<0); direction-to-sun = -sun_dir
-    float sun_color[4];   // rgb
+    float sun_color[4];   // rgb = final sun, w = balanced transport
     float hemi_color[4];  // rgb (w = R2 correction)
     float ambient[4];     // rgb
     float sun_vp[16];     // sun light view·proj (row-major) for shadow lookup (STEP 2)
@@ -84,10 +84,10 @@ struct LightUBO {
     // Lamps that never reach the terrain: x = bitmask over lights[0..15], set for a
     // lamp standing in another sector than the ground above it (a basement / bunker
     // lamp under the village). Decided once per lamp on the CPU (vk_light.cpp).
-    float lamp_terrain[4];    // x = bitmask (exact in a float: 16 bits), yzw unused
+    float lamp_terrain[4];    // x = 16-bit mask, y = torch in mask, z = reserved (0), w = packed habitat bounds
     // Surface Field ("smart heightmap"): metre-scale ground height/slope/curvature/
     // exposure derived from the rain+ground maps (shaders/surface_field.glsl).
-    float sf_params[4];       // x = enable (r_sf), y = debug view (r_sf_debug 0..5), z = derive eps (m, r_sf_eps), w = snow amount (r_snow)
+    float sf_params[4];       // x = reserved (r_sf), y = debug view, z = derivative step (m), w = snow coverage
     // Snow footprint deformation: ring of recent foot contacts (filled from
     // Skinned_CollectFeet). Read by snow_displace.glsl (VS) to carve footprints.
     float deform_count[4];     // x = active count, y = press depth (m), z = ridge height (m), w = enable
@@ -229,8 +229,19 @@ void                  Update(u32 slot, VkCommandBuffer cmd = VK_NULL_HANDLE);
 // nfs18: the sky irradiance arriving from straight up (skyAmbientUp() of the shaders), evaluated on the CPU from
 // the SH9 coefficients this frame's Update() mirrored into the UBO. false = not available yet (no SH projection).
 bool SkyAmbientUpCPU(Fvector& out);
+// Light arriving on open level ground this frame: the sky from straight up plus the sun on the horizontal, luminance,
+// scene units (white ground returns this radiance), and how far the hour is day: 0 at night, 1 between 6:00 and 19:00.
+// light 0 = not known (no SH projection yet, or r_sky_sh 0).
+struct Daylight { float light = 0.f, day = 0.f; };
+Daylight DaylightCPU();
 bool HasWetGround();  // same wetness/simulation gate as the puddle fragment pass
 VkDescriptorSet       GetCurrentSet();         // set chosen by the last Update() this frame
+// The Lighting block alone (binding 0, vertex stage): one set per frame slot, written
+// once, so passes recorded BEFORE this frame's Update() may bind it (the grass shadow
+// casters read the actor positions). Update() runs before the submit, so the GPU
+// sees this frame's values.
+VkDescriptorSetLayout GetBlockSetLayout();
+VkDescriptorSet       GetBlockSet();
 bool                  SkinnedLampShadows();    // a lamp has a map or cookie this frame (skinned keeps WS_LAMPSH)
 // Crown ubershader variant bits for this frame (TreeSpec in vk_TreeManager.h,
 // tree_variants.glsl in the shader). Built inside Update() from the very UBO
@@ -242,6 +253,9 @@ const float*          TerrainChOff();          // per-level SSFX channel depth o
 // Identical to CurrentEnv->sun_dir except during a thunderbolt, when the engine
 // hijacks that field to point at the strike — see CEnvironment::ThunderboltFlash.
 const Fvector&        SunDirVisual();
+Fvector3              SunRadiance(const Fvector3& toSun, Fvector3 envRGB);
+// Push constants and volumetrics bypass the world light UBO.
+Fvector3 AuxiliarySunRadiance(float r, float g, float b);
 // The sky-ambient strength every forward receiver applies as L.sky_params.y.
 // Exposed because the DDGI probes have to integrate the sky at the SAME scale as
 // the term their field replaces — otherwise r_ddgi_light would be an exposure

@@ -34,6 +34,7 @@
 #include "vk_swapchain.h"
 #include "vk_env_light.h"               // VK::EnvLight::GetCurrentSet — set 1 (shadow lookup)
 #include "vk_cull.h"                    // VK::ExtractFrustumPlanes (shared with TreeManager)
+#include "vk_vram_stats.h"
 #include "vk_profiler.h"                // VK_CPU_PROBE — per-frame CPU attribution
 #include "HW_Vulkan.h"
 #include "../xrRender/DetailFormat.h"   // DO_NO_WAVING
@@ -56,7 +57,11 @@ extern int   ps_r__detail_radius;       // metres, default 100, range 70..300
 extern float ps_current_detail_density; // 0..1, default 0.6 (lower = denser)
 extern float ps_r_grass_thin;            // nfs25 r_grass_thin: full-density radius, metres (0 = off)
 extern float ps_current_detail_scale;   // r__detail_scale, 0.7..1.5 — per-item size multiplier
-extern float ps_r_sun_boost;            // r_sun_boost — global sun multiplier (see vk_env_light)
+#include "vk_grass_mesh.h"
+#include "vk_descriptors.h"
+#include "vk_barriers.h"
+namespace VK { extern u32 g_grassTransportWord; }
+extern int ps_r_grass_transport;
 extern float ps_r_grass_aref;           // r_grass_aref — grass alpha-test cutoff (lower = fatter blades)
 extern float ps_r_grass_asharp;         // r_grass_asharp — mip alpha compensation (far grass keeps coverage)
 extern int   ps_r_grass_nowave;         // r_grass_nowave — respect DO_NO_WAVING (1) or wind everything (0)
@@ -65,6 +70,9 @@ extern int ps_r_sun_grass, ps_r_spot_grass, ps_r_point_grass, ps_r_vsm, ps_r_vsm
 extern int ps_r_grass_gen;   // r_grass_gen (vk_console_min.cpp): 0 full generator (PC), 1 lean, 2 lean2, 3 tuft cache
 extern int ps_r_grass_r1;    // r_grass_r1  (vk_console_min.cpp): 0 full grass FS (PC), 1 R1 FS, 2 R1 per vertex
 extern int ps_r_grass_prepass;   // r_grass_prepass (vk_console_min.cpp): depth twin first, lit pass without depth write
+extern int ps_r_grass_debug;     // r_grass_debug (vk_console_min.cpp): lighting component views, own pipeline
+
+#include "vk_foliage_rr.h"
 
 namespace VK
 {
@@ -188,9 +196,9 @@ void CDetailManager::PrepareFrame(const VK::FrameContext& ctx)
     m_Frame.totalPositions = u32(m_Frame.slotCountX) * u32(m_Frame.slotCountZ) * m_Frame.posPerSlot;
     m_Frame.groupCount     = (m_Frame.totalPositions + 255) / 256;
 
-    // Refresh GenUBO — written every frame because slot range / camera change.
-    if (m_GenUBO && m_GenUBO->IsMapped()) {
-        DetailGenUBO* u = (DetailGenUBO*)m_GenUBO->m_Mapped;
+    // Keep a CPU snapshot until the previous dispatch is ordered before the update.
+    {
+        DetailGenUBO* u = &m_Frame.gen;
         u->hmOriginX     = m_HMOriginX;
         u->hmOriginZ     = m_HMOriginZ;
         u->hmInvScaleX   = (m_HMWorldSizeX > 0.0f) ? (1.0f / m_HMWorldSizeX) : 0.0f;
@@ -212,7 +220,6 @@ void CDetailManager::PrepareFrame(const VK::FrameContext& ctx)
         u->detailHeight  = ps_current_detail_scale;
         u->hmWidth       = m_HeightmapW;
         u->hmHeight      = m_HeightmapH;
-        m_GenUBO->Flush();
     }
 
     // Graphics push constants
@@ -252,16 +259,8 @@ void CDetailManager::PrepareFrame(const VK::FrameContext& ctx)
             m_GfxConstants.vSunColor.set(env.CurrentEnv->sun_color.x, env.CurrentEnv->sun_color.y, env.CurrentEnv->sun_color.z, 0.0f);
         }
     }
-    // Linearise before the boost, same rule and same order as the LightUBO fill in
-    // vk_env_light — grass bypasses that UBO and gets its env colours by push
-    // constant, so it needs its own conversion or the blades would stay gamma-lit
-    // while the ground under them went linear. (.w is a pad here, not colour.)
-    VK::ColorSpace::LinearizeRGB(m_GfxConstants.vSunColor);
-
-    // The same global sun boost the world receives — vk_env_light premultiplies
-    // it into the LightUBO; the grass sun colour travels via push constants.
-    m_GfxConstants.vSunColor.mul(ps_r_sun_boost);
-
+    const auto sunRGB = VK::EnvLight::AuxiliarySunRadiance(m_GfxConstants.vSunColor.x, m_GfxConstants.vSunColor.y, m_GfxConstants.vSunColor.z);
+    m_GfxConstants.vSunColor.set(sunRGB.x, sunRGB.y, sunRGB.z, 0.f);
     // SSFX flow-map wind (screenspace_wind.h). The shader builds the dir vector +
     // speed from these; drift comes from the shared Environment.wind_anim
     // accumulator. Defaults match the SSFX "10 - Wind" MCM (grass animspeed 9.5,
@@ -269,7 +268,11 @@ void CDetailManager::PrepareFrame(const VK::FrameContext& ctx)
     m_GfxConstants.wind_params.set(windDirAngle, windVel, 0.0f, 1.0f);   // .w = wind scale, overridden per detail type in the draw loop (DO_NO_WAVING → 0)
     m_GfxConstants.wsetup_grass.set(9.5f, 1.4f, 1.5f, 0.4f);
     m_GfxConstants.wind_anim.set(windAnim.x, windAnim.y, windAnim.z, 0.1f);
-    m_GfxConstants.vConsts.set(ps_r_grass_aref, ps_r_grass_asharp, 0.0f, 0.0f);   // x = grass alpha cutoff, y = mip alpha sharpen; zw spare (sun.y/floor were never read)
+    // Offline roots correspond to the full PC generator at the RT density.
+    const bool compatible = g_grassTransportWord && ps_r_grass_gen == 0 && ps_r_grass_r1 == 0 &&
+        ps_current_detail_density == .2f && ps_current_detail_scale == 1.f && ps_r_grass_thin == 0.f;
+    m_GfxConstants.vConsts.set(ps_r_grass_aref, ps_r_grass_asharp,
+        compatible ? float(ps_r_grass_transport) : 0.f, float(g_grassTransportWord));
 
     // First frame: seed prev == cur so the grass MV pass reports zero sway motion
     // (nothing to reproject against yet).
@@ -296,11 +299,12 @@ bool CDetailManager::HZBPrevUsable() const
 {
     return HZBReady() && m_HZBBuiltFrame != 0xFFFFFFFFu
         && m_HZBBuiltFrame + 1 == RV().frameIndex
+        && m_HZBDepthGeneration == Swapchain.m_DepthGeneration
         && m_HZBDepthExtent.width  == Swapchain.m_DepthExtent.width
         && m_HZBDepthExtent.height == Swapchain.m_DepthExtent.height;
 }
 
-void CDetailManager::BuildHZB(VK::FrameContext& ctx)
+void CDetailManager::EnsureHZBExtent()
 {
     if (Swapchain.m_DepthImage == VK_NULL_HANDLE) return;
 
@@ -310,8 +314,10 @@ void CDetailManager::BuildHZB(VK::FrameContext& ctx)
     // faults the GPU (DEVICE_LOST). Rebuild against the current depth extent. Rare
     // (only on a resolution change); DestroyHZB waits idle + recreates the descriptors.
     if (m_HZBImage != VK_NULL_HANDLE &&
-        (m_HZBDepthExtent.width  != Swapchain.m_DepthExtent.width ||
+        (m_HZBDepthGeneration != Swapchain.m_DepthGeneration ||
+         m_HZBDepthExtent.width  != Swapchain.m_DepthExtent.width ||
          m_HZBDepthExtent.height != Swapchain.m_DepthExtent.height)) {
+        m_HZBBuiltFrame = 0xFFFFFFFFu;
         DestroyHZB();
         CreateHZB(Swapchain.m_DepthExtent.width, Swapchain.m_DepthExtent.height);
         // The gen/caster sets' binding 6 still points at the DESTROYED old HZB view
@@ -320,7 +326,11 @@ void CDetailManager::BuildHZB(VK::FrameContext& ctx)
         // render-res depth differs from the swapchain extent CreateHZB used at init).
         UpdateGenDescriptors();
     }
+}
 
+void CDetailManager::BuildHZB(VK::FrameContext& ctx)
+{
+    if (Swapchain.m_DepthImage == VK_NULL_HANDLE) return;
     if (m_HZBPipeline == VK_NULL_HANDLE || m_HZBImage == VK_NULL_HANDLE) return;
     if (m_HZBDescSets.size() != m_HZBMipCount) return;
 
@@ -467,6 +477,7 @@ void CDetailManager::Render(VK::FrameContext& ctx)
         m_PendingCapacity = 0;
         if (newCap > m_OutputCapacity) {
             VK_DeviceWaitIdleLocked();
+            VK::Vram::Scope grassScope("Grass");
             m_VisibleSSBO->Destroy();
             m_VisibleSSBO->Create(u64(newCap) * sizeof(DetailInstance),
                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -475,6 +486,9 @@ void CDetailManager::Render(VK::FrameContext& ctx)
                                   VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
             m_OutputCapacity = newCap;
             UpdateGenDescriptors();
+            if (GrassMesh::draw)
+                for (auto set:m_GfxDescSets)
+                    if(set) DescriptorWriter(set).StorageBuffer(3,m_VisibleSSBO->GetHandle()).Flush();
             Msg("[VK Grass] output buffer GROWN to %u instances (%.1f MB), per-type section %u",
                 m_OutputCapacity, u64(m_OutputCapacity) * sizeof(DetailInstance) / (1024.0f * 1024.0f),
                 m_OutputCapacity / _max(u32(objects.size()), 1u));
@@ -487,6 +501,8 @@ void CDetailManager::Render(VK::FrameContext& ctx)
     if (m_VisibleSSBO == nullptr || m_IndirectCmdBuf == nullptr || m_AtomicCounters == nullptr) return;
 
     const VkCommandBuffer cmd = ctx.cmd;
+    const bool profileGrass = ps_r_profiler >= 2;
+    const int genZone = profileGrass ? VK::Prof::ZoneBegin(cmd, "Grass/Gen") : -1;
 
     // Frames in flight (VK_FRAMES_IN_FLIGHT = 3) share ONE set of grass GPU
     // buffers (VisibleSSBO / AtomicCounters / IndirectCmdBuf / HZB mips). The
@@ -512,7 +528,7 @@ void CDetailManager::Render(VK::FrameContext& ctx)
         // source — without it the readback raced the clear and reported ~0 usage.
         vkCmdPipelineBarrier(cmd,
             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                GrassMesh::sync() | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 1, &b, 0, nullptr, 0, nullptr);
@@ -559,7 +575,8 @@ void CDetailManager::Render(VK::FrameContext& ctx)
     // -------------------------------------------------------------------
     // nfs35 (r_grass_gen >= 1): counters reset / published by detail_counters.comp instead of fill + copy (casters
     // keep the old path). Measured 0.00 ms on the Switch -- kept with the reduced generators, never on the full one.
-    const bool nxNoXfer = nxLeanGen && !nxCaster && m_CountersPipeline != VK_NULL_HANDLE;
+    const bool nxNoXfer = !GrassMesh::draw && nxLeanGen && !nxCaster && m_CountersPipeline != VK_NULL_HANDLE;
+    vkCmdUpdateBuffer(cmd, m_GenUBO->GetHandle(), 0, sizeof(m_Frame.gen), &m_Frame.gen);
     auto countersDispatch = [&](u32 mode) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_CountersPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_GenPipelineLayout, 0, 1, &m_GenDescSet, 0, nullptr);
@@ -579,7 +596,7 @@ void CDetailManager::Render(VK::FrameContext& ctx)
         VkMemoryBarrier b{};
         b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;   // nfs35: or the counters reset
-        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &b, 0, nullptr, 0, nullptr);
@@ -694,11 +711,20 @@ void CDetailManager::Render(VK::FrameContext& ctx)
         const float lim = float(_max(ps_r__detail_radius, 1));
         const float cr  = _min(_max(55.f, ps_r_sun_grass_dist), lim);
         cpc.casterParams.set(cr * cr, float(GPU_CASTER_CAPACITY), hzbFocal, 0.f);   // focal unused here (caster pass skips HZB) — kept consistent so enabling it later can't read a zero
+        // Root jitter is < half a slot. One extra slot covers it and eye rounding.
+        // Keep the original window if smaller (the UBO bounds the full dispatch).
+        const int halfWindow = _min(cpc.slotCountX / 2, int(ceilf(cr / dm_slot_size)) + 1);
+        const int trim = cpc.slotCountX / 2 - halfWindow;
+        cpc.slotMinSX += trim;
+        cpc.slotMinSZ += trim;
+        cpc.slotCountX = cpc.slotCountZ = 2 * halfWindow + 1;
+        const u32 casterPositions = u32(cpc.slotCountX * cpc.slotCountZ) * m_Frame.posPerSlot;
+        // For a trimmed window any padding lanes land beyond the caster radius in +Z.
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_GenPipelineLayout,
                                 0, 1, &m_CasterDescSet, 0, nullptr);
         vkCmdPushConstants(cmd, m_GenPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                            0, sizeof(cpc), &cpc);
-        vkCmdDispatch(cmd, m_Frame.groupCount, 1, 1);
+        vkCmdDispatch(cmd, (casterPositions + 255u) / 256u, 1, 1);
     }
 
     // Barrier compute-write → transfer-read (atomics → indirect copy).
@@ -735,6 +761,15 @@ void CDetailManager::Render(VK::FrameContext& ctx)
                             nObj, copies.data());
     }
 
+    // Keep both sets of commands ready, even on a live change of mode.
+    if (GrassMesh::draw && nObj) {
+        VkBufferCopy copies[GPU_MAX_OBJ_TYPES];
+        u32 n=0;
+        for (u32 i=0;i<nObj;i++)
+            if (GrassMesh::groups[i]) copies[n++]={4ull*i,GrassMesh::base+i*GrassMesh::stride+4ull,4};
+        if (n) vkCmdCopyBuffer(cmd,m_AtomicCounters->GetHandle(),m_IndirectCmdBuf->GetHandle(),n,copies);
+    }
+
     // Usage / overflow diagnostics + AUTO-GROW. The host mirror holds
     // counters[0..63] = per-type used and [64..127] = per-type dropped
     // (a few frames stale — fine). A non-zero drop = grass holes; request a
@@ -747,11 +782,13 @@ void CDetailManager::Render(VK::FrameContext& ctx)
             dropped   += m_OverflowPtr[GPU_MAX_OBJ_TYPES + i];
             if (need > needSection) { needSection = need; topType = i; }
         }
-        if (dropped && m_OutputCapacity < GPU_OUTPUT_CAP_MAX) {
+        // A delayed overflow may already fit after the last resize.
+        const bool overflow = dropped && needSection > sectionSize;
+        if (overflow && m_OutputCapacity < GPU_OUTPUT_CAP_MAX) {
             const u64 want = u64(needSection) * 5u / 4u * nObj;             // demand + 25% headroom
             m_PendingCapacity = _max(m_PendingCapacity, u32(_min(want, (u64)GPU_OUTPUT_CAP_MAX)));
         }
-        if (dropped && RV().dwTimeGlobal > m_OverflowLastLog + 2000) {
+        if (overflow && RV().dwTimeGlobal > m_OverflowLastLog + 2000) {
             m_OverflowLastLog = RV().dwTimeGlobal;
             Msg("![VK Grass] section OVERFLOW: %u instances/frame dropped (top type %u needs %u, section=%u) — %s",
                 dropped, topType, needSection, sectionSize,
@@ -786,15 +823,64 @@ void CDetailManager::Render(VK::FrameContext& ctx)
         VkMemoryBarrier b{};
         b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        b.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cmd,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | GrassMesh::sync(),
             0, 1, &b, 0, nullptr, 0, nullptr);
     }
 
+    if (profileGrass) VK::Prof::ZoneEnd(cmd, genZone);
     if (m_GenOnly) { m_GenEarlyFrame = RV().frameIndex; return; }   // nfs41: early generation ends here
     RenderDraw(ctx, nObj, sectionSize);
+}
+
+bool CDetailManager::DrawDepthEarly(VK::FrameContext& ctx, VkImage normalImage, VkImageView normalView)
+{
+    if (!ps_r_grass_prepass || ps_r_grass_r1 || ps_r_grass_mesh || !m_GfxPipelineTagged) return false;
+    if (m_GenEarlyFrame != RV().frameIndex) {
+        m_GenOnly = true;
+        Render(ctx);
+        m_GenOnly = false;
+    }
+    const VkDescriptorSet envSet = VK::EnvLight::GetCurrentSet();
+    if (m_GenEarlyFrame != RV().frameIndex || !m_Frame.valid || !envSet) return false;
+
+    const VkCommandBuffer cmd = ctx.cmd;
+    const bool profileGrass = ps_r_profiler >= 2;
+    const int depthZone = profileGrass ? VK::Prof::ZoneBegin(cmd, "Grass/Depth") : -1;
+    VK::ImageBarrier(cmd, normalImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VK::RenderingBuilder(ctx.extent)
+        .Color(normalView)
+        .Depth(ctx.depthView, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE)
+        .BeginFlipped(cmd);
+    constexpr VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_GfxPipelineTagged);
+    vkCmdPushConstants(cmd, m_GfxPipelineLayout, stages | GrassMesh::stage(), 0, sizeof(m_GfxConstants), &m_GfxConstants);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_GfxPipelineLayout, 1, 1, &envSet, 0, nullptr);
+    const u32 nObj = u32(objects.size());
+    const u32 sectionSize = m_OutputCapacity / _max(nObj, 1u);
+    for (u32 i = 0; i < nObj; ++i) {
+        const VK::CDetail* obj = objects[i];
+        if (!obj || !obj->m_VertexBuffer || !obj->m_IndexBuffer) continue;
+        if (i < m_GfxDescSets.size() && m_GfxDescSets[i] != VK_NULL_HANDLE)
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_GfxPipelineLayout, 0, 1, &m_GfxDescSets[i], 0, nullptr);
+        // Same per-type wind as RenderDraw: the lit pass tests against this depth.
+        const float windScale = (ps_r_grass_nowave && (obj->m_Flags & DO_NO_WAVING)) ? 0.0f : 1.0f;
+        vkCmdPushConstants(cmd, m_GfxPipelineLayout, stages | GrassMesh::stage(),
+                           offsetof(DetailGfxPushConstants, wind_params) + 3u * sizeof(float), sizeof(float), &windScale);
+        const VkBuffer vbs[2] = { obj->m_VertexBuffer->GetHandle(), m_VisibleSSBO->GetHandle() };
+        const VkDeviceSize off[2] = { 0, u64(i) * u64(sectionSize) * sizeof(DetailInstance) };
+        vkCmdBindVertexBuffers(cmd, 0, 2, vbs, off);
+        vkCmdBindIndexBuffer(cmd, obj->m_IndexBuffer->GetHandle(), 0, VK_INDEX_TYPE_UINT16);
+        vkCmdDrawIndexedIndirect(cmd, m_IndirectCmdBuf->GetHandle(), i * sizeof(VkDrawIndexedIndirectCommand),
+                                 1, sizeof(VkDrawIndexedIndirectCommand));
+    }
+    vkCmdEndRendering(cmd);
+    VK::ImageBarrier(cmd, normalImage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (profileGrass) VK::Prof::ZoneEnd(cmd, depthZone);
+    m_DepthEarlyFrame = RV().frameIndex;
+    return true;
 }
 
 // nfs41: the draw half of Render (unchanged), callable after an early generation.
@@ -809,7 +895,8 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
     //    (The compute→vertex/indirect barrier above is our own and stays.)
     //    Shared overlay begin (depth STORE — kept for sky) — see vk_pass_context.h.
     // -------------------------------------------------------------------
-    VK::BeginOverlayRendering(cmd, ctx);
+    const VkPipeline debugPipe = ps_r_grass_debug ? DebugPipeline() : VK_NULL_HANDLE;   // before Begin: it adds a guided twin
+    const bool foliageRR = FoliageRR::Begin(cmd, ctx, m_FoliageRR);
 
     // The FS that reads the per-tuft field from the instance record instead of
     // walking the probe atlases per fragment; the per-fragment one is the fallback
@@ -820,18 +907,32 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
     const int grassR1 = ps_r_grass_r1;
     if (grassR1 >= 1 && m_GfxPipelineR1 != VK_NULL_HANDLE) gfxPipe = m_GfxPipelineR1;
     if (grassR1 >= 2 && m_GfxPipelineR1V != VK_NULL_HANDLE) gfxPipe = m_GfxPipelineR1V;
+    if (debugPipe) gfxPipe = debugPipe;
     // r_grass_prepass: lay the depth with the cheap cutout-only twin first, then
     // shade with a pipeline that tests but does not write depth. The lit FS keeps
     // its `discard`, so with depth WRITE on the hardware has to run it before the
     // depth test for every blade layer; without the write early-Z rejects the
     // hidden layers. Full grass FS only (the R1 variants stay single-pass).
     VkPipeline litNoZW = VK_NULL_HANDLE;
-    if (ps_r_grass_prepass && grassR1 == 0 && m_GfxPipelineDepth != VK_NULL_HANDLE)
+    if (ps_r_grass_prepass && grassR1 == 0 && !debugPipe && m_GfxPipelineDepth != VK_NULL_HANDLE)
         litNoZW = (gfxPipe == m_GfxPipelineInst) ? m_GfxPipelineInstNoZW : m_GfxPipelineNoZW;
     const bool prepass = (litNoZW != VK_NULL_HANDLE);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prepass ? m_GfxPipelineDepth : gfxPipe);
+    const bool mesh = GrassMesh::active() && !grassR1 && gfxPipe==m_GfxPipelineInst &&
+        (!prepass || (GrassMesh::depth && GrassMesh::noWrite));
+    static int lastMode=-1;
+    int mode=mesh ? ps_r_grass_mesh : 0;
+    if (GrassMesh::draw && lastMode!=mode) {
+        Msg("[Grass mesh] mode=%d requested=%d prepass=%d RR=%d",mode,ps_r_grass_mesh,prepass,foliageRR);
+        lastMode=mode;
+    }
+    const VkPipeline sun = !mesh && gfxPipe == m_GfxPipelineInst ? BindSunGrass(cmd, !prepass, foliageRR) : VK_NULL_HANDLE;
+    auto pick = [&](VkPipeline p) {
+        if (sun && p == (prepass ? litNoZW : gfxPipe)) return sun;
+        return FoliageRR::Pick(m_FoliageRR, p, foliageRR);
+    };
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pick(prepass ? m_GfxPipelineDepth : gfxPipe));
     vkCmdPushConstants(cmd, m_GfxPipelineLayout,
-                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | GrassMesh::stage(),
                        0, sizeof(m_GfxConstants), &m_GfxConstants);
 
     // set 1 = shared env lighting (sun_vp + sun shadow map) — updated by Pass_World.
@@ -846,8 +947,12 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
     // Per-type: bind diffuse, bind VBs, bind IB, draw indirect. Run once, or twice
     // with r_grass_prepass (depth twin, then the lit pipeline). Push constants and
     // set 1 survive the rebind: every grass pipeline shares m_GfxPipelineLayout.
-    for (int pass = 0; pass < (prepass ? 2 : 1); ++pass) {
-    if (pass == 1) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, litNoZW);
+    bool meshBound=false;
+    const int firstPass = prepass && m_DepthEarlyFrame == RV().frameIndex ? 1 : 0;   // DrawDepthEarly laid it
+    const bool profileGrass = ps_r_profiler >= 2;
+    for (int pass = firstPass; pass < (prepass ? 2 : 1); ++pass) {
+    const int drawZone = profileGrass ? VK::Prof::ZoneBegin(cmd, prepass && pass == 0 ? "Grass/Depth" : "Grass/Color") : -1;
+    bool rebind=pass!=0;
     for (u32 i = 0; i < nObj; ++i) {
         const VK::CDetail* obj = objects[i];
         if (!obj || !obj->m_VertexBuffer || !obj->m_IndexBuffer) continue;
@@ -868,10 +973,28 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
         // declares a VERTEX-only range, so VERTEX-only there is correct.)
         const float perType[2] = {grassAO * obj->GrassAOWeight(), windScale};
         vkCmdPushConstants(cmd, m_GfxPipelineLayout,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | GrassMesh::stage(),
                            offsetof(DetailGfxPushConstants, wind_params) + 2u * sizeof(float),
                            sizeof(perType), perType);
 
+        const bool useMesh=mesh && GrassMesh::groups[i]!=0;
+        if (rebind || useMesh!=meshBound) {
+            VkPipeline p=useMesh ? (prepass ? (pass ? GrassMesh::noWrite : GrassMesh::depth) : GrassMesh::color)
+                                 : (prepass ? (pass ? litNoZW : m_GfxPipelineDepth) : gfxPipe);
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pick(p));
+            if (meshBound && !useMesh)
+                vkCmdPushConstants(cmd,m_GfxPipelineLayout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT|GrassMesh::stage(),
+                    offsetof(DetailGfxPushConstants,vConsts),16,&m_GfxConstants.vConsts);
+            meshBound=useMesh;
+            rebind=false;
+        }
+        if (useMesh) {
+            const float args[2]={float(GrassMesh::first[i])*(mode==2 ? -1.f : 1.f),float(i*sectionSize)};
+            vkCmdPushConstants(cmd,m_GfxPipelineLayout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT|GrassMesh::stage(),
+                offsetof(DetailGfxPushConstants,vConsts)+8,8,args);
+            GrassMesh::draw(cmd,m_IndirectCmdBuf->GetHandle(),GrassMesh::base+i*GrassMesh::stride,1,GrassMesh::stride);
+            continue;
+        }
         VkBuffer vbs[2] = { obj->m_VertexBuffer->GetHandle(), m_VisibleSSBO->GetHandle() };
         VkDeviceSize off[2] = { 0, u64(i) * u64(sectionSize) * sizeof(DetailInstance) };
         vkCmdBindVertexBuffers(cmd, 0, 2, vbs, off);
@@ -882,9 +1005,11 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
             i * sizeof(VkDrawIndexedIndirectCommand),
             1, sizeof(VkDrawIndexedIndirectCommand));
     }
+    if (profileGrass) VK::Prof::ZoneEnd(cmd, drawZone);
     }   // pass
 
     vkCmdEndRendering(cmd);
+    m_ColorFrame = RV().frameIndex;
     // No exit transition: image stays COLOR_ATTACHMENT for Pass_Sky / UI.
 
     // Diagnostic — once.
@@ -909,7 +1034,7 @@ void CDetailManager::RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize
 void CDetailManager::RenderMotion(const VK::FrameContext& ctx, const Fmatrix& curVP, const Fmatrix& prevVP,
                                   float jitterNdcX, float jitterNdcY)
 {
-    if (!m_Frame.valid) return;                       // grass didn't draw this frame
+    if (!m_Frame.valid || m_ColorFrame != RV().frameIndex) return;
     if (ctx.cmd == VK_NULL_HANDLE) return;
     if (m_VisibleSSBO == nullptr || m_IndirectCmdBuf == nullptr) return;
 

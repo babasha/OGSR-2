@@ -106,7 +106,6 @@ static bool trajectory_check_collision(float low, float high, Fvector const& pos
         if (_abs(box_z_axis.x) > epsilon || _abs(box_z_axis.z) > epsilon)
         {
             Fvector const down = {0, -1, 0};
-            Fvector box_x_axis;
             box_x_axis.crossproduct(box_z_axis, down);
             box_y_axis.crossproduct(box_z_axis, box_x_axis);
         }
@@ -156,11 +155,16 @@ bool trajectory_intersects_geometry(float trajectory_time, Fvector const& trajec
     const Fvector gravity = Fvector().set(0.f, -ph_world->Gravity(), 0.f);
     const float epsilon = .1f;
 
+    collide_position.set(flt_max, flt_max, flt_max); // a box query does not report the point
+
     float low = 0.f;
     const float high = trajectory_time;
     for (;;)
     {
-        float time = trajectory_select_pick_time(low, high, trajectory_start, trajectory_start, gravity, epsilon);
+        float time = trajectory_select_pick_time(low, high, trajectory_start, trajectory_velocity, gravity, epsilon);
+        // a rest shorter than the search step cannot be picked on its own
+        if (high - time < .1f / trajectory_velocity.magnitude())
+            time = high;
 
         if (!trajectory_check_collision(low, time, trajectory_start, trajectory_velocity, gravity, self_object, ignored_object, collide_position, temp_rq_results, box_size,
                                         out_trajectory_picks, out_collide_tris))

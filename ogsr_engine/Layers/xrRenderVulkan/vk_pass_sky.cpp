@@ -635,7 +635,7 @@ void Pass_Sky(FrameContext& ctx)
                              0, 0, nullptr, 1, &bb, 0, nullptr);
     }
 
-    VK::BeginOverlayRendering(cmd, ctx, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+    VK::BeginOverlayRendering(cmd, ctx, VK_ATTACHMENT_STORE_OP_NONE);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_Pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,

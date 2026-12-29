@@ -2,15 +2,16 @@
 #extension GL_GOOGLE_include_directive : require
 #include "light_ubo.glsl"       // DynLight + Lighting UBO (set 1 b0) + set-1 samplers (b1..13)
 #include "world_variants.glsl"   // SPEC_POM/SNOW/WET/IBL/DEBUG variant spec constants (Inc 1)
-#include "wet_common.glsl"       // vHash/vNoise/puddlesMaskProc/rippleLayer/rainRipples
+#include "wet_common.glsl"       // vNoise/puddlesMaskProc/rippleLayer/rainRipples
 #define VSM_GRASS_DIRECT         // also pull in vsmSunShadowGrassDirect (crisp atlas at own world pos) for beam-gap recovery
 #include "vsm_sample.glsl"       // vsmSunShadow (set 1 b14) + vsmSunShadowGrassDirect (b15/16/23/24/25)
 #include "cluster_lights.glsl"   // clustered forward (set 1 b17..19, r_clustered)
 #include "shadow_common.glsl"    // spotShadowF/pointShadowF/cascTap/cascSample/sunShadow
 #include "env_common.glsl"       // gtaoVis/gtaoBentN/coloredAO/skyAmbient/rainVis
 #include "surface_field.glsl"    // SF_Concavity — real ground dips for puddle placement (r_puddle_geo)
+#define TORCH_IN_SUN_MASK
 #include "light_shade.glsl"      // shadeDynLight/dynLights/dynLightsTerrain
-#include "flow_sim_sample.glsl"  // simWater*/simFlow/groundHm/waterDebugColor/flowWaves
+#include "flow_sim_sample.glsl"  // simWater*/simFlow/groundHm/waterDebugColor
 #include "terrain_wet_material.glsl"
 #include "wetness.glsl"          // applyWetnessTerrain + applyWetnessCore
 #include "surface_field.glsl"    // SF_* (smart heightmap; r_sf_debug viz)
@@ -22,14 +23,6 @@
 
 // Sun-beam ground-deposit scaffolding (uVolume + shaftOverhead) — PARKED; see the file.
 #include "terrain_frag_beam.glsl"
-
-// EARLY_ZTEST twin of the R1 terrain (world_terrain_flat_earlyz.frag.spv, -DTERRAIN_FLAT -DEARLY_ZTEST): the depth
-// test runs BEFORE this shader, so terrain fragments the depth prepass already hid never launch. The alpha-test
-// discard alone made the draw late-Z. Only legal without depth write (the prepass laid the terrain's depth with the
-// same tessellated VS) -- the same contract as the statics *_earlyz twins (world_frag_body.glsl).
-#ifdef EARLY_ZTEST
-layout(early_fragment_tests) in;
-#endif
 
 // World pass - TERRAIN splatting fragment shader (R4 deffer_terrain_high /
 // CBlender_BmmD): albedo = 2*base*detail, detail blended by the RGBA splat mask.
@@ -132,28 +125,16 @@ void main()
         if (te == 7) { outColor = vec4(0.22, 0.24, 0.16, 1.0); return; }   // r_terra_probe 7: the splat shader skipped
         vec3 geomN = normalize(vNormal);
         vec4 base = texture(uBase, vUV, L.spot_flash.z);
-#ifndef NO_DISCARD   // nx_statab 37 (v144, world_terrain_flat_nokill.frag.spv): the R1 terrain unable to kill
         if (pc.alphaRef >= 0.0 && base.a < pc.alphaRef) discard;
-#endif
         vec3 detail = vec3(0.5);
         if (te != 10) {
             vec4 mask  = texture(uMask, terrainMaskUV(vUV, vWorldPos));
             float wsum = dot(mask, vec4(1.0));
             mask = (wsum > 1e-4) ? (mask / wsum) : vec4(1.0, 0.0, 0.0, 0.0);
-#ifdef TERRAIN_FAR
-            // v150 far terrain (world_terrain_far.frag.spv, nx_statab 47 = on ALL terrain to price it): far away the
-            // detail mips have already averaged each layer to its mean colour -- the coarsest mip IS that mean. Same
-            // address for every pixel (no detail UV interpolant, no derivatives), so the 4 fetches are cache hits.
-            detail = textureLod(uDtR, vec2(0.5), 16.0).rgb * mask.r
-                   + textureLod(uDtG, vec2(0.5), 16.0).rgb * mask.g
-                   + textureLod(uDtB, vec2(0.5), 16.0).rgb * mask.b
-                   + textureLod(uDtA, vec2(0.5), 16.0).rgb * mask.a;
-#else
             detail = texture(uDtR, vDetailUV, L.spot_flash.z).rgb * mask.r
                    + texture(uDtG, vDetailUV, L.spot_flash.z).rgb * mask.g
                    + texture(uDtB, vDetailUV, L.spot_flash.z).rgb * mask.b
                    + texture(uDtA, vDetailUV, L.spot_flash.z).rgb * mask.a;
-#endif
         }
         vec3 albedo = 2.0 * base.rgb * detail;
         vec4  lm      = vec4(0.5, 0.5, 0.5, 1.0);
@@ -170,9 +151,7 @@ void main()
         vec3 lighting = sky * (hemiOcc * L.sky_params.y)
                       + L.sun_color.rgb * (nl * sunSh)
                       + L.ambient.rgb * hemiOcc;
-#ifndef TERRAIN_FAR   // far terrain: past the flashlight's reach (Switch r_light_cap 0 leaves no other lamp)
         if (te != 8) lighting += dynLightsTerrain(vWorldPos, geomN);
-#endif
         vec3 col  = albedo * lighting;
         col = nxWetApply(col, nxWetAmount(vWorldPos, geomN, hemiOcc), vWorldPos, geomN);   // 10-10: wet in the rain
         float fog = clamp(length(vWorldPos - L.eye_pos.xyz) * L.fog_params.w + L.fog_params.x, 0.0, 1.0);

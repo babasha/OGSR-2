@@ -280,11 +280,11 @@ void IReader::r_stringZ(char* dest, size_t tgt_sz)
 
     size_t sz = 0;
 
-    while ((src[Pos] != 0) && (!eof()))
+    while (!eof() && src[Pos] != 0)
     {
         sz++;
 
-        ASSERT_FMT(sz < (tgt_sz - 1), "!![%s] Dest string less than needed for: [%s]", __FUNCTION__, src);
+        ASSERT_FMT(sz < tgt_sz, "!![%s] Destination too small", __FUNCTION__);
 
         *dest++ = src[Pos++];
     }
@@ -300,7 +300,7 @@ void IReader::r_stringZ(shared_str& dest)
     char* src = (char*)(data + Pos);
 
     size_t size = 0;
-    while ((src[size] != 0) && (!eof()))
+    while (!eof() && src[size] != 0)
     {
         size++;
         Pos++;
@@ -321,7 +321,7 @@ void IReader::r_stringZ(xr_string& dest)
     char* src = (char*)(data + Pos);
 
     size_t size = 0;
-    while ((src[size] != 0) && (!eof()))
+    while (!eof() && src[size] != 0)
     {
         size++;
         Pos++;
@@ -338,10 +338,11 @@ void IReader::r_stringZ(xr_string& dest)
 void IReader::skip_stringZ()
 {
     char* src = (char*)data;
-    while ((src[Pos] != 0) && (!eof()))
+    while (!eof() && src[Pos] != 0)
         Pos++;
 
-    Pos++;
+    if (!eof())
+        Pos++;
 };
 
 //---------------------------------------------------

@@ -35,6 +35,8 @@ layout(location = 7) in float tBakedHemi[];
 #else
 layout(location = 0) in vec2 tUV[];
 layout(location = 1) in vec2 tDetailUV[];
+layout(location=6) in vec4 tPatchShape[];
+layout(location=6) out vec4 vPatchShape;
 layout(location = 2) in vec2 tLmapUV[];
 layout(location = 3) in vec3 tWorldPos[];
 layout(location = 4) in vec3 tNormal[];
@@ -103,6 +105,7 @@ void main()
 #else
     vUV       = tUV[0]       * uvw.x + tUV[1]       * uvw.y + tUV[2]       * uvw.z;
     vDetailUV = tDetailUV[0] * uvw.x + tDetailUV[1] * uvw.y + tDetailUV[2] * uvw.z;
+    vPatchShape=tPatchShape[0]*uvw.x+tPatchShape[1]*uvw.y+tPatchShape[2]*uvw.z;
     vLmapUV   = tLmapUV[0]   * uvw.x + tLmapUV[1]   * uvw.y + tLmapUV[2]   * uvw.z;
 #endif
     vec3 wpLinear = tWorldPos[0] * uvw.x + tWorldPos[1] * uvw.y + tWorldPos[2] * uvw.z;

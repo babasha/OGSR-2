@@ -26,6 +26,7 @@
 #include "vk_ModelPool.h"
 
 #include "vk_Particles.h"
+#include "vk_light.h"
 #include "vk_pass_particles.h"           // ParticlePass::GetTextureSet / Ready
 
 #include "../../xrParticles/psystem.h"
@@ -141,6 +142,7 @@ vkCParticleEffect::vkCParticleEffect()
 
 vkCParticleEffect::~vkCParticleEffect()
 {
+    if (m_Glows) VK::Lights::SetGlow(this, {});
     // #5/#6: CPU parity — DestroyEffect removes the instance's particles with
     // the object; kill this emitter's GPU particles too, then release its
     // budget share and emission registration.
@@ -153,6 +155,30 @@ vkCParticleEffect::~vkCParticleEffect()
     ParticleManager()->DestroyEffect(m_HandleEffect);
     ParticleManager()->DestroyActionList(m_HandleActionList);
     m_HandleEffect = m_HandleActionList = -1;
+}
+
+extern int ps_r_blood;
+bool vkCParticleEffect::Blood() const
+{
+    return ps_r_blood && m_BlendMode == PBM_BLEND && m_Def && m_Def->m_TextureName.size() && strstr(m_Def->m_TextureName.c_str(), "blood");
+}
+
+bool vkCParticleEffect::LitBillboard() const
+{
+    return Blood() || (m_Solid && m_BlendMode == PBM_BLEND) || (m_Def && m_Def->m_ShaderName.size() && !_stricmp(m_Def->m_ShaderName.c_str(), "particles\\blend_lit"));
+}
+
+extern int ps_r_particles_soft;
+bool vkCParticleEffect::Soft() const
+{
+    return ps_r_particles_soft && m_BlendMode == PBM_BLEND && !m_RT_Flags.is(flRT_HUDmode) && !LitBillboard() && VK::ParticlePass::HasSoft();
+}
+
+bool vkCParticleEffect::Fog() const
+{
+    if (!m_Def || !m_Def->m_Name.size()) return false;
+    LPCSTR name = strrchr(m_Def->m_Name.c_str(), '\\');
+    return strstr(name ? name : m_Def->m_Name.c_str(), "fog") != nullptr;
 }
 
 EParticleBlendMode vkCParticleEffect::DetermineBlendMode() const
@@ -174,12 +200,24 @@ EParticleBlendMode vkCParticleEffect::DetermineBlendMode() const
     return PBM_ADD;
 }
 
+bool vkCParticleEffect::Additive() const { return (m_BlendMode == PBM_ADD || m_BlendMode == PBM_ALPHA_ADD) && m_Def->m_TextureName.size(); }
+
+void vkCParticleEffect::AskSpriteShape()
+{
+    const bool framed = m_Def->m_Flags.is(CPEDef::dfFramed);
+    m_HasSpriteShape = VK::ParticlePass::GetSpriteShape(m_Def->m_TextureName.c_str(),
+        framed ? m_Def->m_Frame.m_fTexSize.x : 1.f, framed ? m_Def->m_Frame.m_fTexSize.y : 1.f,
+        m_BlendMode == PBM_ALPHA_ADD, m_SpriteShape);
+}
+
 BOOL vkCParticleEffect::Compile(PS::CPEDef* def)
 {
+    m_HasSpriteShape = false;
     m_Def = def;
     if (!m_Def) return FALSE;
 
     m_BlendMode = DetermineBlendMode();
+    if (Additive()) AskSpriteShape();   // early: the picture is read before the first particle is born
 
     IReader F(m_Def->m_Actions.pointer(), m_Def->m_Actions.size());
     ParticleManager()->LoadActions(m_HandleActionList, F, m_Def->m_copFormat);
@@ -208,6 +246,7 @@ void vkCParticleEffect::Stop(BOOL bDefferedStop)
     else
     {
         m_RT_Flags.set(flRT_Playing, FALSE);
+        if (m_Glows) VK::Lights::SetGlow(this, {});
         // CPU parity: a hard stop wipes the particles instantly (PAPI
         // p_count = 0) — kill this emitter's GPU particles too, and free the
         // per-instance spawn slots so a restart can ignite immediately.
@@ -323,7 +362,7 @@ void vkCParticleEffect::OnFrame(u32 frame_dt)
             if (m_Def->m_Flags.is(CPEDef::dfFramed | CPEDef::dfAnimated))
                 m_Def->ExecuteAnimate(particles, p_cnt, fDT_STEP);
             if (m_Def->m_Flags.is(CPEDef::dfCollision))
-                m_Def->ExecuteCollision(particles, p_cnt, fDT_STEP, nullptr);
+                m_Def->ExecuteCollision(particles, p_cnt, fDT_STEP, m_HandleEffect);
 
             if (p_cnt)
             {
@@ -339,6 +378,35 @@ void vkCParticleEffect::OnFrame(u32 frame_dt)
                 }
                 vis.box.grow(p_size);
                 vis.box.getsphere(vis.sphere.P, vis.sphere.R);
+            }
+            if (Additive() && !m_HasSpriteShape) AskSpriteShape();
+            if (Additive() && m_HasSpriteShape)
+            {
+                VK::Lights::Glow glow;
+                glow.burns = m_Def->m_Flags.is(CPEDef::dfFramed) && m_Def->m_Flags.is(CPEDef::dfAnimated);
+                const auto& shape = m_SpriteShape;
+                Fvector square{};
+                for (u32 i = 0; i < p_cnt; i++)
+                {
+                    const Particle& m = particles[i];
+                    const float w = shape.light * _abs(m.size.x * m.size.y) * m.colorA *
+                        (0.2126f * m.colorR + 0.7152f * m.colorG + 0.0722f * m.colorB);
+                    Fvector p{ m.pos.x, m.pos.y, m.pos.z };
+                    if (m_RT_Flags.is(flRT_XFORM)) m_XFORM.transform_tiny(p);
+                    p.y += shape.mean[1] * m.size.y * _cos(m.rot.x);   // the sprite stands facing the camera
+                    const float wide = shape.var[0] * m.size.x * m.size.x, tall = shape.var[1] * m.size.y * m.size.y;
+                    const float r2[3] = { wide, tall, wide };
+                    glow.weight += w;
+                    glow.mean.mad(p, w);
+                    for (int k = 0; k < 3; ++k) square[k] += w * (p[k] * p[k] + r2[k]);
+                }
+                if (glow.weight > 0.f)
+                {
+                    glow.mean.div(glow.weight);
+                    for (int k = 0; k < 3; ++k) glow.var[k] = _max(0.f, square[k] / glow.weight - glow.mean[k] * glow.mean[k]);
+                }
+                VK::Lights::SetGlow(this, glow);
+                m_Glows = true;
             }
             if (m_RT_Flags.is(flRT_DefferedStop) && (0 == p_cnt))
             {
@@ -385,6 +453,7 @@ VkDescriptorSet vkCParticleEffect::ResolveTextureSet()
         if (m_Def && m_Def->m_TextureName.size())
             m_TextureSet = VK::ParticlePass::GetTextureSetAsync(m_Def->m_TextureName.c_str(), &pending);
         m_TextureResolved = !pending;
+        m_Solid = m_TextureResolved && m_BlendMode == PBM_BLEND && m_TextureSet && VK::ParticlePass::SolidSprite(m_Def->m_TextureName.c_str(), &m_Burns);
     }
     return m_TextureSet;
 }
@@ -398,6 +467,7 @@ bool vkCParticleEffect::GpuClaimed()
 {
     if (!VK::GPUParticles::Enabled())               return false;
     if (m_GpuNoRoute)                               return false;   // group child-spawner → CPU sim required
+    if (m_Def && m_Def->m_Flags.is(CPEDef::dfCollision | CPEDef::dfCollisionDel)) return false;   // dies on a wall: no walls on the GPU
     if (m_BlendMode != PBM_BLEND && m_BlendMode != PBM_ADD && m_BlendMode != PBM_ALPHA_ADD)
         return false;
     if (m_GpuProgram == -2) {
@@ -457,6 +527,7 @@ u32 vkCParticleEffect::BuildVertices(FVF::LIT* dst, u32 maxVerts)
     // sin/cos. R4 uses exactly 0xFFFFFFFF here ("some particles won't play"
     // otherwise — see ParticleRenderStream).
     float angle = float(0xFFFFFFFF);
+    const bool soft = Soft();
 
     for (u32 i = 0; i < p_cnt; i++)
     {
@@ -487,6 +558,12 @@ u32 vkCParticleEffect::BuildVertices(FVF::LIT* dst, u32 maxVerts)
             speed_calculated = true;
             r_x += speed * m_Def->m_VelocityScale.x;
             r_y += speed * m_Def->m_VelocityScale.y;
+        }
+
+        if (soft)   // the radius rides in uv.x; a leaf or a fly is smaller than 10 cm and stays as it is
+        {
+            const int steps = clampr(iFloor((_min(_abs(r_x), _abs(r_y)) - 0.1f) * 50.f), 0, 500);
+            if (steps) { lt.x += 0.5f + 2.f * steps; rb.x += 0.5f + 2.f * steps; }
         }
 
         // Particle colours come from the effect definition (PASource colour domain +

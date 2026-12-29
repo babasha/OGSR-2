@@ -133,12 +133,11 @@ void CObjectList::Update(bool bForce)
     {
         ZoneScoped;
 
-        xr_vector<CObject*> primary_crows;
-
-        {
-            primary_crows.insert(primary_crows.end(), m_crows.cbegin(), m_crows.cend());
-            m_crows.clear();
-        }
+        // Keep the snapshot local across callbacks, including nested updates.
+        static thread_local Objects spare;
+        Objects primary_crows;
+        primary_crows.swap(m_crows);
+        m_crows.swap(spare);
 
         Device.Statistic->UpdateClient.Begin();
         // Фаза главного потока в циклах (cpu_budget 2), вложена в PH_FRAMEMOVE.
@@ -152,6 +151,8 @@ void CObjectList::Update(bool bForce)
         {
             SingleUpdate(obj_dup);
         }
+        primary_crows.clear();
+        primary_crows.swap(spare);
 
         Device.Statistic->UpdateClient.End();
     }

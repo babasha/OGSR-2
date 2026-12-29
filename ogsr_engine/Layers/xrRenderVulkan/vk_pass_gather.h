@@ -77,7 +77,9 @@ namespace VK { namespace GatherPass {
 
 // Pipelines + sets. Not fatal on failure: the gather simply stays off and the
 // probe lookup keeps feeding the ambient exactly as before.
+// False while the pipelines are still being built in the background.
 bool Init();
+bool Building();
 void Destroy();
 
 // r_gather is on (the cvar alone — used to decide whether to build resources).
@@ -92,6 +94,8 @@ bool WantsPrevColor();
 // probe volume is live. The gather has no meaning without the volume: the field
 // IS its radiance cache.
 bool Enabled();
+bool SampleLamps();
+u32 LampDivisor();
 
 // (Re)create the gather-resolution targets. Pass_World calls this BEFORE
 // EnvLight::Update, so the view bound at the receivers' binding is the one this
@@ -99,11 +103,9 @@ bool Enabled();
 bool EnsureTargets(VkExtent2D sceneExtent);
 
 // Trace + resolve. Records COMPUTE dispatches, so it must be called outside any
-// rendering scope, with the scene depth in SHADER_READ_ONLY. `pt` must be the
-// terms derived from `viewProj`, and `viewProj` must be the matrix that rendered
-// that depth — the pass keeps it to reproject NEXT frame's hits into THIS frame's
-// screen (the radiance cache), so a mismatched matrix would silently offset every
-// cache lookup by whatever the two matrices disagree about, jitter included.
+// rendering scope, with the scene depth in SHADER_READ_ONLY. Supply the
+// unjittered camera basis for reconstruction and the raster matrix for
+// reprojection into this frame's colour and depth on the next frame.
 void Execute(VkCommandBuffer cmd, VkExtent2D sceneExtent, VkImageView depthView,
              VkImageView normalView, const ProjTerms& pt, const Fmatrix& viewProj);
 
@@ -125,6 +127,7 @@ void DrawDebug(FrameContext& ctx);
 // storage image, sampled by the forward receivers — a per-frame layout round
 // trip would buy nothing, same rule as the DDGI atlases).
 VkImageView ResultView();
+VkExtent2D  Extent();
 // The resolved 2-BAND SH that goes with it (binding 38 in the env set): three
 // tiles stacked vertically, R/G/B channel, each texel xyz = that channel's L1
 // deviation vector. VK_NULL_HANDLE unless r_gather_sh produced one this frame —

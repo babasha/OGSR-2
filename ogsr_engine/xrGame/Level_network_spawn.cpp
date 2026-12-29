@@ -867,6 +867,10 @@ void spawn_prefetch_tick()
     for (const auto& kv : sim.graph().level().objects())
     {
         CSE_ALifeDynamicObject* so = kv.second;
+        // Online visuals still seed requested regardless of distance.
+        const float d2 = so->m_bOnline ? 0.f : so->o_Position.distance_to_sqr(actor->o_Position);
+        if (!so->m_bOnline && d2 >= r2)
+            continue;
         LPCSTR vis = prefetch_visual_of(so);
         if (!vis || !vis[0])
             continue;
@@ -877,9 +881,6 @@ void spawn_prefetch_tick()
             w.requested.insert(name_key(name));   // online => its model is in the pool already
             continue;
         }
-        const float d2 = so->o_Position.distance_to_sqr(actor->o_Position);
-        if (d2 >= r2)
-            continue;
         if (!w.requested.count(name_key(name)))
             want.emplace_back(d2, vis);
         // Inventory items are not in the level registry at all (graph().attach
@@ -999,22 +1000,31 @@ void npc_prewarm_level()
     };
     // 09-10 on the move (walk_v275): what spawns ownerless at runtime -- not queued for the second thread like a
     // creature -- read its model on the main thread: an anomaly's artefact 25 ms, an NPC's thrown grenade 11 ms.
+    // Objects.Create loads the section visual before net_Spawn sees the saved one.
+    auto add_item = [&](CSE_ALifeDynamicObject* item) {
+        prewarm_add(want, prefetch_visual_of(item), false);
+        add_section(item->s_name);
+    };
     u32 creatures = 0, loose = 0, extra = 0;
     for (const auto& kv : sim.graph().level().objects())
     {
         CSE_ALifeDynamicObject* so = kv.second;
         CSE_ALifeCreatureAbstract* cr = smart_cast<CSE_ALifeCreatureAbstract*>(so);
-        if (!cr)
+        if (!cr || !cr->g_Alive())
         {
+            // Attached items leave the level registry. Include boxes and corpses too.
+            for (const ALife::_OBJECT_ID id : so->children)
+                if (auto* item = ai().alife().objects().object(id, true); item && smart_cast<CSE_ALifeInventoryItem*>(item))
+                    add_item(item);
             // an item lying on the level comes online straight on the main thread
             if (so->ID_Parent == 0xffff && smart_cast<CSE_ALifeInventoryItem*>(so))
             {
-                prewarm_add(want, prefetch_visual_of(so), false);
+                add_item(so);
                 ++loose;
             }
             continue;
         }
-        if (!cr->g_Alive() || smart_cast<CSE_ALifeCreatureActor*>(so))
+        if (smart_cast<CSE_ALifeCreatureActor*>(so))
             continue;
         ++creatures;
         prewarm_add(want, prefetch_visual_of(so), smart_cast<CSE_ALifeHumanStalker*>(so) != nullptr);
@@ -1022,7 +1032,7 @@ void npc_prewarm_level()
         for (const ALife::_OBJECT_ID child_id : so->children)
             if (CSE_ALifeDynamicObject* child = ai().alife().objects().object(child_id, true))
             {
-                prewarm_add(want, prefetch_visual_of(child), false);
+                add_item(child);
                 // the mod's grenade throw (xrs_grenade.script) spawns "<grenade>_fake" in flight and "<grenade>_test"
                 // for its aim check -- sections of their own, with a model of their own
                 for (const char* suffix : {"_fake", "_test"})

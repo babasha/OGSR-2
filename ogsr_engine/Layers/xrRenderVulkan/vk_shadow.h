@@ -131,19 +131,20 @@ void           SetSpotVP(const Fmatrix& vp);
 // shadow pass each frame so the receivers' UBO matches the raster): 1 = the whole tile.
 float          SpotTileScale();
 void           SetSpotTileScale(float s);
-Fmatrix        ComputeSpotVPFor(const Fvector& pos, const Fvector& dir, float range, float cone);
+float          SpotMapFov(float cone, bool pattern);   // full angle of a spot map; pattern = the lamp shines through a cookie
+Fmatrix        ComputeSpotVPFor(const Fvector& pos, const Fvector& dir, float range, float fov);
 void           SetSpotTileVP(u32 tile, const Fmatrix& vp);
 const Fmatrix& GetSpotTileVP(u32 tile);
 
 // Point POOL: D32 cube ARRAY (kMaxShadowPoints cubes, 6 faces each, 90° persp).
 // Face order = Vulkan cube layers (+X,-X,+Y,-Y,+Z,-Z), D3D orientation.
-constexpr float kPointNear = 0.1f;
+constexpr float kPointNear = 0.01f;
 VkImage        GetPointImage();
 VkImageView    GetPointCubeView();                    // CUBE_ARRAY view (sampling)
 VkImageView    GetPointFaceView(u32 cube, u32 face);  // 2D layer view (rendering)
 VkImage        GetPointStaticImage();                 // cached statics-only cube array (copy SRC)
 VkImageView    GetPointStaticFaceView(u32 cube, u32 face);
 u32            PointSize();                            // 512
-Fmatrix        ComputePointFaceVP(const Fvector& pos, float range, u32 face);
+Fmatrix        ComputePointFaceVP(const Fvector& pos, float range, u32 face, float zNear = kPointNear);
 
 }}  // namespace VK::ShadowMap

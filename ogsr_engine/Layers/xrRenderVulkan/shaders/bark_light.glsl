@@ -1,11 +1,10 @@
 // WindClassOf marks bark and cut stumps as 1. These meshes have no
 // shading normals. Recover the visible plane and perturb it only with
 // local texture differences, keeping painted colour out of large slopes.
-void barkResponse(vec3 wp, vec2 uv, vec3 rgb, out float direct, out float cavity)
+void barkResponse(vec3 wp, vec2 uv, vec3 rgb, vec3 dx, vec3 dy, vec2 ux, vec2 uy,
+                  out vec3 n, out float direct, out float cavity)
 {
-    vec3 dx = dFdx(wp), dy = dFdy(wp);
-    vec2 ux = dFdx(uv), uy = dFdy(uv);
-    vec3 n = cross(dx,dy);
+    n = cross(dx,dy);
     n *= inversesqrt(max(dot(n,n), 1e-22));
     float side = dot(n, L.eye_pos.xyz-wp) < 0.0 ? -1.0 : 1.0;
     n *= side;

@@ -75,7 +75,7 @@
 // So: pass ddgi.params.w when the hemisphere was NOT integrated (the probe rays),
 // and params.w * (1 - skyvis_bounce) when it was (the cache). Same "replace, do not
 // add" rule ddgi_receiver.glsl applies to the sky and r_gi_flat to the flat fill.
-vec3 giShadeSurface(RTHit h, vec3 V, vec3 skyIrr, float fieldBounce, float roof)
+vec3 giShadeSurface(RTHit h, vec3 V, vec3 skyIrr, float fieldBounce, float roof, out vec3 reflectedSun)
 {
     // The ray range is the BLAS bubble's, not the light's: past its boundary a
     // shadow ray that hits nothing means "nothing built", not "nothing there".
@@ -86,12 +86,28 @@ vec3 giShadeSurface(RTHit h, vec3 V, vec3 skyIrr, float fieldBounce, float roof)
     float sun = rtDirectSun(h, ddgi.sunDir.xyz, tmax);
     float day = smoothstep(WINDOW_SUN_LOW, WINDOW_SUN_HIGH,
                            dot(ddgi.sunColor.rgb, vec3(0.2126, 0.7152, 0.0722)));
-    if (sun > 0.0 && day > 0.0)
+    if (!giBalanced && sun > 0.0 && day > 0.0)
         sun *= 1.0 + WINDOW_SUN_EXTRA * day * rtWindowRoof(h.pos, h.nrm, roof);
+    reflectedSun = h.albedo * (ddgi.sunColor.rgb * sun);
     vec3 radiance = h.albedo * (ddgi.sunColor.rgb * sun + skyIrr);
 
-    if (ddgi.casc.z > 0)
-        radiance += h.albedo * rtShadeLights(h.pos, h.nrm, ddgi.casc.z, tmax, roof);
+    if (ddgi.casc.z > 0) {
+        // Use the hit, never the ray origin. Outside all resident pages the
+        // original flat list still covers hits in the outer dense cascade.
+        int page = -1;
+        if (ddgi.prevBase[2].w != 0) {
+            for (int c = 0; c < ddgi.casc.x - 1; ++c) {
+                if (!ddgiPaged(c)) continue;
+                ivec3 cell = ivec3(floor(h.pos / ddgiSpacing(c) + 0.5));
+                int id = ddgiBrickIndex(ddgiAbsToSlot(cell), c);
+                if (all(equal(ddgi.bricks[id].xyz, cell & ~3))) {
+                    page = id;
+                    break;
+                }
+            }
+        }
+        radiance += h.albedo * rtShadeLights(h.pos, h.nrm, ddgi.casc.z, tmax, roof, page);
+    }
 
     // Converges: each re-bounce is multiplied by an albedo below 1, so the series
     // sums to 1/(1-albedo), and the caller's clamp catches whatever is left.

@@ -429,6 +429,10 @@ int ZoneBegin(VkCommandBuffer cmd, const char* name)
     const int statI = InternZone(name);                                // stats index = by name
     if (statI < 0) { CmdBeginLabel(cmd, name); return -1; }            // table full: label only, never aliased onto another zone
     const u32 stat = (u32)statI;
+    // A pass may repeat its registry label. Keep the outer query and depth.
+    static u8 openStat[kMaxZones];
+    if (s_zoneDepth && openStat[s_zoneDepth - 1] == stat) { CmdBeginLabel(cmd, name); return -1; }
+    openStat[s_zoneDepth] = (u8)stat;
     s_slotMap[s_curSlot][q] = (u8)stat;
     s_zone[stat].depth = s_zoneDepth++;   // 0 = top-level pass; nested children are excluded from gpu_total
     s_cpuStart[q] = CPU::QPC();

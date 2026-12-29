@@ -1,0 +1,171 @@
+; Vulkan renderer quality preset - RT High (DLAA, RR F)
+; The whole VDDGI chain as it was measured (docs/VDDGI-rt-preset.md).
+; Everything above the "RT" block is EXTREME unchanged; keep the two in step.
+
+r_render_scale 1.
+r_aa_mode dlaa
+r_dlss_preset 11
+r_dlss_sharp 0.25
+
+; *** SHADOWS. Was sixteen lines here; it is one now, and the one also
+; reaches the entries the sixteen never did - r_vsm_tree_wind(_dist) (the
+; radius inside which a crown is re-rasterised every frame instead of being
+; read from the static cache: VSM/DynTrees was 4.20 of 8.57 ms on a 780M),
+; r_vsm_cadence, r_vsm_base and the r_vsm_throttle budget.
+; One authority on purpose: the shadow row of the options screen DERIVES
+; which tier is on from these values, so a preset that set half of them by
+; hand would leave that row reading "Custom" right after a fresh pick.
+r_shadows Ultra
+r_sun_grass_dist 60.
+r_sun_rays 1
+
+r_ssao 1
+r2_ssao st_opt_high
+r_ssao_strength 2.
+r_ssao_temporal 0.85
+r_ssil 1
+r_ssil_strength 0.8
+r_spec_occ 1.
+r_ibl 1
+r_sky_sh 1
+
+; *** GI CHAIN. No preset ever touched it - and on a GPU with no ray-tracing
+; headroom it is the single most expensive line in the file. Measured on a
+; Radeon 780M (pripyat_full, 2560x1600): Gather 6.62 + DDGI 2.21 + WRC 0.46
+; = 9.3 ms out of a 75 ms frame, and the presets could not reach any of it.
+; Why the line was missing: r_ddgi / r_gather / r_wrc are NoSave cvars, so
+; they never appear in a saved config and nobody thought to put them here.
+; The r_gi COMMAND gets around that - cfg_load runs it like any console line.
+; off = tear the producers down | 1 probes | 2 + final gather | 3 + world cache
+r_gi 3
+; Directional final gather. Compare with r_gather_sh_k 0 / 1.
+r_gather_sh 1
+r_rtao 1
+
+; Draw distance. far_plane_render = the weather far_plane (~400 m) TIMES this.
+; The 8.0 default was measured free on a 4070-class laptop; on a weak GPU in
+; forest it is the VSM caster set, the cull walk and the HZB, and it is not.
+rs_vis_distance 8.
+
+
+r_vol 1
+r_vol_ta 1
+r_vol_upsample 1
+r_vol_mist 0.3
+r_vol_smoke 1.
+r_vol_smoke_shadow 1.
+r_clouds 1
+r_clouds_steps 96
+r_rain 1
+
+r_tree_dist 800.
+r_tree_hzb 1
+r_tree_shade_dist 300.
+r__detail_density 0.2
+r__detail_radius 200
+r__detail_scale 1.
+r_grass_aref 0.22
+r_wind_tree_bend 0.18
+r_hzb_cull 1
+r_vrs 0
+
+r_pom 1
+r_pom_steps 48.
+r_pom_terrain 1
+r_bump 1.
+r_terrain_detail_dist 300.
+r_wet_dist 350.
+r_wet_refl 0.8
+r_puddle_level 0.6
+r_snow_deform 1
+
+r_wtr 1
+r_wtr_tess 64.
+r_wtr_refl 1.5
+r_wtr_caustic 0.9
+r_wtr_sim 1
+
+r_dither 1.
+r_txstream 1
+r_gpu_particles 0
+
+; Skeleton LOD windows (class B, measured: sonnet-switch REPORT.md). Background-built windows for every non-HUD skinned leaf
+; (bodies 50/25/12 % at 1x/2x/4x r_skin_lod_bg metres, weapons 5 windows from r_skin_lod_wpn metres). Read at model load.
+; Switch uses 6 / 0.5 for a 540p frame; 15 / 1.25 is the same angular distance at ~1350p. 0 = the OGF's own sliding windows.
+r_skin_lod_bg 15.
+r_skin_lod_wpn 1.25
+
+; *** RT. The settings every VDDGI measurement ran with: the GP06 first
+; bounce, the gi09 door route, the light-response sequences and the energy
+; checks. Only the test controls are left out (fixed exposure, stopped time,
+; forced weather, debug views, lamps off for isolation).
+; Linear colour: the sun and exposure below are calibrated for it. It is
+; latched per process, so the first pick asks for a restart.
+r_linear_color 1
+r_gi 3
+; Daylight transport: openings change only where rays are aimed.
+r_gi_balance 1
+; Surface relief in indirect light: half the error against path tracing of no
+; relief at all, about +0.5 ms. See docs/VDDGI-relief.md.
+r_gather_sh 1
+r_gather_scale 2
+r_gather_foliage 1
+r_gather_atest 0
+r_gather_portals 0
+r_gather_near_sun 0.5
+; No firefly clip in the resolve: it took 8-11% off leaves and bushes against
+; path tracing and 1.5-2.7% off the median view (14 Dec 2026). The spatial and
+; temporal filters stay. See docs/VDDGI-rt-preset.md.
+r_gather_ffreject 0
+; Start the Gather ray 1 cm (plus 0.5% of distance) towards the camera: without
+; it dark rooms got dashed white lines along skirtings and door frames.
+r_gather_origin 0.01
+; A ray that runs out of its 24 m reach goes on to 256 m before it counts as sky.
+r_gi_escape 256
+; Lamps light by one traced ray per pixel, without shadow maps (MegaLights).
+r_sample_lamps 2
+; Probe field: virtual cascades, event-driven updates, adaptive density near
+; walls and openings, guided rays, lamps in probe rays.
+r_ddgi_sched 3
+r_ddgi_virtual 2
+r_ddgi_events 2
+r_ddgi_adaptive 3
+r_ddgi_adaptive_rays 0
+r_ddgi_dark_stability 1
+r_ddgi_guiding 3
+r_ddgi_budget 1024
+r_ddgi_lights 256
+; World radiance cache: 6.25 cm base cells, 2M slots, sky through openings.
+; 12.5 cm cells lit the Bar stairwell 2-30x above path tracing (14 Dec 2026),
+; at the same cost. See docs/VDDGI-rt-preset.md.
+r_wrc_cells 21
+r_wrc_cell 0.0625
+r_wrc_lod 0.02
+r_wrc_skyvis_len 24
+r_wrc_window 3
+r_wrc_window_focus 2
+r_wrc_bounce 1
+r_rtao 1
+; The GI rays already see static geometry, so AO on top of them darkened corners
+; by 15-22% against path tracing (15 Dec 2026). At 0 only NPCs, doors and props,
+; which the rays miss, still shade it. See docs/VDDGI-rt-preset.md.
+r_ao_gi 0
+r_ssil 1
+; Light balance (docs/VDDGI-balance.md): the old 2.65x window boost is gone,
+; the sun carries it scene-wide; r_expo 2 offsets the linear-mode scale.
+r_expo 2
+; Let the eye adapt further under a roof. Path-traced rooms are 20-40x darker
+; than the view outside, and the stock ceiling (1.2) stopped the exposure at 2.64
+; where they needed several times more. Light is untouched, the street is the same.
+r_expo_indoor_max 3
+; A roof counts at any height: at the stock 6 m a tall hall was metered as a street.
+r_hd_indirect 3
+r_expo_indoor_dist 30
+r_vsm_soft_angle 0.265
+; Ray Reconstruction on DLAA, as measured. Hardware without it drops DLSS.
+r_aa_mode dlaa
+r_dlss 1
+r_dlss_quality 0
+r_dlss_fg 0
+r_dlss_rr 2
+r_dlss_rr_preset 6

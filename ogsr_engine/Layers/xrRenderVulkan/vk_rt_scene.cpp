@@ -9,6 +9,13 @@
 #include "stdafx.h"
 #include "vk_render_view.h"
 #include "vk_rt_scene.h"
+#include "vk_hd_decor.h"
+#include "vk_instance_gpu.h"
+#include "vk_hd_mask.h"
+#include <DirectXPackedVector.h>
+#include <map>
+extern int ps_r_hd_force_cform;
+extern int ps_r_hd_rt_instances;
 #include "vk_rt_world.h"        // the OTHER source of RT triangles: the render geometry
 #include "vk_cluster_stream.h"  // ClusterStream::ResidencyGen - the world can page in AFTER we bake it
 #include "vk_pass_gather.h"     // GatherPass::Wanted — the final gather traces this same bubble
@@ -64,7 +71,10 @@ struct Slot {
     CVulkanBuffer blasBuf;   // opaque BLAS backing store
     CVulkanBuffer blasBufAT; // cutout BLAS backing store (leaf cards, fences, grates)
     CVulkanBuffer tlasBuf;   // TLAS backing store
-    CVulkanBuffer instBuf;   // up to two VkAccelerationStructureInstanceKHR
+    CVulkanBuffer instBuf;
+    xr_vector<VkAccelerationStructureInstanceKHR> local;
+    u32 localTris=0;
+    u32 hiddenGroups=0;
     CVulkanBuffer scratch;   // build scratch (two regions — see the build)
     VkAccelerationStructureKHR blas   = VK_NULL_HANDLE;
     VkAccelerationStructureKHR blasAT = VK_NULL_HANDLE;
@@ -85,7 +95,7 @@ struct Slot {
 constexpr u8 kSrcCform  = 0;
 constexpr u8 kSrcRender = 1;
 Slot s_slot[2];
-u32  s_cur   = ~0u;          // slot currently traced (~0 = nothing built yet)
+std::atomic<u32> s_cur{~0u}; // PreSkin may query readiness during publication.
 u32  s_gen   = 0;
 u64  s_frame = ~0ull;        // "no frame seen yet" — RV().frameIndex starts at 0
 
@@ -163,25 +173,103 @@ void CollectJob(Fvector center, float half, u32 maxTris, bool filter)
     const size_t cap = size_t(maxTris) * 3;
     s_soup.reserve(_min(n * 3, cap));
     s_soupMat.reserve(_min(n, cap / 3) * 4);
+    using namespace HDDecor::Mask;
+    auto emit = [](const Tri& face, u32 material) {
+        for(auto& p:face) s_soup.push_back(Fvector().set(p[0],p[1],p[2]));
+        s_soupMat.insert(s_soupMat.end(),{material,0u,0u,0u});
+    };
+    struct ActiveRegion
+    {
+        const Region* region;
+        Fbox bounds;
+        size_t first;
+        std::vector<std::pair<Tri,u32>> donors;
+    };
+    std::vector<ActiveRegion> active;
+    size_t inserted=0, changed=0;
+    Fbox query;
+    query.set(center,center);
+    query.grow(half);
+    for (const auto& region : Regions())
+    {
+        Fbox bounds;
+        bounds.invalidate();
+        for(const auto& tri:region.original)
+            for(auto& p:tri) bounds.modify(Fvector().set(p[0],p[1],p[2]));
+        bounds.grow(.003f);
+        if(!bounds.intersect(query) || s_soup.size()+3*region.replacement.size()>cap) continue;
+        active.push_back({&region,bounds,s_soupMat.size(),{}});
+        for(auto& tri:region.replacement) emit(tri,0);
+        inserted+=region.replacement.size();
+    }
+    std::vector<Tri> pieces, next;
     CDB::RESULT* it = xrc.r_begin();
     for (size_t i = 0; i < n && s_soup.size() < cap; ++i, ++it) {
-        // Collision-only geometry (invisible walls, blockers) is flagged not to
-        // cast shadows; it must not cast ambient occlusion either.
         if (filter && it->suppress_shadows) { ++s_jobDropped; continue; }
-        s_soup.push_back(it->verts[0]);
-        s_soup.push_back(it->verts[1]);
-        s_soup.push_back(it->verts[2]);
-        // The other half of the same bitfield: the game material this face is made
-        // of. Free here (the triangle is already in a register), and it is the only
-        // thing in the collision model that says anything about how a surface looks.
-        // Four uints per triangle so the attribute block has ONE layout for both
-        // sources (rt_shade.glsl); collision geometry has no texcoords to put in
-        // the other three.
-        s_soupMat.push_back(it->material);
-        s_soupMat.push_back(0);
-        s_soupMat.push_back(0);
-        s_soupMat.push_back(0);
+        Tri face{};
+        for(unsigned k=0;k<3;++k) face[k]={it->verts[k].x,it->verts[k].y,it->verts[k].z};
+        if(active.empty()){emit(face,it->material);continue;}
+        pieces.assign(1,face);
+        Fbox box;
+        box.invalidate();
+        for(auto& p:face) box.modify(Fvector().set(p[0],p[1],p[2]));
+        for(auto& entry:active)
+        {
+            if (!entry.bounds.intersect(box)) continue;
+            bool hit=false;
+            for(auto& tri:entry.region->original)
+            {
+                bool separate=false;
+                for(unsigned k=0;k<3;++k)
+                {
+                    auto [lo,hi]=std::minmax({face[0][k],face[1][k],face[2][k]});
+                    auto [a,b]=std::minmax({tri[0][k],tri[1][k],tri[2][k]});
+                    separate |= hi < a-.003f || b < lo-.003f;
+                }
+                if(separate) continue;
+                next.clear();
+                for(auto& piece:pieces) Subtract(piece,tri,next);
+                hit |= next != pieces;
+                pieces.swap(next);
+            }
+            if (hit) entry.donors.emplace_back(face,u32(it->material));
+        }
+        if(pieces.size()!=1 || pieces[0]!=face) ++changed;
+        for(auto& piece:pieces)
+            if(s_soup.size()<cap) emit(piece,it->material);
     }
+    // CFORM has one material per primitive. Project the replacement
+    // centroid onto the nearest clipped donor, including recessed faces.
+    size_t mapped=0;
+    for (auto& entry:active)
+    {
+        size_t cursor=entry.first;
+        for (const auto& f:entry.region->replacement)
+        {
+            HDDecor::Vec3 c{};
+            for(auto& p:f) for(int k=0;k<3;++k) c[k]+=p[k]/3.f;
+            float best=FLT_MAX;
+            for (auto& [face,mat]:entry.donors)
+            {
+                const auto n=Normal(face);
+                const float nn=Dot(n,n);
+                if (nn<1.e-16f) continue;
+                const float h=Dot(n,Sub(c,face[0]));
+                float d=h*h/nn;
+                for(int j=0;j<3;++j)
+                {
+                    const auto edge=Sub(face[(j+1)%3],face[j]);
+                    const auto axis=Cross(n,edge);
+                    const float side=Dot(axis,Sub(c,face[j]));
+                    if(side<0) d+=side*side/Dot(axis,axis);
+                }
+                if(d<best){best=d; s_soupMat[cursor]=mat;}
+            }
+            if(best<FLT_MAX) ++mapped;
+            cursor+=4;
+        }
+    }
+    if(inserted) Msg("[hddecor] RT CFORM copy regions=%u input_changed=%u inserted=%u mapped=%u",u32(active.size()),u32(changed),u32(inserted),u32(mapped));
 
     s_jobMs = float(CPU::GetCLK() - t0) * VK::ClkToMs();
     s_state.store(ST_COLLECTED, std::memory_order_release);
@@ -200,8 +288,6 @@ void DestroySlot(Slot& s)
     s.tris = 0; s.opaque = 0; s.cover = 0.f; s.retire = 0;
 }
 
-// Grow-only buffer (re)create. Returns false on allocation failure.
-//
 // The two BUILD INPUTS (soup + instance) are deliberately HOST-VISIBLE and are
 // written with a plain memcpy instead of the async staging path. Sync validation
 // is what settled this: the staging ring copies on the TRANSFER queue, and the
@@ -210,30 +296,14 @@ void DestroySlot(Slot& s)
 // (SYNC-HAZARD-READ-AFTER-WRITE, caught 20-08). A host write before the submit
 // needs no barrier at all, and the sizes make it free — the bubble measures under
 // a megabyte on the levels seen so far. The AS storage and scratch stay GPU-only.
-bool EnsureBuffer(CVulkanBuffer& b, VkDeviceSize need, VkBufferUsageFlags usage, bool gpuOnly)
-{
-    if (b.IsValid() && b.GetSize() >= need) return true;
-    b.Destroy();
-    b.Create(need, usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-             gpuOnly ? VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE : VMA_MEMORY_USAGE_AUTO_PREFER_HOST, gpuOnly);
-    return b.IsValid();
-}
-
-// memcpy into a host-visible build input. False = the mapping failed (VMA put it
-// somewhere unmappable), which must disable the rebuild rather than build garbage.
-bool WriteHost(CVulkanBuffer& b, const void* src, size_t bytes)
-{
-    void* dst = b.Map();
-    if (!dst) return false;
-    memcpy(dst, src, bytes);
-    b.Flush();
-    b.Unmap();
-    return true;
-}
+// (EnsureBuffer / WriteHost: vk_buffer.h. A failed WriteHost must disable the
+// rebuild rather than build garbage.)
 
 VkDeviceSize AlignUp(VkDeviceSize v, VkDeviceSize a) { return (v + a - 1) & ~(a - 1); }
 
 // ---------------------------------------------------------------------------
+#include "vk_rt_decor.inl"
+
 //  ALBEDO TABLE — game material -> linear diffuse reflectance
 //
 //  The collision model carries a material INDEX per face and nothing else about
@@ -350,6 +420,7 @@ void EnsureAlbedoTable()
         }
     }
 
+    if(!RTWorld::AppendLocalHits(tab,true)) return;
     const size_t bytes = tab.size() * sizeof(Fvector4);
     if (!EnsureBuffer(s_albedo, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false) ||
         !WriteHost(s_albedo, tab.data(), bytes)) {
@@ -399,6 +470,7 @@ bool Init()
 void Destroy()
 {
     JoinWorker();
+    ClearDecorAS();
     RTWorld::Destroy();
     for (Slot& s : s_slot) DestroySlot(s);
     s_soup.clear(); s_soup.shrink_to_fit();
@@ -416,6 +488,8 @@ void OnLevelUnload()
     // stay allocated (they are level-independent scratch) and are refilled by
     // the first rebuild of the new level.
     JoinWorker();
+    ClearDecorAS();
+    s_albedo.Destroy(); s_albedoCount=0; s_albedoTried=false;
     RTWorld::OnLevelUnload();   // its group table holds addresses into the level's pools
     for (Slot& s : s_slot) { s.tris = 0; s.cover = 0.f; s.retire = 0; s.src = 0xFF; }
     s_cur = ~0u;
@@ -435,14 +509,16 @@ void OnLevelUnload()
 static bool RTWanted() { return ps_r_rt_reflections != 0 || ps_r_rtao != 0 || ps_r_rtgi_debug != 0 || ps_r_ddgi != 0 || ps_r_ddgi_light > 0.f
                              || VK::GatherPass::Wanted() || VK::WRC::Wanted(); }
 
-bool                       Ready()      { return s_cur != ~0u && s_slot[s_cur].tris > 0 && RTWanted(); }
+// A slot is published only after a nonempty build. Extract never needs its contents.
+bool                       Ready()      { return s_cur.load(std::memory_order_acquire) != ~0u && RTWanted(); }
 VkAccelerationStructureKHR TLAS()       { return Ready() ? s_slot[s_cur].tlas : VK_NULL_HANDLE; }
 u32                        Generation() { return s_gen; }
 float                      Coverage()   { return s_cur != ~0u ? s_slot[s_cur].cover : 0.f; }
 
 VkBuffer VertexBuffer()   { return Ready() ? s_slot[s_cur].soup.GetHandle() : VK_NULL_HANDLE; }
 VkBuffer MaterialBuffer() { return Ready() ? s_slot[s_cur].mat.GetHandle()  : VK_NULL_HANDLE; }
-u32      TriCount()       { return Ready() ? s_slot[s_cur].tris : 0; }
+u32      TriCount()       { return Ready() ? s_slot[s_cur].tris+s_slot[s_cur].localTris : 0; }
+u32      OpaqueTris()     { return Ready() ? s_slot[s_cur].opaque : 0; }
 // The albedo table follows the SOURCE of the structure being traced: the game
 // material library for a cform bubble, the world materials for a render-geometry
 // one. Both have the same shape (rgb + texture slot in w), and the handle changing
@@ -466,7 +542,7 @@ u32 ScratchAlign() { return s_scratchAlign; }
 // Share descriptors between the static-only and combined (vk_rt_dyn) TLAS.
 // World-space BLASes use identity transforms. The custom index is the first
 // triangle in the flat attribute array shared by opaque and cutout geometry.
-static u32 FillStaticInstances(const Slot& s, VkAccelerationStructureInstanceKHR out[2])
+static u32 FillStaticInstances(const Slot& s, VkAccelerationStructureInstanceKHR* out)
 {
     const VkAccelerationStructureKHR as[2] = { s.blas, s.blasAT };
     const u32 firstTri[2] = { 0u, s.opaque };
@@ -488,13 +564,25 @@ static u32 FillStaticInstances(const Slot& s, VkAccelerationStructureInstanceKHR
         i.accelerationStructureReference = pfnGetASAddr(VulkanHW.m_Device, &ai);
         ++n;
     }
+    for(const auto& instance:s.local)out[n++]=instance;
     return n;
 }
 
-u32 StaticInstances(VkAccelerationStructureInstanceKHR out[2])
+u32 StaticCapacity(){return Ready()?2u+u32(s_slot[s_cur].local.size()):2u;}
+u32 StaticInstances(VkAccelerationStructureInstanceKHR* out)
 {
     if (!Ready() || !pfnGetASAddr) return 0;
     return FillStaticInstances(s_slot[s_cur], out);
+}
+
+// The distance at which the bubble is rebuilt. A rebuild that has ended without a result,
+// because nothing is there or because it failed, leaves the old bubble as the only answer.
+bool Covers(const Fvector& p)
+{
+    if (!Ready()) return false;
+    const float reach = s_slot[s_cur].cover * 0.4f;
+    return p.distance_to(s_slot[s_cur].anchor) <= reach
+        || (s_state.load(std::memory_order_acquire) == ST_IDLE && p.distance_to(s_jobCenter) <= reach);
 }
 
 const Fvector& Anchor()
@@ -513,6 +601,7 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
     // and let only the first call per frame do anything.
     if (RV().frameIndex == s_frame) return;
     s_frame = RV().frameIndex;
+    CompactDecor(cmd);
 
     // Track when page residency last moved. One compare, and it has to happen
     // before the early-outs below so the "has it been quiet?" answer stays true
@@ -525,15 +614,15 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
     if (!RTWanted()) return;                          // hard off: keep what we have, build nothing
     if (!g_pGameLevel || !g_pGameLevel->ObjectSpace.GetStaticModel()) return;
 
-    // Cheap and idempotent after the first success; kept here so the table is
-    // ready before the first traced frame rather than on some consumer's path.
-    EnsureAlbedoTable();
-
     // The render-geometry source needs the group/material tables resolved (once
     // per level) and its diffuse array republished when streaming moved a view.
     // The collision model (level.cform) is the fallback while the render source is
     // unavailable.
-    const bool useRender = RTWorld::Build();   // false: level still loading, or unavailable
+    const bool useRender = !ps_r_hd_force_cform && RTWorld::Build();
+    if(!useRender) {
+        EnsureAlbedoTable();
+        if(!s_albedoCount && !HDDecor::Placements().empty()) return;
+    }   // false: level still loading, or unavailable
     // Tick even while the cform is the source: the structure being traced stays
     // render-sourced until the next rebuild lands, and its diffuse array has to
     // keep up with texture streaming for as long as anything reads it.
@@ -548,9 +637,10 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
         // is built yet, or the requested radius changed under us). 0.4 of the
         // half-extent keeps well over half the bubble ahead of the player.
         const u8 src = useRender ? kSrcRender : kSrcCform;
-        const bool stale = (s_cur == ~0u) || s_slot[s_cur].cover <= 0.f
+        const bool stale = decorDirty || (s_cur == ~0u) || s_slot[s_cur].cover <= 0.f
                         || camPos.distance_to(s_slot[s_cur].anchor) > half * 0.4f
                         || _abs(s_slot[s_cur].cover - half) > 0.5f
+                        || s_slot[s_cur].hiddenGroups != InstanceGPU::HiddenGroups()
                         || s_slot[s_cur].src != src    // the source flipped: rebuild from the other world
                         // ...and r_rt_lod likewise, or a sweep of it would silently
                         // measure the cut the bubble happened to be built with.
@@ -581,6 +671,7 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
         s_jobCenter = camPos;
         s_jobHalf   = half;
         s_jobDst    = dst;
+        if (src == kSrcRender) RTWorld::SnapshotResidency();
         s_jobSrc    = src;
         s_jobResGen = s_resGenSeen;
         s_state.store(ST_COLLECTING, std::memory_order_release);
@@ -613,6 +704,7 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
         // large enough.
         if (s.src != s_jobSrc) { s.soup.Destroy(); s.mat.Destroy(); s.src = s_jobSrc; }
 
+        SelectDecor(s);
         const size_t bytes    = size_t(tris) * 3 * sizeof(Fvector);
         const size_t matBytes = size_t(tris) * 4 * sizeof(u32);
         // STORAGE_BUFFER on top of the build-input usage: rt_shade.glsl reads the
@@ -621,8 +713,8 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
         const VkBufferUsageFlags soupUsage =
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        if (!EnsureBuffer(s.soup, bytes, soupUsage, render) ||
-            (!render && !WriteHost(s.soup, s_soup.data(), bytes))) {
+        if (!EnsureBuffer(s.soup, bytes, soupUsage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, render) ||
+            (!render && !WriteHost(s.soup, s_soup.data(), size_t(tris)*3*sizeof(Fvector)))) {
             Msg("![VK RTAO] soup buffer alloc/map failed (%u tris) — RT scene off", tris);
             s_state.store(ST_IDLE, std::memory_order_release);
             break;
@@ -630,9 +722,9 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
         // Per-triangle attributes. A failure here is NOT fatal: the AO path never
         // reads them, so leave the buffer empty and let the shading consumers see
         // a null handle rather than lose the whole bubble.
-        if (!EnsureBuffer(s.mat, matBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, render) ||
+        if (!EnsureBuffer(s.mat, matBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, render) ||
             (!render && (s_soupMat.size() < size_t(tris) * 4 ||
-                         !WriteHost(s.mat, s_soupMat.data(), matBytes)))) {
+                         !WriteHost(s.mat, s_soupMat.data(), size_t(tris)*4*sizeof(u32))))) {
             Msg("![VK RT] attribute buffer alloc/map failed (%u tris) — RT shading off this bubble", tris);
             s.mat.Destroy();
             if (render) {
@@ -670,6 +762,19 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
                 RTWorld::LastSelect().picked, s.tris);
             s.tris = 0;
             s_state.store(ST_IDLE, std::memory_order_release);
+            break;
+        }
+        // Only the cutout BLAS has a nonzero custom index, equal to
+        // its first triangle. Never publish a world ID in the HD namespace.
+        const u32 worldCutBase = s_jobSrc == kSrcRender ? RTWorld::OpaqueTris() : s.tris;
+        if (worldCutBase < s.tris && worldCutBase >= 0x800000u) {
+            Msg("! [VK RT] world customIndex=%u must be < 0x800000, keeping previous TLAS", worldCutBase);
+            s_state.store(ST_IDLE, std::memory_order_release);
+            break;
+        }
+        if(s.localTris && !BuildDecor(cmd,s)){
+            Msg("![hddecor] BLAS build failed, keeping previous bubble");
+            s_state.store(ST_IDLE,std::memory_order_release);
             break;
         }
         const int zone = VK::Prof::ZoneBegin(cmd, "RT/BuildAS");
@@ -732,7 +837,7 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
         tbi.geometryCount = 1;
         tbi.pGeometries   = &tgeo;
 
-        const u32 nInstances = (nOpaque ? 1u : 0u) + (nCutout ? 1u : 0u);
+        const u32 nInstances = (nOpaque ? 1u : 0u) + (nCutout ? 1u : 0u) + u32(s.local.size());
         VkAccelerationStructureBuildSizesInfoKHR tsz = {};
         tsz.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
         pfnGetSizes(VulkanHW.m_Device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tbi, &nInstances, &tsz);
@@ -753,7 +858,7 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
                           VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, true)) &&
             EnsureBuffer(s.tlasBuf, tsz.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, true) &&
             EnsureBuffer(s.scratch, scratchNeed,                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true) &&
-            EnsureBuffer(s.instBuf, 2 * sizeof(VkAccelerationStructureInstanceKHR),
+            EnsureBuffer(s.instBuf, nInstances * sizeof(VkAccelerationStructureInstanceKHR)+16,
                          VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, false);
         if (!ok) {
             Msg("![VK RTAO] AS buffer alloc failed — RT scene off");
@@ -832,9 +937,16 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
             VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
 
         {
-            VkAccelerationStructureInstanceKHR inst[2] = {};
-            const u32 n = FillStaticInstances(s, inst);
-            if (!WriteHost(s.instBuf, inst, n * sizeof(VkAccelerationStructureInstanceKHR))) {
+            xr_vector<VkAccelerationStructureInstanceKHR> inst(nInstances);
+            const u32 n = FillStaticInstances(s, inst.data());
+            const auto base=s.instBuf.GetDeviceAddress();
+            const auto offset=AlignUp(base,16)-base;
+            void* mapped=s.instBuf.Map();
+            if (mapped){
+                memcpy(static_cast<u8*>(mapped)+offset,inst.data(),n*sizeof(inst[0]));
+                s.instBuf.Flush();
+                s.instBuf.Unmap();
+            }else{
                 Msg("![VK RTAO] instance buffer map failed — RT scene off");
                 VK::Prof::ZoneEnd(cmd, zone);
                 s_state.store(ST_IDLE, std::memory_order_release);
@@ -842,7 +954,7 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
             }
         }
 
-        tgeo.geometry.instances.data.deviceAddress = s.instBuf.GetDeviceAddress();
+        tgeo.geometry.instances.data.deviceAddress = AlignUp(s.instBuf.GetDeviceAddress(),16);
         tbi.dstAccelerationStructure  = s.tlas;
         tbi.scratchData.deviceAddress = scratchAddr;
         VkAccelerationStructureBuildRangeInfoKHR trange = { nInstances, 0, 0, 0 };
@@ -859,6 +971,7 @@ void Update(VkCommandBuffer cmd, const Fvector& camPos)
         // still be tracing it has retired.
         if (s_cur != ~0u) s_slot[s_cur].retire = s_frame + kFramesInFlight + 1;
         s_cur = s_jobDst;
+        decorDirty=false;
         ++s_gen;
         s_state.store(ST_IDLE, std::memory_order_release);
 

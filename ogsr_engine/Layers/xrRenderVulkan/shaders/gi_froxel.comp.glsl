@@ -48,6 +48,11 @@ layout(rgba16f, set = 0, binding = 5) uniform writeonly image3D uOutL1;   // rgb
 // audit window is open; `dims.w` in the push block gates every atomic.
 layout(std430, set = 0, binding = 6) buffer GiStats { uint gstat[]; };
 
+#define VOL_B 7            // the fog's own parameters: last frame's camera
+#include "vol_params.glsl"
+layout(set = 0, binding = 8) uniform sampler2D uSceneDepthPrev;
+#include "vol_depth.glsl"
+
 layout(push_constant) uniform PC {
     vec4 camPosNear;    // xyz = camera world pos, w = grid near Z
     vec4 camDirLogFN;   // xyz = camera forward (unit), w = log2(far/near)
@@ -83,8 +88,7 @@ bool giSampleCascade(int c, vec3 P, out vec3 co, out vec3 dd)
 
         // No probe exists outside the window; reading a wrapped-around stranger is
         // what the toroidal addressing exists to prevent.
-        const ivec3 rel = absC - ddgi.base[c].xyz;
-        if (any(lessThan(rel, ivec3(0))) || any(greaterThanEqual(rel, ddgi.dims.xyz))) continue;
+        if (!ddgiResident(absC, c)) continue;
 
         const int  slot = ddgiGlobalProbe(c, ddgiSlotIndex(ddgiAbsToSlot(absC)));
         // Relocation moves probes off the lattice; the moments below were measured
@@ -164,8 +168,30 @@ void main()
         const float viewZ = Froxel_ViewZFromSlice((float(id.z) + 0.5) / float(dims.z),
                                                   max(pc.camPosNear.w, 1e-4),
                                                   max(pc.camDirLogFN.w, 1e-4));
-        const vec3  P     = pc.camPosNear.xyz
+        vec3        P     = pc.camPosNear.xyz
                           + (pc.camDirLogFN.xyz + pc.camRightT.xyz * ndc.x + pc.camTopT.xyz * ndc.y) * viewZ;
+
+        // The light of a cell is that of the open air in it. These cells are coarse, about a metre
+        // deep across a room: the centre of one that straddles the floor lies below it, and the
+        // light from under the house came up through the boards. Stay a cell short of the surface.
+        if (V.sun_dir.w > 0.0) {
+            const float share = depthReach(P);
+            const float cell  = exp2(pc.camDirLogFN.w / float(dims.z));
+            P = pc.camPosNear.xyz + (P - pc.camPosNear.xyz) * min(share / cell, 1.0);
+        }
+
+        // Past the last cascade the air takes the field where its view ray leaves it: the
+        // nearest air that was measured, with no colour of its own to calibrate.
+        const int last = ddgi.casc.x - 1;
+        if (!ddgiPaged(last)) {
+            const float s  = ddgiSpacing(last);
+            const vec3  lo = (vec3(ddgi.base[last].xyz) + 2.0) * s;
+            const vec3  hi = (vec3(ddgi.base[last].xyz + ddgi.dims.xyz) - 3.0) * s;
+            const vec3  r  = P - pc.camPosNear.xyz;
+            const vec3  t  = (mix(lo, hi, greaterThan(r, vec3(0.0))) - pc.camPosNear.xyz)
+                           / mix(r, vec3(1e-6), lessThan(abs(r), vec3(1e-6)));
+            P = pc.camPosNear.xyz + r * clamp(min(t.x, min(t.y, t.z)), 0.0, 1.0);
+        }
 
         // Finest cascade that still covers this point, cross-faded into the next
         // where it runs out — a hard switch prints a ring on the ground centred on
@@ -181,7 +207,9 @@ void main()
             c = cf; d = df;
             if (f < 0.999 && k + 1 < nc) {
                 vec3 cc, dc;
-                if (giSampleCascade(k + 1, P, cc, dc)) {
+                int parent = k + 1;
+                while (parent + 1 < nc && ddgiCascadeFade(P, parent) <= 0.0) ++parent;
+                if (giSampleCascade(parent, P, cc, dc)) {
                     // r_ddgi_edge_clamp (edge.x) — the surface path's mirror: cap
                     // the coarse cascade's energy at k x the fine one's before the
                     // mix, so air inside a distant room does not glow with the 8 m
@@ -191,7 +219,7 @@ void main()
                         const vec3  lw   = vec3(0.2126, 0.7152, 0.0722);
                         const float cap  = ek * dot(cf, lw);
                         const float lumC = dot(cc, lw);
-                        if (lumC > cap) cc *= cap / max(lumC, 1e-6);
+                        if (lumC > cap) cc *= mix(1.0, cap / max(lumC, 1e-6), ddgiPaged(k) ? f : ddgiLevelWeight(k));
                     }
                     c = mix(cc, cf, f); d = mix(dc, df, f); found = true;
                 }

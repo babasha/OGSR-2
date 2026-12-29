@@ -58,12 +58,32 @@ void FrameGraph::Forget(VkImage img)  { m_images.erase(img); }
 
 // --- the scene-depth invariant (see the header) -----------------------------
 
+namespace { VkImage s_keptDepth = VK_NULL_HANDLE; bool s_depthCarried = false; }
+void KeepSceneDepth(VkImage depth) { s_keptDepth = depth; }
+void ForgetKeptSceneDepth() { s_keptDepth = VK_NULL_HANDLE; s_depthCarried = false; }
+bool TakeKeptSceneDepth(VkImage depth)
+{
+    s_depthCarried = depth != VK_NULL_HANDLE && depth == s_keptDepth;
+    s_keptDepth = VK_NULL_HANDLE;
+    return s_depthCarried;
+}
+bool SceneDepthCarried() { return s_depthCarried; }
+
 void SceneDepthToSampled(VkCommandBuffer cmd, VkPipelineStageFlags2 readers)
 {
     ImageState& st = g_FrameGraph.Depth();
     if (!st.Valid()) return;   // no frame seeded (level load, a Begin that bailed)
     st.Require(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, readers,
                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+void SceneDepthToReadOnly(VkCommandBuffer cmd)
+{
+    ImageState& st = g_FrameGraph.Depth();
+    if (!st.Valid()) return;
+    st.Require(cmd, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+               VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 
 void SceneDepthToAttachment(VkCommandBuffer cmd)

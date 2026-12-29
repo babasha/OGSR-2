@@ -1,0 +1,34 @@
+[
+  {
+    "metric": "grid",
+    "box": [
+      900,
+      1060,
+      1350,
+      1120
+    ],
+    "reference": "tzwide.png",
+    "candidate": "tzwide-vsm.tga",
+    "size": [
+      2544,
+      1353
+    ],
+    "margin": 0.04
+  },
+  {
+    "metric": "steps",
+    "box": [
+      1020,
+      1307,
+      1690,
+      1350
+    ],
+    "reference": "tzclose.png",
+    "candidate": "tzclose-vsm.tga",
+    "size": [
+      2544,
+      1353
+    ],
+    "margin": 0.08
+  }
+]

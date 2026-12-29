@@ -57,7 +57,7 @@ void main()
             if (slot == VSM_UNMAPPED) continue;
             if (slotDirty[slot] == 0u) continue;   // page is cached this frame → don't re-draw the caster into it
             if (cnt < uint(VSM_PAGES_CAP))
-                casterPages[c * uint(VSM_PAGES_CAP) + cnt] = slot;   // thread owns this slice → no atomic
+                casterPages[c * uint(VSM_PAGES_CAP) + cnt] = slot | (m.pad0 << 13u);   // thread owns this slice → no atomic
             ++cnt;
         }
     }

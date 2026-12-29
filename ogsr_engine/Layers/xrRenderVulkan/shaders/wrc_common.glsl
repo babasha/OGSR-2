@@ -89,6 +89,9 @@ layout(std140, set = WRC_SET, binding = WRC_B_CONSTS) uniform WrcConstsBlock {
     // y/z/w reserved. Appended at the TAIL: every offset above is unchanged, so
     // consumers of this block that were not recompiled keep reading valid words.
     vec4  params3;
+    // x = r_gather_near_sun: Gather rays shorter than this (m) replace the
+    //     cell's reflected sun with their own hit's. 0 = off. yzw reserved.
+    vec4  params4;
 } wrc;
 
 // 32 B, all scalars, so the std430 stride is exactly sizeof — no vec4 padding
@@ -129,7 +132,7 @@ struct WrcCell {
 layout(std430, set = WRC_SET, binding = WRC_B_CELLS) buffer WrcCells { WrcCell wrcCell[]; };
 layout(std430, set = WRC_SET, binding = WRC_B_LIST)  buffer WrcList  { uint    wrcList[]; };
 layout(std430, set = WRC_SET, binding = WRC_B_CTRL)  buffer WrcCtrl {
-    uint listCount;    // cells queued for shading (reset after each shade pass)
+    uint listCount;    // cells queued for shading (consumed before shading)
     uint overflow;     // queue appends that did not fit
     uint queries;      // ray queries               \.
     uint hits;         // ...answered from the cache | stats only, behind ctl2.y:
@@ -162,21 +165,13 @@ layout(std430, set = WRC_SET, binding = WRC_B_CTRL)  buffer WrcCtrl {
     uint clampBitten;    // ...where the ceiling actually cut the field term
     uint clampBudgetM;   // sum of budgets over covered cells, milli-units (each capped at 16)
     uint clampSpendM;    // sum of field spends over covered cells, milli-units (same cap)
+    uint secondary;    // requests retained for the next frame by WRC shade
 } wrcCtrl;
 
 // ---------------------------------------------------------------------------
 //  Key: cell coordinate + level + which way the surface faces.
 // ---------------------------------------------------------------------------
-uint wrcMix(uint x)
-{
-    // Murmur-style finaliser (Wang/xxhash constants). Cheap and, unlike a plain
-    // multiply-shift, it spreads the LOW bits — which is all we use, since the
-    // slot index is a mask of the bottom log2(capacity).
-    x ^= x >> 16; x *= 0x7feb352du;
-    x ^= x >> 15; x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
+#include "hash_uint.glsl"
 
 // Six buckets, by dominant axis and sign. Coarse on purpose: finer buckets split
 // a curved surface into cells that each see a fraction of the rays and so are
@@ -300,13 +295,16 @@ vec3 wrcDebugColor(uint checksum)
 
 void wrcSubmit(uint idx, vec3 P, vec3 N, vec3 albedo)
 {
+    const uint n = atomicAdd(wrcCtrl.listCount, 1u);
+    if (n >= wrc.ctl.z) {
+        atomicAdd(wrcCtrl.overflow, 1u);
+        return;
+    }
     wrcCell[idx].px   = P.x;
     wrcCell[idx].py   = P.y;
     wrcCell[idx].pz   = P.z;
     wrcCell[idx].surf = wrcPackSurf(N, albedo);
-    const uint n = atomicAdd(wrcCtrl.listCount, 1u);
-    if (n < wrc.ctl.z) wrcList[n] = idx;
-    else               atomicAdd(wrcCtrl.overflow, 1u);
+    wrcList[n] = idx;
 }
 
 // ---------------------------------------------------------------------------
@@ -318,8 +316,9 @@ void wrcSubmit(uint idx, vec3 P, vec3 N, vec3 albedo)
 //  probe chain full). Never returns a partial answer: a half-filled cell is
 //  indistinguishable from a wrong one at the call site.
 // ---------------------------------------------------------------------------
-float wrcQuery(vec3 P, vec3 N, out vec3 rad, out uint outKey, out uint updateIdx)
+float wrcQuerySlotLevel(int lvl, vec3 P, vec3 N, out vec3 rad, out uint outKey, out uint updateIdx, out uint cellIdx)
 {
+    cellIdx = WRC_NO_UPDATE;
     updateIdx = WRC_NO_UPDATE;
     rad    = vec3(0.0);
     outKey = 0u;
@@ -328,7 +327,9 @@ float wrcQuery(vec3 P, vec3 N, out vec3 rad, out uint outKey, out uint updateIdx
     const bool stats = (wrc.ctl2.y != 0u);
     if (stats) atomicAdd(wrcCtrl.queries, 1u);
 
-    const int   lvl  = wrcLevel(P);
+    // Reserve a separate key for half-base cells. Casting -1 directly
+    // would mask every face bit in wrcHash.
+    const uint levelKey = lvl < 0 ? 0x80000000u : uint(lvl);
     const float size = wrcCellSize(lvl);
     const ivec3 c    = ivec3(floor(P / size));
     const uint  face = wrcFaceBucket(N);
@@ -339,8 +340,8 @@ float wrcQuery(vec3 P, vec3 N, out vec3 rad, out uint outKey, out uint updateIdx
     // stored in it. A slot match is then a 1-in-4-billion coincidence rather than
     // a 1-in-capacity one, which at half a million slots is the difference
     // between "never" and "several times a frame".
-    uint slot = wrcHash(c, uint(lvl), face, 0u) & mask;
-    const uint checksum = wrcHash(c, uint(lvl), face, 0x9E3779B9u) | 1u;   // never 0: 0 means "free"
+    uint slot = wrcHash(c, levelKey, face, 0u) & mask;
+    const uint checksum = wrcHash(c, levelKey, face, 0x9E3779B9u) | 1u;   // never 0: 0 means "free"
 
     const uint chain = max(wrc.ctl2.x, 1u);
     uint idx = 0u;
@@ -379,8 +380,14 @@ float wrcQuery(vec3 P, vec3 N, out vec3 rad, out uint outKey, out uint updateIdx
             // Keep the eviction timestamp fresh on every frame. The descriptor
             // is consumed only by the shade queue, so refresh it on enqueue.
             const uint sh = wrcCell[idx].shaded;
-            if (sh == 0u || (frame + 1u - sh) >= wrc.ctl.w)
-                updateIdx = idx;
+            bool due = sh == 0u || (frame + 1u - sh) >= wrc.ctl.w;
+            // Stagger extra refreshes across cells. Leave new requests,
+            // regular cadence and coarse cascades independent of the burst.
+            if (!due && wrc.params3.z > 0.0 && lvl < 2) {
+                uint period = wrc.params3.z > 1.5 ? 2u : (wrc.params3.z >= 0.5 ? 4u : 8u);
+                due = ((frame + idx) & (period - 1u)) == 0u;
+            }
+            if (due) updateIdx = idx;
         }
     }
 
@@ -388,7 +395,19 @@ float wrcQuery(vec3 P, vec3 N, out vec3 rad, out uint outKey, out uint updateIdx
     if (wrcCell[idx].shaded == 0u) return 0.0;   // claimed, not yet shaded — fall back
     rad = wrcUnpackRad(wrcCell[idx].rad);
     if (stats) atomicAdd(wrcCtrl.hits, 1u);
+    cellIdx = idx;
     return wrc.params.z;
+}
+
+float wrcQuerySlot(vec3 P, vec3 N, out vec3 rad, out uint outKey, out uint updateIdx, out uint cellIdx)
+{
+    return wrcQuerySlotLevel(wrcLevel(P),P,N,rad,outKey,updateIdx,cellIdx);
+}
+
+float wrcQuery(vec3 P, vec3 N, out vec3 rad, out uint outKey, out uint updateIdx)
+{
+    uint ignored;
+    return wrcQuerySlot(P,N,rad,outKey,updateIdx,ignored);
 }
 
 // ---------------------------------------------------------------------------

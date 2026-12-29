@@ -31,6 +31,7 @@ void Shutdown() {}
 bool Inited() { return false; }
 bool SuperResAvailable() { return false; }
 bool FrameGenAvailable() { return false; }
+bool Selected() { return false; }
 bool Enabled() { return false; }
 void GetRenderExtent(u32 displayW, u32 displayH, u32& outW, u32& outH) { outW = displayW; outH = displayH; }
 bool Upscaling() { return false; }
@@ -56,6 +57,8 @@ bool FeatureBlocked() { return false; }
 bool RayReconAvailable() { return false; }
 bool RayReconEnabled() { return false; }
 void ReleaseIdleRR() {}
+void ReleaseIdle() {}
+bool RayReconRunning() { return false; }
 bool EnsureFeatureRR(VkCommandBuffer, u32, u32, u32, u32, u32) { return false; }
 bool EvaluateRR(VkCommandBuffer, const Img&, const Img&, const Img&, const Img&, const Img&, const Img&, u32, u32, bool) { return false; }
 bool NeuralRenderAvailable() { return false; }
@@ -76,6 +79,7 @@ bool EvaluateNR(VkCommandBuffer, const Img&, const Img&, const Img&, u32, u32, b
 #include "nvsdk_ngx_helpers_vk.h"
 #include "nvsdk_ngx_defs_dlssg.h"     // NVSDK_NGX_Parameter_FrameGeneration_* (MFG)
 #include "nvsdk_ngx_helpers_dlssd_vk.h"  // NGX_VULKAN_{CREATE,EVALUATE}_DLSSD — Ray Reconstruction
+#include "vk_fsr.h"                    // Fsr::Holding
 #include "vk_rr_guides.h"             // VK::RRGuide — the albedo/normal/roughness G-buffer RR runs on
 #include "vk_texture_stream.h"        // VK::TextureStreamer::FreeDeviceVram — the room gate asks it for the memory back
 #include <atomic>                     // s_ngxReserveMB — read from the streamer's worker threads
@@ -95,6 +99,7 @@ extern u32 ps_r_dlss_nr_preset;   // r_dlss_nr_preset — DLSSNR.Hint.Render.Pre
 extern int ps_r_dlss_nr_avail;    // r_dlss_nr_avail — published like r_dlss_rr_avail
 extern u32 ps_r_dlss_nr_style;        // r_dlss_nr_style — DLSSNR.Style
 extern u32 ps_r_dlss_nr_cfg;      // r_dlss_nr_cfg — bitmask of WHICH creation keys to send (the create-parameter sweep)
+extern int ps_r_dlss_overridden;  // r_dlss_overridden — NGX said the driver replaces the DLSS model (shown in the options)
 extern int ps_r_dlss_nr_debug;    // r_dlss_nr_debug — pipe NGX's own log (the network's only voice) into ours
 extern float ps_r_dlss_nr_intensity;  // look knobs; < 0 = do not send the key, keep the network's own default
 extern float ps_r_dlss_nr_structure;
@@ -106,9 +111,9 @@ namespace VK { namespace Dlss {
 
 namespace {
     // Map r_dlss_quality → NGX perf/quality preset. Quality 0 = DLAA (native res AA).
-    NVSDK_NGX_PerfQuality_Value PerfQualityForCvar()
+    NVSDK_NGX_PerfQuality_Value ToPerfQuality(u32 quality)
     {
-        switch (ps_r_dlss ? ps_r_dlss_quality : 0u) {
+        switch (quality) {
             case 1:  return NVSDK_NGX_PerfQuality_Value_MaxQuality;       // ~0.67x
             case 2:  return NVSDK_NGX_PerfQuality_Value_Balanced;         // ~0.58x
             case 3:  return NVSDK_NGX_PerfQuality_Value_MaxPerf;          // ~0.50x
@@ -134,16 +139,29 @@ namespace {
     // NGX's log sink. ⚠Must be thread-safe and must not keep the pointer: NGX
     // documents that the string may be gone the moment this returns, and that any
     // number of threads may call it at once. Msg copies, so forwarding is enough.
-    // ⚠The HEAD of the stream comes through unfiltered, on purpose. A fully filtered
-    // sink that prints nothing is ambiguous — it cannot tell "NGX never called us"
-    // apart from "NGX called us and nothing matched", and those two have completely
-    // different fixes. Printing the first 150 settles it. After that only the lines
-    // about this network get through: VERBOSE NGX is thousands of lines a second, and
-    // a log nobody can read is the same as no log.
+    // It is always installed, for one thing only the NGX log says: the driver (NVIDIA
+    // App, Profile Inspector) replaces the DLSS model the game asks for.
+    // With r_dlss_nr_debug the stream is forwarded too. ⚠Its HEAD comes through
+    // unfiltered, on purpose: a fully filtered sink that prints nothing is ambiguous —
+    // it cannot tell "NGX never called us" apart from "NGX called us and nothing
+    // matched". After the first 150 lines only the lines about this network get
+    // through: VERBOSE NGX is thousands of lines a second.
     volatile long s_ngxLogSeen = 0;
+    volatile long s_ngxOverrideSaid = 0;
     void NVSDK_CONV NgxLogSink(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature)
     {
         if (message == nullptr) return;
+        const bool overrideSR = strstr(message, "override for DLSS-SR preset") != nullptr;
+        const bool overrideRR = strstr(message, "override for DLSS-RR preset") != nullptr;
+        if (overrideSR || overrideRR || strstr(message, "Using DRS Overridden Preset") != nullptr)
+        {
+            ps_r_dlss_overridden = 1;
+            const long bit = overrideSR ? 1 : overrideRR ? 2 : 4;
+            if ((_InterlockedOr(&s_ngxOverrideSaid, bit) & bit) == 0)
+                Msg("~[VK DLSS] the driver overrides the %sDLSS model: the model picked in the game is ignored (NGX: %s)",
+                    overrideSR ? "Super Resolution " : overrideRR ? "Ray Reconstruction " : "", message);
+        }
+        if (!ps_r_dlss_nr_debug) return;
         const long n = _InterlockedIncrement(&s_ngxLogSeen);
         const bool interesting = strstr(message, "DLSSNR") != nullptr
                               || strstr(message, "Skip feature") != nullptr
@@ -152,6 +170,8 @@ namespace {
         if (n <= 150 || interesting) Msg("[NGX #%ld] %s", n, message);
     }
 }
+
+bool Selected() { return ps_r_dlss != 0 || VK::Fsr::Holding() == VK::Fsr::Held::Dlss; }
 
 bool Inited()             { return s_inited; }
 bool SuperResAvailable()  { return s_inited && s_srAvail; }
@@ -165,12 +185,14 @@ bool Enabled()
     // In an RR session the diagnostic view must show the actual AO history.
     // Suppress SR here so projection jitter, evaluation and composite agree.
     if (ps_r_ssao_debug && VK::RRGuide::Requested()) return false;
-    return (s_inited && ps_r_dlss && s_srAvail) || RayReconEnabled();
+    return (s_inited && Selected() && s_srAvail) || RayReconEnabled();
 }
 
 bool Init()
 {
     if (s_inited) return true;
+    // A failed probe is final for this init. -1 means the probe has not run yet.
+    ps_r_dlss_avail = ps_r_dlss_rr_avail = ps_r_dlss_nr_avail = 0;
     if (VulkanHW.m_Instance == VK_NULL_HANDLE || VulkanHW.m_Device == VK_NULL_HANDLE) {
         Msg("![VK DLSS] device not ready — skipping NGX init");
         return false;
@@ -180,25 +202,22 @@ bool Init()
 
     // NGX looks for the feature snippet DLLs (nvngx_dlss.dll / nvngx_dlssg.dll) next
     // to the exe by default; app data path L"." = the working dir (bin_x64).
-    // ⭐Pipe NGX's OWN log into ours (r_dlss_nr_debug). The DLSS-NR network reports
+    // ⭐NGX's OWN log goes through our sink. The DLSS-NR network reports
     // what it actually did only here — including the two lines that matter most:
     // "DLSSNR: Skip feature evaluate: Invalid ... rect configuration" and
     // "DLSSNR: enabled=%d localTone=%f localStructure=%f intensity=%f". Without it a
     // network that quietly passes the frame straight through is indistinguishable
     // from one that ran, because EvaluateFeature returns Success in both cases.
     static NVSDK_NGX_FeatureCommonInfo s_ngxCommon{};
-    if (ps_r_dlss_nr_debug) {
-        s_ngxCommon.LoggingInfo.LoggingCallback          = &NgxLogSink;
-        s_ngxCommon.LoggingInfo.MinimumLoggingLevel      = NVSDK_NGX_LOGGING_LEVEL_VERBOSE;
-        s_ngxCommon.LoggingInfo.DisableOtherLoggingSinks = false;
-    }
-    Msg("[VK DLSS] NGX init: logging sink %s (r_dlss_nr_debug %d)",
-        ps_r_dlss_nr_debug ? "REQUESTED" : "off", ps_r_dlss_nr_debug);
+    s_ngxCommon.LoggingInfo.LoggingCallback          = &NgxLogSink;
+    s_ngxCommon.LoggingInfo.MinimumLoggingLevel      = ps_r_dlss_nr_debug ? NVSDK_NGX_LOGGING_LEVEL_VERBOSE : NVSDK_NGX_LOGGING_LEVEL_ON;
+    s_ngxCommon.LoggingInfo.DisableOtherLoggingSinks = false;
+    Msg("[VK DLSS] NGX init (r_dlss_nr_debug %d)", ps_r_dlss_nr_debug);
     NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_Init_with_ProjectID(
         kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, kEngineVer, L".",
         VulkanHW.m_Instance, VulkanHW.m_PhysicalDevice, VulkanHW.m_Device,
         vkGetInstanceProcAddr, vkGetDeviceProcAddr,
-        ps_r_dlss_nr_debug ? &s_ngxCommon : nullptr, NVSDK_NGX_Version_API);
+        &s_ngxCommon, NVSDK_NGX_Version_API);
     if (NVSDK_NGX_FAILED(r)) {
         Msg("![VK DLSS] NGX_VULKAN_Init failed: 0x%08X (no RTX GPU / driver / DLLs?)", (unsigned)r);
         return false;
@@ -491,34 +510,39 @@ namespace {
     // Left alone that is a shimmering image with no upscaler behind it — strictly worse
     // than plain native. Published so Begin can stop jittering while the gate is shut.
     bool s_roomBlocked = false;
-    u32 s_roomTries     = 0;
-    u32 s_roomNextFrame = 0;
+    // RR and SR back off separately: a shared counter would be reset by every SR success
+    // and RR would ask the streamer to demote textures for ever. RR has a fallback (plain
+    // SR), so only the SR / NR gate leaves the frame unresolved.
+    struct RoomGate { bool blocksFrame; u32 tries; u32 nextFrame; };
+    RoomGate s_gateRR{ false, 0, 0 };
+    RoomGate s_gateSR{ true, 0, 0 };
+    u32 s_rrRetryFrame = 0;   // NGX refused to create RR: plain SR runs until then
 
-    bool HaveRoomForNgx(const char* who, u32 needMB)
+    bool HaveRoomForNgx(RoomGate& gate, const char* who, u32 needMB)
     {
         double usedMB = 0.0, budgetMB = 0.0;
         VK::Vram::HeapTotalsMB(usedMB, budgetMB);
         if (budgetMB <= 0.0) return true;    // driver told us nothing — do not block on a guess
         const double freeMB = budgetMB - usedMB;
-        if (freeMB >= double(needMB)) { s_roomTries = 0; s_roomBlocked = false; return true; }
+        if (freeMB >= double(needMB)) { gate.tries = 0; return true; }
 
-        s_roomBlocked = true;
-        if (RV().frameIndex < s_roomNextFrame) return false;   // a demote plan is still in flight
+        if (gate.blocksFrame) s_roomBlocked = true;
+        if (RV().frameIndex < gate.nextFrame) return false;   // a demote plan is still in flight
         // 20 frames between attempts: the demotes ride the async IO path and the retire
         // ring only hands the old images back to the OS a few frames after that.
-        s_roomNextFrame = RV().frameIndex + 20;
-        if (++s_roomTries > 8) {
+        gate.nextFrame = RV().frameIndex + 20;
+        if (++gate.tries > 8) {
             // Backed off, not given up — the level keeps streaming and the answer can
             // change. ~15 s before asking again, and ONE line per cycle, not per frame.
-            s_roomTries     = 0;
-            s_roomNextFrame = RV().frameIndex + 900;
+            gate.tries     = 0;
+            gate.nextFrame = RV().frameIndex + 900;
             Msg("~[%s] still only %.0f MB of VRAM free against the ~%u MB this feature needs — "
                 "leaving it OFF rather than running it out of system memory (that is the 4 fps "
                 "case). Enable it BEFORE loading the level, lower r_txstream_budget / "
                 "r_clpage_budget, or pin the estimate with r_dlss_vram.", who, freeMB, needMB);
             return false;
         }
-        if (s_roomTries == 1)
+        if (gate.tries == 1)
             Msg("~[%s] %.0f MB VRAM free, ~%u MB needed — demoting streamed textures before "
                 "building the feature.", who, freeMB, needMB);
         VK::TextureStreamer::Instance().FreeDeviceVram(needMB);
@@ -671,6 +695,14 @@ namespace {
     // Cache the optimal render dims so we only query NGX when display size / quality changes.
     u32 s_reDispW = 0, s_reDispH = 0, s_reQual = 0xFFFFFFFFu;
     u32 s_reRenderW = 0, s_reRenderH = 0;
+
+    // The quality these render dims were queried with; any other dims are DLAA.
+    // Not the cvar: the console can change it after the frame has taken its size.
+    u32 QualityOfExtent(u32 renderW, u32 renderH, u32 displayW, u32 displayH)
+    {
+        return (renderW == s_reRenderW && renderH == s_reRenderH && displayW == s_reDispW && displayH == s_reDispH)
+            ? s_reQual : 0u;
+    }
 }
 
 void GetRenderExtent(u32 displayW, u32 displayH, u32& outW, u32& outH)
@@ -680,26 +712,29 @@ void GetRenderExtent(u32 displayW, u32 displayH, u32& outW, u32& outH)
     // asks NGX for the same optimal dims. Gating on SR alone left an RR-only card
     // rendering at native while RR was built for an upscale it never got.
     if (!s_inited || !(s_srAvail || s_rrAvail) || displayW == 0 || displayH == 0) return;
-    if (!ps_r_dlss || ps_r_dlss_quality == 0) { s_reDispW = displayW; s_reDispH = displayH; s_reQual = 0; s_reRenderW = displayW; s_reRenderH = displayH; return; }
+    // Read once. The console writes this from the main thread, and a change between
+    // the query and the cache key would keep the old size under the new quality.
+    const u32 quality = Selected() ? ps_r_dlss_quality : 0u;
+    if (quality == 0) { s_reDispW = displayW; s_reDispH = displayH; s_reQual = 0; s_reRenderW = displayW; s_reRenderH = displayH; return; }
 
-    if (displayW == s_reDispW && displayH == s_reDispH && ps_r_dlss_quality == s_reQual) {
+    if (displayW == s_reDispW && displayH == s_reDispH && quality == s_reQual) {
         outW = s_reRenderW; outH = s_reRenderH; return;   // cached
     }
 
     u32 optW = 0, optH = 0, maxW = 0, maxH = 0, minW = 0, minH = 0; float sharp = 0.0f;
     NVSDK_NGX_Result r = NGX_DLSS_GET_OPTIMAL_SETTINGS(
-        s_caps, displayW, displayH, PerfQualityForCvar(),
+        s_caps, displayW, displayH, ToPerfQuality(quality),
         &optW, &optH, &maxW, &maxH, &minW, &minH, &sharp);
     if (NVSDK_NGX_FAILED(r) || optW == 0 || optH == 0) {
         Msg("![VK DLSS] GetOptimalSettings failed (0x%08X) — falling back to native", (unsigned)r);
-        s_reDispW = displayW; s_reDispH = displayH; s_reQual = ps_r_dlss_quality;
+        s_reDispW = displayW; s_reDispH = displayH; s_reQual = quality;
         s_reRenderW = displayW; s_reRenderH = displayH;   // cache the fallback so we don't re-query every frame
         return;
     }
-    s_reDispW = displayW; s_reDispH = displayH; s_reQual = ps_r_dlss_quality;
+    s_reDispW = displayW; s_reDispH = displayH; s_reQual = quality;
     s_reRenderW = optW; s_reRenderH = optH;
     outW = optW; outH = optH;
-    Msg("[VK DLSS] render extent %ux%u -> display %ux%u (quality %u)", optW, optH, displayW, displayH, ps_r_dlss_quality);
+    Msg("[VK DLSS] render extent %ux%u -> display %ux%u (quality %u)", optW, optH, displayW, displayH, quality);
 }
 
 bool Upscaling()
@@ -708,7 +743,7 @@ bool Upscaling()
     // whichever feature is actually going to run, and RR is a route of its own
     // (same quality presets, same optimal render dims). Reading s_srAvail here was
     // the same false SR↔RR coupling the comment on Enabled() describes.
-    return ps_r_dlss && Enabled() && ps_r_dlss_quality != 0;
+    return Selected() && Enabled() && ps_r_dlss_quality != 0;
 }
 
 // ============================================================================
@@ -734,7 +769,7 @@ bool NeuralRenderEnabled()
     // nothing to route to, and reporting "enabled" would send the frame down a path
     // whose EnsureFeatureNR returns false every time — the tonemap would then gate
     // itself off and the screen would simply stop updating.
-    return s_inited && s_nrAvail && ps_r_dlss != 0 && ps_r_dlss_nr != 0
+    return s_inited && s_nrAvail && Selected() && ps_r_dlss_nr != 0
         && !(s_nrFailedId == ps_r_dlss_nr_featid && s_nrFailedCfg == ps_r_dlss_nr_cfg);
 }
 
@@ -754,6 +789,21 @@ namespace {
             return false;
         }
         return true;
+    }
+
+    NVSDK_NGX_Resource_VK PrepareExposure(VkCommandBuffer cmd)
+    {
+        // Reuse one sampled image across frames in flight.
+        ImageBarrier(cmd, s_expImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+                     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkClearColorValue cv{}; cv.float32[0] = (s_expHint > 1e-6f) ? s_expHint : 1.0f;
+        VkImageSubresourceRange rr = FullRange(VK_IMAGE_ASPECT_COLOR_BIT);
+        vkCmdClearColorImage(cmd, s_expImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &rr);
+        ImageBarrier(cmd, s_expImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        return WrapImage({ s_expView, s_expImg, VK_FORMAT_R32_SFLOAT }, 1, 1, VK_IMAGE_ASPECT_COLOR_BIT, false);
     }
 
     void ReleaseFeatureRR()
@@ -797,6 +847,21 @@ void ReleaseIdleRR()
     if (s_featureRR) ReleaseFeatureRR();
 }
 
+bool RayReconRunning() { return s_featureRR != nullptr && RayReconEnabled(); }
+
+void ReleaseIdle()
+{
+    s_roomBlocked = false;
+    s_gateRR.tries = s_gateSR.tries = 0;
+    s_gateRR.nextFrame = s_gateSR.nextFrame = s_rrRetryFrame = 0;
+    if (!s_feature && !s_featureRR && !s_featureNR && !s_slShadow) return;
+    VK_DeviceWaitIdleLocked();
+    ReleaseFeature();
+    ReleaseFeatureRR();
+    ReleaseFeatureNR();
+    Msg("[VK DLSS] features released (DLSS off)");
+}
+
 bool EnsureFeatureRR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW, u32 displayH, u32 inputsGen)
 {
     if (!s_inited || !s_rrAvail) return false;
@@ -808,12 +873,16 @@ bool EnsureFeatureRR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
         && displayW == s_rrDispW && displayH == s_rrDispH
         && ps_r_dlss_rr_preset == s_rrPreset && inputsGen == s_rrInputsGen
         && guideGen == s_rrGuideGen && u32(ps_r_dlss_exp != 0) == s_rrExpMode)
+    {
+        s_roomBlocked = false;
         return true;
+    }
+    if (RV().frameIndex < s_rrRetryFrame) return false;
 
     // Room gate — see HaveRoomForNgx. RR is the heavy one, and the check comes BEFORE
     // the idle + release below on purpose: a card with no room then keeps whatever is
     // already running instead of being left with nothing.
-    if (!HaveRoomForNgx("VK RR", NgxNeedMB(displayW, displayH, true))) return false;
+    if (!HaveRoomForNgx(s_gateRR, "VK RR", NgxNeedMB(displayW, displayH, true))) return false;
 
     // Same idle rule as the SR path, and for the same reason: in-flight frames may
     // still reference the feature's internals, and NGX caches state against the
@@ -827,7 +896,9 @@ bool EnsureFeatureRR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
     if (s_paramsRR == nullptr) {
         NVSDK_NGX_Result pr = NVSDK_NGX_VULKAN_AllocateParameters(&s_paramsRR);
         if (NVSDK_NGX_FAILED(pr) || s_paramsRR == nullptr) {
-            Msg("![VK RR] AllocateParameters failed: 0x%08X", (unsigned)pr); return false;
+            Msg("![VK RR] AllocateParameters failed: 0x%08X", (unsigned)pr);
+            s_rrRetryFrame = RV().frameIndex + 900;
+            return false;
         }
     }
 
@@ -852,7 +923,8 @@ bool EnsureFeatureRR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
     cp.InHeight        = renderH;
     cp.InTargetWidth   = displayW;
     cp.InTargetHeight  = displayH;
-    cp.InPerfQualityValue = PerfQualityForCvar();   // RR runs the SAME quality modes as SR
+    const u32 quality = QualityOfExtent(renderW, renderH, displayW, displayH);
+    cp.InPerfQualityValue = ToPerfQuality(quality);   // RR runs the SAME quality modes as SR
     cp.InFeatureCreateFlags =
         NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
         NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
@@ -864,8 +936,11 @@ bool EnsureFeatureRR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
         VulkanHW.m_Device, cmd, 1u, 1u, &s_featureRR, s_paramsRR, &cp);
     if (NVSDK_NGX_FAILED(r) || s_featureRR == nullptr) {
         Msg("![VK RR] CreateFeature(RayReconstruction) failed: 0x%08X", (unsigned)r);
-        s_featureRR = nullptr; return false;
+        s_featureRR = nullptr;
+        s_rrRetryFrame = RV().frameIndex + 900;
+        return false;
     }
+    s_roomBlocked = false;
     NgxHeapReport("VK RR");
     NgxHeapReportLater("VK RR");
     s_ngxReserveMB.store(NgxNeedMB(displayW, displayH, true), std::memory_order_relaxed);
@@ -889,7 +964,7 @@ bool EnsureFeatureRR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
         "jitter phases %u, preset hint %u, guides gen %u, policy %d, SR %u, quality %u",
         renderW, renderH, displayW, displayH,
         (renderW == displayW) ? "DLAA" : "upscale", s_jitterCount, ps_r_dlss_rr_preset, guideGen,
-        ps_r_dlss_rr, ps_r_dlss, ps_r_dlss ? ps_r_dlss_quality : 0u);
+        ps_r_dlss_rr, ps_r_dlss, quality);
     return true;
 }
 
@@ -923,15 +998,7 @@ bool EvaluateRR(VkCommandBuffer cmd, const VK::Dlss::Img& color, const VK::Dlss:
 
     NVSDK_NGX_Resource_VK expR{};
     const bool useExpTex = (s_rrExpMode == 1u) && s_expImg != VK_NULL_HANDLE;
-    if (useExpTex) {
-        ImageBarrier(cmd, s_expImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkClearColorValue cv{}; cv.float32[0] = (s_expHint > 1e-6f) ? s_expHint : 1.0f;
-        VkImageSubresourceRange rr = FullRange(VK_IMAGE_ASPECT_COLOR_BIT);
-        vkCmdClearColorImage(cmd, s_expImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &rr);
-        ImageBarrier(cmd, s_expImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-        VK::Dlss::Img expImg{ s_expView, s_expImg, VK_FORMAT_R32_SFLOAT };
-        expR = WrapImage(expImg, 1, 1, VK_IMAGE_ASPECT_COLOR_BIT, false);
-    }
+    if (useExpTex) expR = PrepareExposure(cmd);
 
     NVSDK_NGX_VK_DLSSD_Eval_Params ep{};
     ep.pInColor           = &colorR;
@@ -993,7 +1060,7 @@ bool EnsureFeatureNR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
 
     // Room gate (see HaveRoomForNgx) — NR carries a full network of its own, so it is
     // priced with RR rather than with SR.
-    if (!HaveRoomForNgx("VK NR", NgxNeedMB(displayW, displayH, true))) return false;
+    if (!HaveRoomForNgx(s_gateSR, "VK NR", NgxNeedMB(displayW, displayH, true))) return false;
 
     // Same idle-then-release rule as the RR path, for the same two reasons: frames in
     // flight may still reference a feature's internals, and NGX caches state against
@@ -1066,7 +1133,8 @@ bool EnsureFeatureNR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
         // A quality TIER is an SR/RR concept; this network sizes itself by a ratio and
         // has no PerfQualityValue anywhere in its strings.
         if (cfg & 2u)
-            NVSDK_NGX_Parameter_SetI(s_paramsNR, NVSDK_NGX_Parameter_PerfQualityValue, PerfQualityForCvar());
+            NVSDK_NGX_Parameter_SetI(s_paramsNR, NVSDK_NGX_Parameter_PerfQualityValue,
+                                     ToPerfQuality(QualityOfExtent(renderW, renderH, displayW, displayH)));
         if (cfg & 4u)
             NVSDK_NGX_Parameter_SetI(s_paramsNR, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
                                      NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
@@ -1131,6 +1199,7 @@ bool EnsureFeatureNR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW
                 "driver-side support this network is waiting on.");
         return false;
     }
+    s_roomBlocked = false;
     NgxHeapReport("VK NR");
     NgxHeapReportLater("VK NR");
     s_ngxReserveMB.store(NgxNeedMB(displayW, displayH, true), std::memory_order_relaxed);
@@ -1304,10 +1373,13 @@ bool EnsureFeature(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW, 
     if (s_featureRR) { VK_DeviceWaitIdleLocked(); ReleaseFeatureRR(); }
     if (s_feature && renderW == s_fRenderW && renderH == s_fRenderH && displayW == s_fDispW && displayH == s_fDispH
         && ps_r_dlss_preset == s_fPreset && inputsGen == s_fInputsGen && u32(ps_r_dlss_exp != 0) == s_fExpMode)
+    {
+        s_roomBlocked = false;
         return true;   // already built for these dims + preset + input targets + exposure mode
+    }
 
     // Room gate (see HaveRoomForNgx) — same rule at SR's lighter footprint.
-    if (!HaveRoomForNgx("VK DLSS", NgxNeedMB(displayW, displayH, false))) return false;
+    if (!HaveRoomForNgx(s_gateSR, "VK DLSS", NgxNeedMB(displayW, displayH, false))) return false;
 
     // Rare path (quality/preset/window change, or the input targets were recreated —
     // e.g. the r_dlss off→on toggle resizes SceneColor/MV/depth while the feature
@@ -1345,7 +1417,7 @@ bool EnsureFeature(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW, 
     cp.Feature.InTargetHeight = displayH;
     // Preset MUST match the one GetRenderExtent queried for these render dims
     // (quality 0 → DLAA/native, 1..4 → Quality/Balanced/Perf/UltraPerf upscale).
-    cp.Feature.InPerfQualityValue = PerfQualityForCvar();
+    cp.Feature.InPerfQualityValue = ToPerfQuality(QualityOfExtent(renderW, renderH, displayW, displayH));
     // HDR scene colour; MVs are at render res; standard (non-reverse) depth.
     // NO MVJittered (Option A): color/depth are jittered (CRender::Begin), but the MV
     // passes reproject with the UNJITTERED view-proj and re-apply the jitter only to
@@ -1367,6 +1439,7 @@ bool EnsureFeature(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW, 
         Msg("![VK DLSS] CreateFeature failed: 0x%08X", (unsigned)r);
         s_feature = nullptr; return false;
     }
+    s_roomBlocked = false;
     NgxHeapReport("VK DLSS");
     NgxHeapReportLater("VK DLSS");
     s_ngxReserveMB.store(NgxNeedMB(displayW, displayH, false), std::memory_order_relaxed);
@@ -1476,15 +1549,7 @@ bool Evaluate(VkCommandBuffer cmd, const VK::Dlss::Img& color, const VK::Dlss::I
     // seconds, so that's noise-free) and hand it to NGX in GENERAL.
     NVSDK_NGX_Resource_VK expR{};
     const bool useExpTex = (s_fExpMode == 1u) && s_expImg != VK_NULL_HANDLE;
-    if (useExpTex) {
-        ImageBarrier(cmd, s_expImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkClearColorValue cv{}; cv.float32[0] = (s_expHint > 1e-6f) ? s_expHint : 1.0f;
-        VkImageSubresourceRange rr = FullRange(VK_IMAGE_ASPECT_COLOR_BIT);
-        vkCmdClearColorImage(cmd, s_expImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &rr);
-        ImageBarrier(cmd, s_expImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-        VK::Dlss::Img expImg{ s_expView, s_expImg, VK_FORMAT_R32_SFLOAT };
-        expR = WrapImage(expImg, 1, 1, VK_IMAGE_ASPECT_COLOR_BIT, false);
-    }
+    if (useExpTex) expR = PrepareExposure(cmd);
 
     NVSDK_NGX_VK_DLSS_Eval_Params ep{};
     ep.Feature.pInColor  = &colorR;

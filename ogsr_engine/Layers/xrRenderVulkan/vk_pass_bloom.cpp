@@ -41,6 +41,8 @@ namespace {
     VkDescriptorSetLayout s_SetLayout = VK_NULL_HANDLE;
     VkDescriptorPool      s_Pool      = VK_NULL_HANDLE;
     VkDescriptorSet       s_SetScene[kMaxImages] = {};    // build: scene sample view per image idx
+    VkDescriptorSet       s_SetResolved[kMaxImages] = {}; // build: upscaled scene per image idx
+    VkImageView           s_boundResolved[kMaxImages] = {};
     VkDescriptorSet       s_SetA = VK_NULL_HANDLE;        // blur H reads A
     VkDescriptorSet       s_SetB = VK_NULL_HANDLE;        // blur V reads B
     VkSampler             s_Sampler = VK_NULL_HANDLE;
@@ -54,7 +56,7 @@ namespace {
     u32           s_generation = 0;
     bool          s_first[2] = { true, true };   // images start UNDEFINED
 
-    struct BuildPush { float p0[4]; float p1[4]; float p2[4]; };   // p2.x = smoothed exposure (0 = in-shader estimate)
+    struct BuildPush { float p0[4]; float p1[4]; float p2[4]; };   // p2.x = smoothed exposure (0 = in-shader estimate), p2.yz = 1 / target size when the source is the upscaled scene
     struct BlurPush  { float dir[4]; };
     static_assert(sizeof(BuildPush) >= sizeof(BlurPush), "shared push range sized by BuildPush");
 
@@ -75,6 +77,7 @@ namespace {
                          sceneExtent.height / 4 ? sceneExtent.height / 4 : 1 };
         if (s_img[0] && want.width == s_extent.width && want.height == s_extent.height)
             return true;
+        if (s_img[0]) VK_DeviceWaitIdleLocked(); // the composite of the previous frame still reads them
         DestroyRTs();
         s_extent = want;
         for (u32 i = 0; i < 2; ++i) {
@@ -109,6 +112,7 @@ namespace {
 }
 
 VkImageView GetResultView() { return s_view[0]; }
+VkExtent2D  Extent()        { return s_extent; }
 u32         Generation()    { return s_generation; }
 
 bool Init()
@@ -124,17 +128,17 @@ bool Init()
         Msg("![VK Bloom] shader load failed"); return false;
     }
 
-    const u32 nSets = kMaxImages + 2;
+    const u32 nSets = 2 * kMaxImages + 2;
     {
-        VkDescriptorSet sets[kMaxImages + 2]{};
+        VkDescriptorSet sets[2 * kMaxImages + 2]{};
         if (!VK::MakeDescriptorSets({ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER }, nSets,
                                     s_SetLayout, s_Pool, sets,
                                     VK_SHADER_STAGE_FRAGMENT_BIT, "Bloom")) {
             return false;
         }
-        for (u32 i = 0; i < kMaxImages; ++i) s_SetScene[i] = sets[i];
-        s_SetA = sets[kMaxImages];
-        s_SetB = sets[kMaxImages + 1];
+        for (u32 i = 0; i < kMaxImages; ++i) { s_SetScene[i] = sets[i]; s_SetResolved[i] = sets[kMaxImages + i]; }
+        s_SetA = sets[2 * kMaxImages];
+        s_SetB = sets[2 * kMaxImages + 1];
     }
 
     VkSamplerCreateInfo si{};
@@ -176,10 +180,12 @@ void Destroy()
     if (s_SetLayout) { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_SetLayout, nullptr); s_SetLayout = VK_NULL_HANDLE; }
     s_inited = false; s_boundSceneGen = 0; s_generation = 0;
     for (auto& s : s_SetScene) s = VK_NULL_HANDLE;
+    for (auto& s : s_SetResolved) s = VK_NULL_HANDLE;
+    for (auto& v : s_boundResolved) v = VK_NULL_HANDLE;
     s_SetA = s_SetB = VK_NULL_HANDLE;
 }
 
-void Execute(VkCommandBuffer cmd, u32 imageIndex, VkExtent2D sceneExtent, u32 sceneGen)
+void Execute(VkCommandBuffer cmd, u32 imageIndex, VkExtent2D sceneExtent, u32 sceneGen, VkImageView resolved)
 {
     if (s_PipeBuild == VK_NULL_HANDLE) return;
     if (!EnsureRTs(sceneExtent)) return;
@@ -189,7 +195,17 @@ void Execute(VkCommandBuffer cmd, u32 imageIndex, VkExtent2D sceneExtent, u32 sc
         for (u32 i = 0; i < SceneColor::Count() && i < kMaxImages; ++i)
             VK::DescriptorWriter(s_SetScene[i])
                 .ImageSampler(0, SceneColor::GetSampleView(i), s_Sampler).Flush();
+        for (auto& v : s_boundResolved) v = VK_NULL_HANDLE;   // the upscaler recreates its output too, maybe at the same address
         s_boundSceneGen = sceneGen;
+    }
+
+    // The upscaled image has no mips, so the shader's own exposure estimate (first
+    // frames only) still needs the scene.
+    const u32  slot = imageIndex < kMaxImages ? imageIndex : 0;
+    const bool upscaled = resolved != VK_NULL_HANDLE && Exposure::Smoothed() > 0.f;
+    if (upscaled && resolved != s_boundResolved[slot]) {
+        VK::DescriptorWriter(s_SetResolved[slot]).ImageSampler(0, resolved, s_Sampler).Flush();
+        s_boundResolved[slot] = resolved;
     }
 
     auto toColor = [&](u32 i) {
@@ -218,7 +234,8 @@ void Execute(VkCommandBuffer cmd, u32 imageIndex, VkExtent2D sceneExtent, u32 sc
     // brightnesses — a window would bloom against an exposure the viewer never
     // sees. 0 for the first frames = the shader keeps its own estimate.
     bp.p2[0] = Exposure::Smoothed();
-    Draw(cmd, s_view[0], s_PipeBuild, s_SetScene[imageIndex < kMaxImages ? imageIndex : 0], &bp, sizeof(bp));
+    if (upscaled) { bp.p2[1] = 1.f / float(s_extent.width); bp.p2[2] = 1.f / float(s_extent.height); }
+    Draw(cmd, s_view[0], s_PipeBuild, upscaled ? s_SetResolved[slot] : s_SetScene[slot], &bp, sizeof(bp));
     toRead(0);
 
     // 2) Blur H: A → B.

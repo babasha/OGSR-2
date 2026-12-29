@@ -16,6 +16,7 @@ r_dlss_sharp 0.35
 ; hand would leave that row reading "Custom" right after a fresh pick.
 r_shadows Medium
 r_sun_grass_dist 15.
+r_sun_rays 0
 
 r_ssao 1
 r2_ssao st_opt_low
@@ -35,7 +36,11 @@ r_sky_sh 1
 ; they never appear in a saved config and nobody thought to put them here.
 ; The r_gi COMMAND gets around that - cfg_load runs it like any console line.
 ; off = tear the producers down | 1 probes | 2 + final gather | 3 + world cache
-r_gi 1
+; Off here on purpose (20 Dec 2026): Default is the lowest ray-traced tier, the
+; RTX 2060 card. Everything below it runs without ray tracing, so Low, Minimum
+; and Switch carry no GI producer at all (DDGI probes trace rays too).
+r_gi off
+r_sample_lamps 0
 r_gather_sh 0
 r_rtao 0
 
@@ -44,13 +49,8 @@ r_rtao 0
 ; forest it is the VSM caster set, the cull walk and the HZB, and it is not.
 rs_vis_distance 2.5
 
-r_light_cones 1
-r_light_cone_density 1.
-r_flashlight_glow 1.5
 
 r_vol 1
-r_vol_intensity 2.5
-r_vol_ms 1
 r_vol_ta 1
 r_vol_upsample 1
 r_vol_mist 0.
@@ -91,7 +91,7 @@ r_dither 1.
 r_txstream 1
 r_gpu_particles 0
 
-; Skeleton LOD windows. Background-built windows for every non-HUD skinned leaf
+; Skeleton LOD windows (class B, measured: sonnet-switch REPORT.md). Background-built windows for every non-HUD skinned leaf
 ; (bodies 50/25/12 % at 1x/2x/4x r_skin_lod_bg metres, weapons 5 windows from r_skin_lod_wpn metres). Read at model load.
 ; Switch uses 6 / 0.5 for a 540p frame; 15 / 1.25 is the same angular distance at ~1350p. 0 = the OGF's own sliding windows.
 ; Low renders at r_render_scale 0.8 (~860p on a 1080p screen): the Switch pixel error at that height is 10 / 0.8.

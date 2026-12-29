@@ -76,18 +76,13 @@ bool shoreWetDebug() { return L.shorewet.w < 0.0; }
 // contributes dry, which is what the edge of a wetted patch should fade toward.
 // Lace, not a wash. Foam left on sand is a torn film of bubbles, and a smooth
 // gradient of it reads as a paint stain — the break-up is most of the effect.
-float swHash(vec2 p)
-{
-    vec3 q = fract(vec3(p.xyx) * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
+#include "hash12.glsl"   // hash12
 float swNoise(vec2 p)
 {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(swHash(i), swHash(i + vec2(1, 0)), f.x),
-               mix(swHash(i + vec2(0, 1)), swHash(i + vec2(1, 1)), f.x), f.y);
+    return mix(mix(hash12(i), hash12(i + vec2(1, 0)), f.x),
+               mix(hash12(i + vec2(0, 1)), hash12(i + vec2(1, 1)), f.x), f.y);
 }
 
 // .x = wetness 0..1, .y = FOAM 0..1 — both out of the same four taps.

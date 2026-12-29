@@ -52,7 +52,7 @@ void main()
     float strength = camPosStr.w;
     if (strength > 0.0) {
         vec4 s   = texture(uScatter, vec3(fragScreenUV, clamp(fragVolW, 0.0, 1.0)));
-        vec3 rad = s.rgb / max(s.a, 1e-3);   // density-independent local radiance
+        vec3 rad = s.rgb / max(s.a, 6e-5);   // density-independent local radiance
         rad = min(rad, vec3(camDirClamp.w));
         outColor.rgb += rad * (strength * outColor.a);
     }

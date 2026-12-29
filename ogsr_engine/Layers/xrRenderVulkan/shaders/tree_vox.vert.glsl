@@ -125,7 +125,7 @@ void main()
     float hemi = clamp(t.c_scale_hemi + t.c_bias_hemi, 0.3, 1.5);
 
     // Sun. Colour and the 0.88 crown factor are tree.vert's vSunLit verbatim.
-    vec3 sunPart = pc.vSunColor.rgb * hemi * 0.88;
+    vec3 sunPart = (L.sun_color.w > 0.0 ? L.sun_color.rgb : pc.vSunColor.rgb) * hemi * 0.88;
     if (dot(sunPart, sunPart) > 0.0) {
         // ⚠ The VSM screen-space MASK is unusable for this tier: it is resolved at
         // PREPASS depth and these crowns were cut from the prepass, so at a cube pixel

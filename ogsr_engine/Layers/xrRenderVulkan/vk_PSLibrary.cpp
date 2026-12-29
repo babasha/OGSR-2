@@ -21,8 +21,6 @@
 // code. Exposed to the rest of the renderer via plain extern fns.
 static CPSLibrary g_vkPSLibrary;
 
-CPSLibrary& VK_PSLibrary() { return g_vkPSLibrary; }
-
 void vkParticles_OnCreate()  { g_vkPSLibrary.OnCreate(); }
 void vkParticles_OnDestroy() { g_vkPSLibrary.OnDestroy(); }
 

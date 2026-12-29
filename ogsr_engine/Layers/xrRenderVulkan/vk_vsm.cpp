@@ -9,16 +9,27 @@
 // PHASE 1A: clipmap params + page MARKING compute + a diagnostic visible-page count.
 
 #include "stdafx.h"
+#include "vk_framegraph.h"
 #include "vk_env_snapshot.h"
 #include "vk_render_view.h"
 #include "vk_rendering.h"          // VK::RenderingBuilder
 #include "vk_vsm.h"
+#include "vk_rt_dyn.h"
+#include "vk_rt_scene.h"
+#include "vk_rt_world.h"
+#include <atomic>
+extern int ps_r_prewarm_async;
+extern int ps_r_sun_rays;
 #include "HW_Vulkan.h"
 #include "vk_shaders.h"           // g_ShaderManager (vsm_mark.comp.spv)
+#include "vk_ddgi.h"
 #include "vk_compute_util.h"      // VK::ComputeProgram (+ MakePipelineLayout for the borrowed-set-layout cases)
 #include "vk_gfx_pipeline.h"      // VK::GfxPipelineBuilder
 #include "vk_descriptors.h"       // VK::DescriptorWriter
+#include "vk_command_buffer.h"
 #include "vk_buffer.h"            // CVulkanBuffer
+#include "vk_instance_gpu.h"
+#include "vk_pipeline_cache.h"
 #include "vk_shadow_gpu.h"        // ShadowGPU caster meta + groups (reused for VSM binning/render)
 #include "vk_world_gpu.h"         // WorldGPU cluster-LOD entries (Phase 3: r_vsm_cluster bin/render)
 #include "vk_cluster_stream.h"    // Stage B: page residency bits + slot bases (vsm_bin_cluster bindings)
@@ -45,6 +56,7 @@ extern float ps_r_sun_night_lum;      // sun_color luminance below which it's "n
 extern float ps_r_sun_night_alt;      // to-sun.y below which the sun counts as below the horizon
 extern int   ps_r_vsm_hzb;   // shadow-HZB: cull casters fully behind cached occluders (kills VSMrender overdraw)
 extern float ps_r_vsm_base;       // clipmap level-0 extent (m) → finest texel = base/4096 (live, settings-bound)
+extern int   ps_r_vsm_grass_receive;  // last frame's pixels request their pages too (grass, voxel crowns)
 extern float ps_r_vsm_bias;       // receiver depth-compare bias, STATIC atlas (live)
 extern float ps_r_vsm_bias_dyn;   // receiver depth-compare bias, DYNAMIC atlas (live; tiny — no ground in it)
 extern float ps_r_vsm_raster_bias;   // atlas write-side raster depth bias, constant (D16 units; live)
@@ -154,13 +166,25 @@ constexpr u32 N = VK_FRAMES_IN_FLIGHT;
 bool s_inited = false;
 bool s_dead   = false;
 
+VK::ComputeProgram    s_jointMark;
+bool s_jointTried = false;
+std::atomic<bool> s_buildingJoint{false};
 VK::ComputeProgram    s_mark;                          // vsm_mark.comp (page marking)
 VkDescriptorSet       s_markSet[N] = {};
+VkDescriptorSet       s_markPrevSet[N] = {};   // same pass over last frame's depth (MarkLastFrame)
 VkSampler             s_depthSampler = VK_NULL_HANDLE;
 
 CVulkanBuffer* s_ubo[N]   = {};   // host-visible clipmap params (per frame in flight)
 void*          s_uboPtr[N] = {};
 CVulkanBuffer* s_needed   = nullptr;   // device, per-level page flags (cleared each frame)
+// Requests of last frame's pixels, taken at the frame start; MarkPages starts needed[]/rmask[] from them.
+CVulkanBuffer* s_neededPrev = nullptr;
+CVulkanBuffer* s_rmaskPrev  = nullptr;
+Fmatrix        s_markedViewProj;          // the matrix of the depth the last MarkPages frame left behind
+VkExtent2D     s_markedExtent = {};
+u32            s_markedFrame = 0;         // s_frame of that MarkPages
+Fvector        s_markedCamPos = {};       // its camera
+bool           s_markedPrev = false;      // this frame's MarkLastFrame ran
 CVulkanBuffer* s_counter  = nullptr;   // device, unique-page atomic counter (mark)
 CVulkanBuffer* s_rmask    = nullptr;   // device, receiver mask: 2 u32 per virtual page = 8×8 sampled cells
                                        // (written by vsm_mark under r_vsm_rmask; dyn tree bins + vox cull test
@@ -168,6 +192,8 @@ CVulkanBuffer* s_rmask    = nullptr;   // device, receiver mask: 2 u32 per virtu
 CVulkanBuffer* s_pageHits = nullptr;   // device, kPageCount u32: per-page sampled-pixel count (r_vsm_gaze; cleared each frame)
 CVulkanBuffer* s_readback = nullptr;   // host, counters copied here for the debug log (8 u32)
 u32*           s_readPtr  = nullptr;
+u32*           s_counterBase = nullptr;
+bool           s_counterReady[N] = {};
 
 // Page tables: virtual page -> physical atlas slot + the per-slot render list. The STATIC
 // table/list (s_pageTable/s_pageList) is written by the toroidal RESIDENCY pass (vsm_resid);
@@ -212,6 +238,7 @@ VkDescriptorSet       s_clearSet    = VK_NULL_HANDLE;
 VkShaderModule        s_clearVS     = VK_NULL_HANDLE;
 
 Fvector s_prevSunDir = { 0.f, -1.f, 0.f };   // last frame's sun dir (round-robin enable)
+u32     s_sunTransition = 0;
 bool    s_sunMoving   = false;                // sun rotated since last frame (drives round-robin refresh)
 float   s_zCentre     = 0.f;                  // light-space centre of the depth window, snapped to kZSnap (see BeginFrame)
 
@@ -223,6 +250,12 @@ float   s_zCentre     = 0.f;                  // light-space centre of the depth
 // s_lodBias its integer quantization with a deadband (no boundary flip-flop).
 float s_throttleVal = 0.f;
 u32   s_lodBias     = 0;
+// One level takes sixteen page cohorts. Do not charge the old atlas
+// against a new level while the transition and its GPU timestamps drain.
+constexpr u32 kBiasPhases = 16;
+u32 s_biasPhase = 0, s_settleFrames = 0;
+float s_pageLimit = 0.f, s_fineEstimate = 0.f;
+u32 s_fineHeadroom = 0;
 // FAILED-PROBE BACK-OFF. A step DOWN is a probe of the finer level. Street, budget 1.6:
 // bias 1 costs 1.17 ms, bias 0 costs 2.35, so every probe failed within ~5 frames and
 // the controller drifted back down 0.25 in ~27 calm frames: a 1 Hz limit cycle (8% of
@@ -256,6 +289,7 @@ u32   s_thLastLogMs = 0;
 // hundreds of pages = every page wrong at once). Third column: full-cache invalidations,
 // which make every page wrong by definition.
 float s_sunStepMax = 0.f;                     // biggest single-frame sun rotation in the window (deg)
+u32   s_dynNeedMax = 0, s_dynOverFrames = 0;    // dynamic pages: worst demand, frames over kMaxPhys (since the last r_vsm_debug line)
 u32   s_snapMax = 0;                          // biggest single-frame window scroll (pages, max over levels)
 u32   s_invalN = 0;                           // InvalidateCache() calls in the window
 // Frames left of UNTHROTTLED wrong-tile re-render after a full invalidation. See
@@ -379,6 +413,24 @@ bool                  s_pageATFailed   = false;   // one attempt; missing spv �
 std::unordered_map<u32, VkPipeline> s_pageATPipes;
 
 // Temporal resolve (TAA-for-shadows): screen-space mask + reprojected history.
+// The colour passes for opaque geometry and grass query the scene directly.
+constexpr u32 kSunSide = 512;
+constexpr u32 kSunBytes = kSunSide * kSunSide * sizeof(u32);
+// One bit per metre on the light plane. Keep the two descriptor ranges disjoint.
+constexpr int kTiles = int(2.f * SunRadius);
+using SunTiles = u32[kTiles][kTiles / 32];
+static_assert(kTiles % 32 == 0 && sizeof(SunTiles) <= 65536);
+CVulkanBuffer s_sunField, s_oldField[N];
+constexpr u32 kDynWords = kPageCount + (1u << 22); // pages and grass transmission
+VK::ComputeProgram s_sun, s_wind;
+VkDescriptorSet s_windSet[N]{};
+std::atomic<bool> s_buildingSun{false};
+bool s_sunFailed = false;
+VkDescriptorSet s_sunSet[N]{};
+VkAccelerationStructureKHR s_sunScene{};
+RTWorld::SunGeometry s_forest{};
+bool s_sunMode = false;
+
 VK::ComputeProgram    s_resolve;                       // vsm_resolve.comp (screen-space mask)
 VkDescriptorSet       s_resolveSet[N] = {};   // per-frame (depth/history/output/UBOs vary)
 CVulkanBuffer*        s_resolveUbo[N]    = {};
@@ -389,6 +441,7 @@ VkImageView   s_maskView[N]    = {};
 bool          s_maskFirst[N]   = {};   // UNDEFINED → GENERAL transition pending (per slot)
 VkSampler     s_maskSampler    = VK_NULL_HANDLE;   // LINEAR clamp-to-edge (history + receiver)
 VkExtent2D    s_maskExtent     = {};
+u32           s_maskFrame = 0;
 bool          s_maskValid      = false;   // resolved at least once at the current extent
 u32           s_resolvePhase   = 0;       // 64-frame PCSS sampling sequence
 Fmatrix       s_prevViewProj;             // last frame's scene view·proj (history reproject)
@@ -431,6 +484,7 @@ VkShaderModule        s_grassPageFS     = VK_NULL_HANDLE;   // alpha-test (blade
 // dirties them (≈ free while standing), same near/far idea as the tree wind hybrid
 // but PAGE-LEVEL based: the L0/L1 boundary is the near/dyn boundary, no per-instance
 // flags or invalidation circles needed (receivers read the finest resident level).
+VkPipeline            s_grassPlain = VK_NULL_HANDLE; // dynamic wind, alpha cutout only
 VkPipeline            s_grassPagePipeS   = VK_NULL_HANDLE;  // static-atlas variant (_S grid consts, no wind)
 VkShaderModule        s_grassPageVSS     = VK_NULL_HANDLE;
 
@@ -447,7 +501,7 @@ constexpr u32 kGrassPairCap   = 2097152;   // DYN arena, total pairs (×4 B = 8 
                                            // (stable "some tufts cast no shadow"). stats[1] counts drops.
 constexpr u32 kGrassPairCapS  = 1048576;   // STATIC arena (4 MB): dirty pages only — small steady-state,
                                            // bounded by full-window redraws (scroll bursts / r_vsm_cache 0).
-constexpr u32 kGrassMaxTypes  = 32;        // indirect/counter array bound (detail types are ≤ ~16)
+constexpr u32 kGrassMaxTypes  = 64;        // matches detail type limit and vsm_bin_work
 CVulkanBuffer* s_grassPairs    = nullptr;  // device, kGrassPairCap u32 (per-type sections)
 CVulkanBuffer* s_grassPairCnt  = nullptr;  // device, kGrassMaxTypes u32 append counters
 CVulkanBuffer* s_grassPairInd  = nullptr;  // device, kGrassMaxTypes VkDrawIndexedIndirectCommand
@@ -475,11 +529,20 @@ bool BinDiagnostics() { return ps_r_vsm_debug != 0; }
 // from the SSBO by the pair's local index). wind_params.w = per-type DO_NO_WAVING scale.
 struct GrassPagePush { Fvector4 wind_params, wsetup_grass, wind_anim; u32 instanceBase, pairBase; };
 
-// std140 — matches VsmParams in vsm_mark.comp.glsl (176 B).
+// std140 — matches VsmParams in vsm_params.glsl; receivers may declare a longer block.
+// VolInject runs before the new field, so keep the last projection with its depths.
+struct FieldProjection {
+    Fmatrix view;
+    float field[4]; // side, snapped origin xy, pitch
+};
+FieldProjection s_previousField{};
+
 struct VsmParams {
     Fmatrix view;             // world -> sun light space
     float   level[kLevels][4]; // xy = level origin (light XY of texel 0,0), z = extent (m)
     float   zparams[4];        // x = zNear, y = 1/(zFar-zNear)
+    float   grassFade[4];      // x = 1 while grass casts near the camera only (detail.frag)
+    FieldProjection fog;
 };
 
 struct MarkPush {
@@ -503,14 +566,6 @@ struct ResolveParams {
     float   params3[4];        // SOFT: x = filter taps (0 = legacy 3x3 PCF), y = search taps, z = tan(sun half-angle), w = max blocker search dist (m)
     float   params4[4];        // x = frame noise phase, y = no-page history carry (r_vsm_ta_carry), zw = reserved
 };
-
-void MemBarrier(VkCommandBuffer cmd, VkAccessFlags src, VkAccessFlags dst,
-                VkPipelineStageFlags ss, VkPipelineStageFlags ds)
-{
-    VkMemoryBarrier b{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    b.srcAccessMask = src; b.dstAccessMask = dst;
-    vkCmdPipelineBarrier(cmd, ss, ds, 0, 1, &b, 0, nullptr, 0, nullptr);
-}
 
 // ---- Buffer factories. Init() creates 45 buffers and every one used to spell out the
 // same `xr_new` + `Create(size, usage, memUsage, gpuOnly)` pair (the readbacks a Map +
@@ -558,8 +613,9 @@ bool CreatePipeline()
 {
     if (!g_ShaderManager) g_ShaderManager = xr_new<VK::CVulkanSPIRVLoader>();
     // 0 depth, 1 ubo, 2 pageTable, 3 stats, 4 receiver mask (r_vsm_rmask), 5 page hits (r_vsm_gaze)
-    if (!s_mark.Create("vsm_mark.comp.spv", { kTex, kUBO, kSSBO, kSSBO, kSSBO, kSSBO },
-                       N, s_markSet, sizeof(MarkPush), "VSM.Mark"))
+    if (!(s_mark.Descriptors({ kTex, kUBO, kSSBO, kSSBO, kSSBO, kSSBO }, N * 2, VK_SHADER_STAGE_COMPUTE_BIT, "VSM.Mark")
+          && s_mark.Alloc(N, s_markSet, "VSM.Mark") && s_mark.Alloc(N, s_markPrevSet, "VSM.MarkPrev")
+          && s_mark.Layout(sizeof(MarkPush)) && s_mark.Compute("vsm_mark.comp.spv", "VSM.Mark")))
         return false;
 
     VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
@@ -569,13 +625,13 @@ bool CreatePipeline()
     return vkCreateSampler(VulkanHW.m_Device, &si, nullptr, &s_depthSampler) == VK_SUCCESS;
 }
 
-// Allocation pipeline: 4 SSBOs (needed, pageTable, pageList, allocInfo). Serves the
+// Allocation pipeline: 4 SSBOs (needed, pageTable, pageList, allocInfo) + the level's first page. Serves the
 // DYNAMIC atlas only (the static atlas is mapped by the residency pass). The set is
 // fixed-buffer so it's written once in Init, not per frame.
 bool CreateAllocPipeline()
 {
     return s_alloc.Create("vsm_alloc.comp.spv", { kSSBO, kSSBO, kSSBO, kSSBO },
-                          1, &s_dynAllocSet, 0, "VSM.Alloc");
+                          1, &s_dynAllocSet, sizeof(u32), "VSM.Alloc");
 }
 
 // Binning pipeline: 5 SSBOs (meta, pageTable, count, casters, stats) + 1 UBO. Per-frame
@@ -716,7 +772,7 @@ bool CreateRenderResources()
     if (vkCreateSampler(VulkanHW.m_Device, &sci, nullptr, &s_atlasSampler) != VK_SUCCESS) return false;
 
     // Render set: pageList(SSBO) + casterPages(SSBO) + VSM UBO, all VERTEX stage.
-    if (!s_render.Sets({ kSSBO, kSSBO, kUBO }, N, s_renderSet, VK_SHADER_STAGE_VERTEX_BIT, "VSM.Page")
+    if (!s_render.Sets({ kSSBO, kSSBO, kUBO, kSSBO }, N, s_renderSet, VK_SHADER_STAGE_VERTEX_BIT, "VSM.Page")
      || !s_render.Layout(0, VK_SHADER_STAGE_VERTEX_BIT))
         return false;
 
@@ -727,20 +783,22 @@ bool CreateRenderResources()
 
 // Per-stride depth-only page pipeline (mirrors the cascade depth pipeline, but with
 // vsm_page.vert routing + the render layout; gl_ClipDistance enabled via the shader).
-VkPipeline GetPagePipeline(u32 stride)
+VkPipeline GetPagePipeline(u32 stride, VkBuffer vb)
 {
-    auto it = s_pagePipes.find(stride);
+    const bool hd=InstanceGPU::HDGeometry(vb);
+    const u32 key=stride|(hd?0x80000000u:0u);
+    auto it = s_pagePipes.find(key);
     if (it != s_pagePipes.end()) return it->second;
 
     VkPipeline h = VK::GfxPipelineBuilder(s_render.layout)
-        .Vert(s_pageVS)
+        .Vert(hd ? g_ShaderManager->Load("vsm_hd.vert.spv") : s_pageVS)
         .Binding(0, stride)
         .Attr(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0)   // pos @ offset 0, all strides
         .DynamicDepthBias()
         .Depth(true, true)
         .DepthTarget(VK_FORMAT_D16_UNORM)            // D16 atlas (see CreateRenderResources)
         .Build("VSM page stride=%u", stride);
-    s_pagePipes.emplace(stride, h);
+    s_pagePipes.emplace(key, h);
     return h;
 }
 
@@ -774,15 +832,24 @@ bool EnsurePageATResources()
 // Alpha-tested page pipeline: GetPagePipeline + the UV attribute (SHORT2
 // SSCALED @ tcOffset, same quantization as every static depth-AT path) + the
 // discard fragment stage sampling the material's diffuse (set 1).
-VkPipeline GetPageATPipeline(u32 stride, u32 tcOffset)
+VkPipelineLayout hdCutoutLayout=VK_NULL_HANDLE;
+VkPipeline GetPageATPipeline(u32 stride, u32 tcOffset, bool hd, bool bindless)
 {
-    const u32 key = (stride << 8) | (tcOffset & 0xFFu);
+    const u32 key = (stride << 8) | (tcOffset & 0xFFu) | (hd?0x40000000u:0) | (bindless?0x80000000u:0);
     auto it = s_pageATPipes.find(key);
     if (it != s_pageATPipes.end()) return it->second;
     if (!EnsurePageATResources()) return VK_NULL_HANDLE;
 
-    VkPipeline h = VK::GfxPipelineBuilder(s_renderATLayout)
-        .Vert(s_pageATVS).Frag(s_pageATFS)
+    if (bindless && !hdCutoutLayout)
+        hdCutoutLayout=VK::MakePipelineLayout({s_render.setLayout,PipelineCache::GetWorldBindlessSetLayout()},
+            sizeof(PageATPush),VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT);
+    if (bindless && !hdCutoutLayout) return VK_NULL_HANDLE;
+    auto vs=hd ? g_ShaderManager->Load("vsm_hd_cutout.vert.spv") : s_pageATVS;
+    auto fs=hd ? g_ShaderManager->Load(bindless?"vsm_hd_cutout_bl.frag.spv":"vsm_hd_cutout.frag.spv") : s_pageATFS;
+    if (!vs || !fs) return VK_NULL_HANDLE;
+    VK::GfxPipelineBuilder b(bindless ? hdCutoutLayout : s_renderATLayout);
+    if (hd) b.Attr(2,0,VK_FORMAT_R8G8B8A8_UNORM,16).Attr(3,0,VK_FORMAT_R8G8B8A8_UNORM,20);
+    VkPipeline h = b.Vert(vs).Frag(fs)
         .Binding(0, stride)
         .Attr(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0)
         .Attr(1, 0, VK_FORMAT_R16G16_SSCALED, tcOffset)
@@ -904,6 +971,41 @@ VkPipeline GetSkinnedPagePipeline(u32 stride)
     return h;
 }
 
+// Track the same set the dynamic atlas actually draws, on its cadence.
+// Leaves of one skeleton share a bound. Compare against the last reported
+// position so slow motion accumulates. Removal invalidates the old footprint.
+struct CasterBound { Fvector center; float radius; bool seen; };
+std::unordered_map<const void*, CasterBound> s_bounds;
+
+void PublishCasterChanges(u32 n)
+{
+    if (!DDGI::TracksGeometry()) { s_bounds.clear(); return; }
+    for (u32 i = 0; i < n; ++i) {
+        const auto& s = s_skinCasters[i];
+        auto& b = s_bounds[s.owner];
+        if (b.seen) continue;
+        b.seen = true;
+        if (b.radius > 0.f) {
+            if (b.center.distance_to_sqr(s.sphere_P) < 0.25f * 0.25f &&
+                std::abs(b.radius - s.sphere_R) < 0.25f) continue;
+            DDGI::GeometryChanged(b.center, b.radius);
+        }
+        b.center = s.sphere_P;
+        b.radius = s.sphere_R;
+        DDGI::GeometryChanged(b.center, b.radius);
+    }
+    for (auto it = s_bounds.begin(); it != s_bounds.end();) {
+        auto& b = it->second;
+        if (!b.seen) {
+            DDGI::GeometryChanged(b.center, b.radius);
+            it = s_bounds.erase(it);
+        } else {
+            b.seen = false;
+            ++it;
+        }
+    }
+}
+
 // CPU: collect this frame's visible NPC leaves + upload their bin meta. Parallels the
 // meta/indirect order so the render loop's leaf index c matches indirect[c].
 void CollectSkinned(u32 cur)
@@ -915,6 +1017,7 @@ void CollectSkinned(u32 cur)
     u32 n = (u32)s_skinCasters.size();
     if (n > kMaxSkinned) n = kMaxSkinned;
     s_skinCount = n;
+    PublishCasterChanges(n);
     if (!s_skinMetaPtr[cur] || n == 0) return;
     SkinMetaGPU* dst = (SkinMetaGPU*)s_skinMetaPtr[cur];
     for (u32 c = 0; c < n; ++c) {
@@ -963,6 +1066,7 @@ void RenderSkinnedCasters(VkCommandBuffer cmd, u32 cur)
     VkPipeline lastPipe = VK_NULL_HANDLE;
     for (u32 c = 0; c < s_skinCount; ++c) {
         const VsmSkinnedCaster& sc = s_skinCasters[c];
+        if (s_sunScene && sc.sun.ibAddr) continue;
         VkPipeline pipe = GetSkinnedPagePipeline(sc.stride);
         if (pipe == VK_NULL_HANDLE) continue;
         if (pipe != lastPipe) {
@@ -998,8 +1102,8 @@ bool CreateGrassBinPipeline()
 bool CreateGrassPageResources()
 {
     // Set groups per frame slot out of ONE pool: dyn-atlas draw + static-atlas (hybrid) draw.
-    if (!s_grassPage.Descriptors({ kSSBO, kSSBO, kUBO, kSSBO }, N * 2,
-                                 VK_SHADER_STAGE_VERTEX_BIT, "VSM.GrassPage")
+    if (!s_grassPage.Descriptors({ kSSBO, kSSBO, kUBO, kSSBO, kSSBO }, N * 2,
+                                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, "VSM.GrassPage")
      || !s_grassPage.Alloc(N, s_grassPageSet,  "VSM.GrassPage.dyn")
      || !s_grassPage.Alloc(N, s_grassPageSetS, "VSM.GrassPage.static"))
         return false;
@@ -1014,7 +1118,7 @@ bool CreateGrassPageResources()
 // Lazy: the pipeline LAYOUT needs the detail manager's diffuse set layout (set 1, for the
 // alpha test) which exists once the level + grass gfx pipeline are up. Pipeline needs the stride.
 // One creator, two variants: DYN atlas VS (wind) and STATIC atlas VS (_S grid, rigid).
-VkPipeline EnsureGrassPagePipelineFor(VkPipeline& pipe, VkShaderModule vs, u32 vstride)
+VkPipeline EnsureGrassPagePipelineFor(VkPipeline& pipe, VkShaderModule vs, u32 vstride, bool transmit)
 {
     if (pipe != VK_NULL_HANDLE) return pipe;
     if (vs == VK_NULL_HANDLE || s_grassPageFS == VK_NULL_HANDLE || vstride == 0) return VK_NULL_HANDLE;
@@ -1022,16 +1126,19 @@ VkPipeline EnsureGrassPagePipelineFor(VkPipeline& pipe, VkShaderModule vs, u32 v
         CDetailManager* dm = RImplementation.Details;
         VkDescriptorSetLayout diffuseL = dm ? dm->Vsm_GfxSetLayout() : VK_NULL_HANDLE;
         if (diffuseL == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-        // set0 = page data (VS), set1 = diffuse (FS) + s_waves (VS); push = wind + instanceBase
-        s_grassPage.layout = VK::MakePipelineLayout({ s_grassPage.setLayout, diffuseL }, sizeof(GrassPagePush),
+        // set0 = page data (VS), set1 = diffuse (FS) + s_waves (VS), set2 = lighting block (actor bend); push = wind + instanceBase
+        const VkDescriptorSetLayout envL = VK::EnvLight::GetBlockSetLayout();
+        if (envL == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        s_grassPage.layout = VK::MakePipelineLayout({ s_grassPage.setLayout, diffuseL, envL }, sizeof(GrassPagePush),
                                                    VK_SHADER_STAGE_VERTEX_BIT);
         if (s_grassPage.layout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     }
     // Mesh vertices only — the instance transform is PULLED from the VisibleSSBO by the
     // pair's local index (set 0 binding 3); a compacted pair list can't ride instance-rate
     // attributes (firstInstance can't remap non-contiguous instances).
+    auto thin = transmit ? g_ShaderManager->Load("vsm_leaf.frag.spv") : VK_NULL_HANDLE;
     pipe = VK::GfxPipelineBuilder(s_grassPage.layout)
-        .Vert(vs).Frag(s_grassPageFS)
+        .Vert(vs).Frag(thin ? thin : s_grassPageFS)
         .Binding(0, vstride)
         .Attr(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0)    // aPos
         .Attr(1, 0, VK_FORMAT_R32G32_SFLOAT,    12)   // aUV — alpha test
@@ -1042,18 +1149,27 @@ VkPipeline EnsureGrassPagePipelineFor(VkPipeline& pipe, VkShaderModule vs, u32 v
         .Build("VSM grass page stride=%u", vstride);
     return pipe;
 }
-VkPipeline EnsureGrassPagePipeline(u32 vstride)  { return EnsureGrassPagePipelineFor(s_grassPage.pipeline,  s_grassPageVS,  vstride); }
-VkPipeline EnsureGrassPagePipelineS(u32 vstride) { return EnsureGrassPagePipelineFor(s_grassPagePipeS, s_grassPageVSS, vstride); }
+VkPipeline EnsureGrassPagePipeline(u32 vstride)  { return EnsureGrassPagePipelineFor(s_grassPage.pipeline,  s_grassPageVS,  vstride, true); }
+VkPipeline EnsureGrassPagePipelineS(u32 vstride) { return EnsureGrassPagePipelineFor(s_grassPagePipeS, s_grassPageVSS, vstride, false); }
 
 // Frame-start clears/templates for the grass pair path (recorded inside MarkPages'
 // big fill block, before its transfer→compute barrier — NO barriers of its own):
 // zero the pair counters + stats, and write the per-type indirect templates
 // (indexCount from the type's mesh; instanceCount is copied from the counters
 // after the bin runs).
-// Words 0..38 are written by vsm_bin_work. Align the mesh bounds to a vec4.
-constexpr u32 kGrassBoundsOffset = 40;
+// Words 0..70 are written by vsm_bin_work. Align the mesh bounds to a vec4.
+constexpr u32 kGrassBoundsOffset = 72;
 struct GrassBounds { float center[4]; float extent[4]; };
-static_assert(kGrassMaxTypes == 32 && sizeof(GrassBounds) == 32);
+static_assert(kGrassMaxTypes == 64 && sizeof(GrassBounds) == 32);
+// The grass binning pass drops clumps over VSM_GRASS_FADE_NEAR..FAR when they may cast farther
+// than that and the level has a canopy map. Receivers need to know, so both ask here.
+bool GrassCasterFade()
+{
+    CDetailManager* dm = RImplementation.Details;
+    return ps_r_vsm_grass_dist > 20.f && dm && dm->GrassCoverage() && dm->GrassCoverage()->IsValid() &&
+        dm->GroundView() && dm->GroundSampler();
+}
+
 void GrassBinPrepare(VkCommandBuffer cmd, u32 cur)
 {
     if (!ps_r_vsm_grass || s_grassBin.pipeline == VK_NULL_HANDLE || !s_grassPairCnt) return;
@@ -1125,7 +1241,11 @@ void DispatchGrassBin(VkCommandBuffer cmd, u32 cur, bool dyn)
     gp.mode = !hybrid ? 2u : (dyn ? 0u : 1u);
     gp.diagnostics = BinDiagnostics();
     gp.camRange[0] = RV().vCameraPosition.x; gp.camRange[1] = RV().vCameraPosition.y;
-    gp.camRange[2] = RV().vCameraPosition.z; gp.camRange[3] = ps_r_vsm_grass_dist;
+    gp.camRange[2] = RV().vCameraPosition.z;
+    // Keep the original cast range on levels without a usable detail map.
+    // The squared range test is unchanged. Its sign enables the per-clump fade.
+    const bool fade = GrassCasterFade();
+    gp.camRange[3] = fade ? -ps_r_vsm_grass_dist : ps_r_vsm_grass_dist;
     VK::DescriptorWriter(s_grassBinSet[cur])
         .StorageBuffer(0, vis).StorageBuffer(1, ind).UniformBuffer(2, s_ubo[cur]->GetHandle())
         .StorageBuffer(3, s_dynPageTable->GetHandle()).StorageBuffer(4, s_grassPairs->GetHandle())
@@ -1149,16 +1269,21 @@ void RenderGrassCastersFor(VkCommandBuffer cmd, u32 cur, VkPipeline pipe, VkDesc
     CDetailManager* dm = RImplementation.Details;
     VkBuffer vis = dm->Vsm_VisibleSSBO();
     if (vis == VK_NULL_HANDLE || !pairs || !pairInd || pipe == VK_NULL_HANDLE || pairSection == 0) return;
+    const VkDescriptorSet env = VK::EnvLight::GetBlockSet();   // actor positions for the bend
+    if (env == VK_NULL_HANDLE) return;
 
     VK::DescriptorWriter(sets[cur])
         .StorageBuffer(0, pairs->GetHandle())
         .StorageBuffer(1, pageList->GetHandle())        // dyn or static list per variant
         .UniformBuffer(2, s_ubo[cur]->GetHandle())
+        .StorageBuffer(4, s_dynPageTable->GetHandle())
         .StorageBuffer(3, vis)                          // instance rows, pulled by pair local idx
         .Flush();
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_grassPage.layout, 0, 1, &sets[cur], 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_grassPage.layout, 2, 1, &env, 0, nullptr);
+    VkPipeline bound = pipe;
     GrassPagePush push{};
     dm->Vsm_WindPush(push.wind_params, push.wsetup_grass, push.wind_anim);   // static VS ignores the wind fields
     for (u32 i = 0; i < s_grassTypes; ++i) {
@@ -1166,6 +1291,17 @@ void RenderGrassCastersFor(VkCommandBuffer cmd, u32 cur, VkPipeline pipe, VkDesc
         if (!dm->Vsm_TypeMesh(i, mvb, mib, ic)) continue;
         VkDescriptorSet diffuse = dm->Vsm_TypeDiffuseSet(i);   // set 1 = grass diffuse (alpha test) + s_waves (wind)
         if (diffuse == VK_NULL_HANDLE) continue;
+        // Without packed leaf UVs thinBlade is always zero. Use the same
+        // moving vertices and alpha cutoff, without fragment storage writes.
+        VkPipeline wanted = pipe;
+        if (pipe == s_grassPage.pipeline && !dm->objects[i]->m_HasLeafUV) {
+            if (auto plain = EnsureGrassPagePipelineFor(s_grassPlain, s_grassPageVS, dm->Vsm_VertexStride(), false))
+                wanted = plain;
+        }
+        if (wanted != bound) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
+            bound = wanted;
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_grassPage.layout, 1, 1, &diffuse, 0, nullptr);
         VkDeviceSize z = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &mvb, &z);
@@ -1225,7 +1361,7 @@ namespace Diag
 // identical condition — one block now.
 void RecordReadbacks(VkCommandBuffer cmd)
 {
-    if (!ps_r_vsm_debug && ps_r_profiler <= 0) return;
+    if (!ps_r_vsm_throttle && !ps_r_vsm_debug && ps_r_profiler <= 0) return;
 
     MemBarrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -1236,9 +1372,12 @@ void RecordReadbacks(VkCommandBuffer cmd)
     VkBufferCopy rgz{ (VkDeviceSize)(kMaxPhysS + 1) * sizeof(u32), sizeof(u32), sizeof(u32) }; // gaze-refresh counter -> residRB[1]
     vkCmdCopyBuffer(cmd, s_dirtyList->GetHandle(), s_residRB->GetHandle(), 1, &rgz);
 
-    VkBufferCopy rc{ 0, 0, sizeof(u32) };                            // mark counter -> readback[0]  (pagesSeen feeds the throttle summary too)
+    const u32 slot = CommandManager.GetCurrentFrame() % N;
+    const VkDeviceSize offset = slot * 8 * sizeof(u32);
+    s_counterReady[slot] = true;
+    VkBufferCopy rc{ 0, offset, sizeof(u32) };                            // mark counter -> readback[0]  (pagesSeen feeds the throttle summary too)
     vkCmdCopyBuffer(cmd, s_counter->GetHandle(), s_readback->GetHandle(), 1, &rc);
-    VkBufferCopy ra{ 0, sizeof(u32), (VkDeviceSize)(1 + kLevels) * sizeof(u32) };   // dynAllocInfo -> readback[1..7]
+    VkBufferCopy ra{ 0, offset + sizeof(u32), (VkDeviceSize)(1 + kLevels) * sizeof(u32) };   // dynAllocInfo -> readback[1..7]
     vkCmdCopyBuffer(cmd, s_dynAllocInfo->GetHandle(), s_readback->GetHandle(), 1, &ra);
     if (!BinDiagnostics()) return;
     VkBufferCopy rb{ 0, 0, 8 * sizeof(u32) };                        // binStats -> binReadback[0..7]
@@ -1281,6 +1420,11 @@ void PrimeTrace()
 void Telemetry()
 {
     if ((!ps_r_vsm_debug && ps_r_profiler <= 0) || !s_residPtr) return;
+
+    if (s_readPtr) {   // dynamic page demand: the worst frame and the frames past the atlas
+        if (s_readPtr[1] > s_dynNeedMax) s_dynNeedMax = s_readPtr[1];
+        if (s_readPtr[1] > kMaxPhys) ++s_dynOverFrames;
+    }
 
     const u32 dirtyN = s_residPtr[0], wrongN = s_residPtr[2], gazeN = s_residPtr[1];
     s_dirtySum += dirtyN; s_wrongSum += wrongN; s_gazeSum += gazeN; s_rbFrames++;
@@ -1325,11 +1469,12 @@ void FrameLog(u32 casterN)
     const u32 dirty = s_residPtr ? s_residPtr[0] : 0u;
     const u32 wrongReq = s_residPtr ? s_residPtr[2] : 0u;   // scrolled-in pages wanting a redraw (pre-budget)
     const int dBudget = kVsmDirtyBudget;
-    Msg("[VK VSM] static: dirty=%u/%u rendered | wrong=%u%s budget=%d | bias=%u(%.2f) | mark=%u | mode=%s sun=%s | dyn demand=%u/%u",
+    Msg("[VK VSM] static: dirty=%u/%u rendered | wrong=%u%s budget=%d | bias=%u(%.2f) | mark=%u | mode=%s sun=%s | dyn demand=%u/%u max=%u over=%u fr",
         dirty, kMaxPhysS, wrongReq,
         (dBudget > 0 && wrongReq > (u32)dBudget) ? " [DEFERRING]" : "", dBudget,
         s_lodBias, s_throttleVal, s_readPtr[0], (ps_r_vsm_cache ? "cache" : "render-all"),
-        (s_sunMoving ? "moving" : "static"), s_readPtr[1], kMaxPhys);
+        (s_sunMoving ? "moving" : "static"), s_readPtr[1], kMaxPhys, s_dynNeedMax, s_dynOverFrames);
+    s_dynNeedMax = s_dynOverFrames = 0;
 
     if (s_binReadPtr) {
         if (s_clusterFrame)
@@ -1430,17 +1575,20 @@ bool Init()
 
     for (u32 i = 0; i < N; ++i)
         s_ubo[i] = HostBuf(sizeof(VsmParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, s_uboPtr[i]);
-    s_needed   = DevBuf((VkDeviceSize)kPageCount * sizeof(u32), kStore | kDst);
+    s_needed   = DevBuf((VkDeviceSize)kPageCount * sizeof(u32), kStore | kDst | kSrc);
+    s_neededPrev = DevBuf((VkDeviceSize)kPageCount * sizeof(u32), kStore | kDst | kSrc);
+    s_rmaskPrev  = DevBuf((VkDeviceSize)kPageCount * 2 * sizeof(u32), kStore | kDst | kSrc);
     s_rmask    = DevBuf((VkDeviceSize)kPageCount * 2 * sizeof(u32), kStore | kDst);   // receiver mask: 8×8 sampled cells per virtual page (48 KB)
     s_pageHits = DevBuf((VkDeviceSize)kPageCount * sizeof(u32), kStore | kDst);       // gaze refresh: per-page sampled-pixel counts (24 KB)
     s_counter  = DevBuf(sizeof(u32), kStore | kDst | kSrc);
-    s_readback = ReadbackBuf(8 * sizeof(u32), s_readPtr);
+    s_readback = ReadbackBuf(N * 8 * sizeof(u32), s_counterBase);
 
     // Allocation buffers + pipeline.
     s_pageTable = DevBuf((VkDeviceSize)kPageCount * sizeof(u32), kStore | kDst);
     s_pageList  = DevBuf((VkDeviceSize)kMaxPhysS * 4 * sizeof(u32), kStore);   // uvec4 per STATIC toroidal slot (6144)
     // Dynamic atlas's own demand-alloc table/list/info (rebuilt every frame).
-    s_dynPageTable = DevBuf((VkDeviceSize)kPageCount * sizeof(u32), kStore | kDst);
+    // 4M tagged leaf samples in the tail. Cleared with the table, retained on dyn-skip.
+    s_dynPageTable = DevBuf((VkDeviceSize)kDynWords * sizeof(u32), kStore | kDst);
     s_dynPageList  = DevBuf((VkDeviceSize)kMaxPhys * 4 * sizeof(u32), kStore);
     s_dynAllocInfo = DevBuf((VkDeviceSize)(1 + kLevels) * sizeof(u32), kStore | kDst | kSrc);
     s_dynPageUsed  = DevBuf((VkDeviceSize)kMaxPhys * sizeof(u32), kStore | kDst);
@@ -1449,7 +1597,8 @@ bool Init()
 
     // Toroidal STATIC residency buffers + pipelines (Phase 1b).
     s_physTile  = DevBuf((VkDeviceSize)kMaxPhysS * 2 * sizeof(u32), kStore | kDst);   // uvec2 per slot, persistent
-    s_slotDirty = DevBuf((VkDeviceSize)kMaxPhysS * sizeof(u32), kStore | kDst | kSrc);
+    // One extra 8x4 occupancy mask per level, reset by the same whole-buffer fill.
+    s_slotDirty = DevBuf((VkDeviceSize)(kMaxPhysS + kLevels) * sizeof(u32), kStore | kDst | kSrc);
     // +1 tail dword = the wrong-tile request counter (UE5's "counter shares the tail" trick:
     // the append guard is < kMaxPhysS so list writes never touch it; the frame-start fill
     // zeroes it, the debug readback copies it out). NOT in drawClear — [2]/[3] there are
@@ -1573,7 +1722,14 @@ bool NightFrozen() { return s_sunDown && AtlasReady() && MaskReady(); }
 // that frame (mark + atlas raster + resolve) is 21 of its 40 ms and not one page of
 // it is ever seen. Freeze it, and let the prime fill the atlas for the view the
 // player actually spawns into — which is also the direction the sweep never ends on.
-bool LoadScreenFrozen() { return Device.dwPrecacheFrame != 0; }
+// One frame of the countdown does run it: the page pipelines and the tree casters are
+// created by their first use, and that must not be the first frame the player sees.
+bool LoadScreenFrozen()
+{
+    constexpr u32 kWarmFrame = 8;   // before the countdown's floor of 12
+    if (PipelineCache::LoadScreen() && Device.dwPrecacheTotal - Device.dwPrecacheFrame == kWarmFrame) return false;
+    return Device.dwPrecacheFrame != 0;
+}
 
 void BeginFrame(const Fvector& camPos, VkExtent2D screen)
 {
@@ -1613,6 +1769,10 @@ void BeginFrame(const Fvector& camPos, VkExtent2D screen)
     // react fast to an overload spike, recover slowly — each recovery step re-renders the
     // finer level's pages, so trickling it keeps that burst inside the dirty budget.
     {
+        // Only read the completed frame-in-flight slot, never the active GPU writer.
+        const u32 counterSlot = CommandManager.GetCurrentFrame() % N;
+        s_readPtr = s_counterReady[counterSlot] && s_counterBase ? s_counterBase + 8 * counterSlot : nullptr;
+        s_counterReady[counterSlot] = false;
         // Cost sample — taken even with the throttle OFF so an A/B baseline log carries
         // the exact same telemetry (cost avg/max, over-budget %).
         const VK::Prof::ZoneStat* zs = nullptr;
@@ -1636,7 +1796,7 @@ void BeginFrame(const Fvector& camPos, VkExtent2D screen)
         }
         if (ps_r_vsm_throttle && ps_r_vsm_cache) {
             if (cost >= 0.f) {
-                float step = (cost - ps_r_vsm_throttle_budget) * 0.15f;   // response gain
+                float step = s_settleFrames ? 0.f : (cost - ps_r_vsm_throttle_budget) * 0.15f;   // response gain
                 if (step >  0.10f) step =  0.10f;
                 if (step < -0.01f) step = -0.01f;
                 s_throttleVal += step;
@@ -1652,6 +1812,24 @@ void BeginFrame(const Fvector& camPos, VkExtent2D screen)
         const u32 prevBias = s_lodBias;
         ++s_thFrameNo;
         const bool held = ps_r_vsm_throttle && ps_r_vsm_cache && s_thFrameNo < s_thHoldUntil;
+        if (ps_r_vsm_throttle && ps_r_vsm_cache) {
+            const float budget = ps_r_vsm_throttle_budget;
+            if (s_readPtr && cost > 0.f && !s_settleFrames) {
+                const float pages = float(s_readPtr[1]);
+                if (!s_lodBias && cost > budget && pages > 0.f)
+                    s_pageLimit = pages * budget / cost;
+                // A finer level covers the same area with four times the pages.
+                const float byArea = s_pageLimit > 0.f ? 4.f * pages * budget / s_pageLimit : 0.f;
+                const float predicted = _max(2.5f * cost, byArea);
+                s_fineEstimate += .05f * (predicted - s_fineEstimate);
+                if (s_lodBias == 1 && s_fineEstimate < .72f * budget)
+                    s_fineHeadroom = _min(s_fineHeadroom + 1u, 90u);
+                else
+                    s_fineHeadroom = 0;
+            }
+            if (s_lodBias == 1 && s_fineHeadroom < 90)
+                s_throttleVal = _max(s_throttleVal, .76f);
+        }
         if (held && s_lodBias > 0u && s_throttleVal < float(s_lodBias) - 0.24f)
             s_throttleVal = float(s_lodBias) - 0.24f;   // park at the deadband edge
         if (s_thProbeFrame && s_thFrameNo - s_thProbeFrame > kProbeWindow) {
@@ -1670,6 +1848,15 @@ void BeginFrame(const Fvector& camPos, VkExtent2D screen)
             s_lodBias--;
             s_thProbeFrame = s_thFrameNo;
         }
+        if (prevBias != s_lodBias) {
+            s_settleFrames = kBiasPhases + N;
+            s_fineHeadroom = 0;
+        } else if (s_settleFrames) {
+            --s_settleFrames;
+        }
+        const u32 target = s_lodBias * kBiasPhases;
+        if (s_biasPhase < target) ++s_biasPhase;
+        if (s_biasPhase > target) --s_biasPhase;
         s_thBiasHist[s_lodBias >= 2u ? 2u : s_lodBias]++;
         if (s_lodBias != prevBias)   // rare + THE key A/B event → always log
             Msg("[VK VSM] throttle: bias %u -> %u (ctl=%.2f, VSMtotal=%.2fms, budget=%.2f)",
@@ -1709,6 +1896,7 @@ void BeginFrame(const Fvector& camPos, VkExtent2D screen)
     const u32 cur = s_frame % N;
     s_frame++;
     s_curSlot = cur;   // MarkPages / RenderAtlas / receivers all reuse this slot's UBO
+    s_markedPrev = false;
 
     // ---- Sun direction (same env source as Pass_SunShadow). NIGHT test: the sun is
     // below the horizon → it casts NO direct light on the scene (occluded by the
@@ -1759,6 +1947,23 @@ void BeginFrame(const Fvector& camPos, VkExtent2D screen)
     Fvector eye; eye.set(0.f, 0.f, 0.f);
     Fmatrix view; view.build_camera_dir(eye, sd, up);
 
+    // Rotate the shadow lattice about the viewer at a sun step. A rotation
+    // about world zero otherwise slides nearby shadows several texels at once
+    // far from level origin. Keep translation fixed between steps, including
+    // while walking. A new time of day starts a fresh coordinate system.
+    if (s_pbPrevOk && sd.distance_to_sqr(s_prevSunDir) < 0.001f * 0.001f) {
+        if (sd.x == s_prevSunDir.x && sd.y == s_prevSunDir.y && sd.z == s_prevSunDir.z) {
+            view = s_sunView;
+        } else {
+            Fvector before, after;
+            s_sunView.transform_tiny(before, camPos);
+            view.transform_tiny(after, camPos);
+            view._41 = before.x - after.x;
+            view._42 = before.y - after.y;
+            view._43 = before.z - after.z;
+        }
+    }
+
     s_sunView = view;   // for MarkPages' transition-sphere light transforms
 
     Fvector camL; view.transform_tiny(camL, camPos);   // camera in light space
@@ -1782,6 +1987,10 @@ void BeginFrame(const Fvector& camPos, VkExtent2D screen)
         const float stepDeg = acosf(dp) * 57.29578f;
         if (stepDeg > s_sunStepMax) s_sunStepMax = stepDeg;
     }
+    // Keep the stagger running until each cache phase had a chance to update.
+    if (s_sunMoving) s_sunTransition = (u32)_max(ps_r_vsm_cache_refresh, 1);
+    else if (s_sunTransition) --s_sunTransition;
+    s_sunMoving = s_sunTransition > 0;
     s_prevSunDir = sd;
 
     VsmParams params{};
@@ -1840,6 +2049,9 @@ void BeginFrame(const Fvector& camPos, VkExtent2D screen)
                                              // no ground in that atlas → tiny epsilon; the shared 0.0003 (=0.6 m
                                              // at the 2000 m z-range) ate every grass shadow below ~knee height
 
+    params.grassFade[0] = ps_r_vsm_grass && GrassCasterFade() ? 1.f : 0.f;
+
+    if (s_maskValid && s_maskFrame + 1u == s_frame) params.fog = s_previousField;
     if (s_uboPtr[cur]) memcpy(s_uboPtr[cur], &params, sizeof(params));
 
     // ---- Cadence ALIGNMENT GATE. The frozen dyn atlas is valid ONLY for the sun angle +
@@ -1935,6 +2147,7 @@ bool RebuildClusterCandidates(float errB0)
         VkBuffer vb, ib; u32 stride; VkIndexType iType; u32 eOff, eCnt; bool at;
         const WorldMaterial* mat = nullptr; u32 tcOffset = 0;
         if (!WorldGPU::GetGroupShadow(g, vb, ib, stride, iType, eOff, eCnt, at, &mat, &tcOffset)) continue;
+        if (mat && mat->overlay) continue;
         if (eCnt == 0 || at != (pass == 1)) continue;
         if (at) {
             if (!atOn || !mat || mat->set == VK_NULL_HANDLE) continue;
@@ -1995,11 +2208,177 @@ bool RebuildClusterCandidates(float errB0)
     return true;
 }
 
+void MarkLastFrame(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen)
+{
+    s_markedPrev = false;
+    if (!ps_r_vsm_grass_receive || !Enabled() || sceneDepth == VK_NULL_HANDLE) return;
+    // Only the picture of the frame just before this one, at the same size.
+    if (s_markedFrame + 1 != s_frame || s_markedExtent.width != screen.width || s_markedExtent.height != screen.height) return;
+    // The same 10 m camera cut as DLSS: after a jump the old picture asks for pages of another place, and
+    // they compete with this view's pages for the static redraw budget.
+    constexpr float kCutDistSq = 10.f * 10.f;
+    if (s_curCamPos.distance_to_sqr(s_markedCamPos) > kCutDistSq) return;
+    const u32 cur = s_curSlot;
+    const int zone = VK::Prof::ZoneBegin(cmd, "VSM/MarkPrev");
+    VK::SceneDepthToSampled(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    VK::DescriptorWriter(s_markPrevSet[cur])
+        .ImageSampler (0, sceneDepth, s_depthSampler)
+        .UniformBuffer(1, s_ubo[cur]->GetHandle())
+        .StorageBuffer(2, s_neededPrev->GetHandle())
+        .StorageBuffer(3, s_counter->GetHandle())
+        .StorageBuffer(4, s_rmaskPrev->GetHandle())
+        .StorageBuffer(5, s_pageHits->GetHandle())
+        .Flush();
+    MemBarrier(cmd, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdFillBuffer(cmd, s_neededPrev->GetHandle(), 0, VK_WHOLE_SIZE, 0u);
+    vkCmdFillBuffer(cmd, s_rmaskPrev->GetHandle(), 0, VK_WHOLE_SIZE, 0u);
+    vkCmdFillBuffer(cmd, s_counter->GetHandle(), 0, VK_WHOLE_SIZE, 0u);   // MarkPages keeps counting from here
+    MemBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_mark.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_mark.layout, 0, 1, &s_markPrevSet[cur], 0, nullptr);
+    MarkPush pc{};
+    pc.invViewProj.invert_44(s_markedViewProj);
+    pc.screen[0] = (float)screen.width; pc.screen[1] = (float)screen.height;
+    pc.screen[2] = 1.0f / (float)screen.width; pc.screen[3] = 1.0f / (float)screen.height;
+    const u32 markStep = ps_r_vsm_mark_half ? 2u : 1u;
+    pc.markStep = markStep;
+    pc.lodBias  = s_biasPhase;
+    pc.rmaskOn  = 1u;
+    pc.gazeOn   = 0u;   // refresh priority counts this frame's pixels only
+    vkCmdPushConstants(cmd, s_mark.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd, ((screen.width + markStep - 1) / markStep + 7) / 8, ((screen.height + markStep - 1) / markStep + 7) / 8, 1);
+    VK::SceneDepthToAttachment(cmd);
+    VK::Prof::ZoneEnd(cmd, zone);
+    s_markedPrev = true;
+}
+
+static bool SunLayouts()
+{
+    if (s_sun.layout && s_wind.layout) return true;
+    const auto tex = RTWorld::TexSetLayout();
+    if (tex && s_sun.Sets({kTex, kTex, kSSBO, kUBO, kTex, kImg, kUBO, kTex, kSSBO, kSSBO,
+                          VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kSSBO, kSSBO, kSSBO, kSSBO, kSSBO},
+                         N, s_sunSet, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, "Sun.Resolve")) {
+        s_sun.layout = MakePipelineLayout({s_sun.setLayout, tex}, sizeof(u32));
+        if (s_sun.layout && RTWorld::SunWindLayout(s_wind, s_windSet, N)) return true;
+    }
+    s_sun.Destroy();
+    s_wind.Destroy();
+    return false;
+}
+
+void RequestSunPipelines()
+{
+    // Let the base scene finish its first load-screen builds before the optional variants.
+    if (!ps_r_sun_rays || !ps_r_vsm_tree_wind || !Wanted() || !RTScene::Supported() ||
+        !RTScene::Ready() || !RTWorld::Ready() || !s_maskImage[0] ||
+        s_buildingSun.load() || s_sunFailed || s_sun.pipeline || !RTWorld::TexSet() || !g_ShaderManager) return;
+    if (!SunLayouts()) return;
+    if (RImplementation.Details) RImplementation.Details->RequestSunGrass();
+    PipelineCache::RequestBuild(s_buildingSun, [] {
+        // Keep file I/O and module creation off the render thread and its module cache.
+        CVulkanSPIRVLoader modules;
+        const auto mask = modules.Load("vsm_resolve_rays.comp.spv");
+        const auto wind = modules.Load("rt_sun_tree.comp.spv");
+        if (!mask || !wind) { s_sunFailed = true; return; }
+        s_sun.pipeline = CreateComputePipeline(mask, s_sun.layout, "Sun.Resolve");
+        s_wind.pipeline = CreateComputePipeline(wind, s_wind.layout, "Sun.Wind");
+        s_sunFailed = !s_sun.pipeline || !s_wind.pipeline;
+    });
+}
+
+VkBuffer GetSunField() { return s_sunField.GetHandle(); }
+static VkDescriptorSet s_grassSun{};
+VkDescriptorSet GetSunSet() { return s_grassSun; }
+VkDescriptorSetLayout GetSunLayout() { return s_sun.setLayout; }
+
+void BeginSunFrame()
+{
+    s_grassSun = VK_NULL_HANDLE;
+    const u32 slot = CommandManager.GetCurrentFrame() % N;
+    const bool enabled = ps_r_sun_rays && ps_r_vsm_tree_wind && Wanted() && RTScene::Supported();
+    RTDyn::BeginSunFrame(enabled);
+    RTWorld::BeginSunFrame(enabled);
+    s_oldField[slot].Destroy();
+    if (!enabled) {
+        if (GetSunField()) s_oldField[slot].AdoptFrom(s_sunField);
+        s_previousField = {};
+        s_sunScene = VK_NULL_HANDLE;
+    } else if (!GetSunField()) {
+        s_sunField.Create(kSunBytes + sizeof(SunTiles), kStore | kDst, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+    }
+}
+
+static bool SunAvailable()
+{
+    if (!GetSunField() || !ps_r_sun_rays || !ps_r_vsm_tree_wind || !RTScene::Supported() || !RTScene::Ready() ||
+        !RTWorld::Ready() || !RTWorld::TexSet() || !RTWorld::AlbedoBuffer() || !s_maskImage[0] ||
+        !RImplementation.Trees || !RImplementation.Trees->IsBuilt()) return false;
+    // The load screen schedules optional jobs after the base set.
+    if (!ps_r_prewarm_async || !PipelineCache::LoadScreen()) RequestSunPipelines();
+    return !s_buildingSun.load() && s_sun.pipeline && s_wind.pipeline;
+}
+
+static void PrepareSun(VkCommandBuffer cmd, u32 cur)
+{
+    const int zone = VK::Prof::ZoneBegin(cmd, "Sun/Wind");
+    Fvector eye;
+    s_sunView.transform_tiny(eye, s_curCamPos);
+    const float pitch = 2.f * SunRadius / kSunSide;
+    const float x = floorf(eye.x / (2.f * pitch)) * (2.f * pitch) - SunRadius;
+    const float y = floorf(eye.y / (2.f * pitch)) * (2.f * pitch) - SunRadius;
+    Fmatrix tiles = s_sunView;
+    tiles._41 -= x; tiles._42 -= y; tiles._43 -= eye.z + SunRadius;
+    SunTiles bits{};
+    static xr_vector<PreSkinRtLeaf> leaves;
+    leaves.clear();
+    // The raster indirect buffer limit does not apply to ray geometry.
+    for (const auto& sc : s_skinCasters) {
+        if (!sc.sun.ibAddr) continue;
+        leaves.push_back(sc.sun);
+        // Same conservative animated bounds as the raster bins, plus the solar disc.
+        Fvector p;
+        tiles.transform_tiny(p, sc.sphere_P);
+        const float r = sc.sphere_R + _max(0.f, sc.sphere_R - p.z) * tanf(deg2rad(0.265f));
+        for (int j = _max(0, iFloor(p.y - r)); j <= _min(kTiles - 1, iFloor(p.y + r)); ++j)
+            for (int k = _max(0, iFloor(p.x - r)); k <= _min(kTiles - 1, iFloor(p.x + r)); ++k)
+                bits[j][k / 32] |= 1u << (k % 32);
+    }
+    MemBarrier(cmd, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+               VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdUpdateBuffer(cmd, GetSunField(), kSunBytes, sizeof(bits), bits);
+    MemBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    const bool ok = RTWorld::GatherSun(cmd, s_forest, s_wind, s_windSet[CommandManager.GetCurrentFrame() % N],
+                                       tiles, GetSunField(), kSunBytes);
+    VK::Prof::ZoneEnd(cmd, zone);
+    if (!ok) return;
+    s_sunScene = RTDyn::BuildSun(cmd, leaves, s_forest.address, s_forest.triangles);
+    if (!s_sunScene) return; // retain both raster paths
+    // Unused W components carry a texel-snapped field around the camera.
+    auto* params = static_cast<VsmParams*>(s_uboPtr[cur]);
+    params->level[0][3] = float(kSunSide);
+    params->level[1][3] = x;
+    params->level[2][3] = y;
+    params->level[3][3] = pitch;
+}
+
 void MarkPages(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen, const Fmatrix& viewProj)
 {
     if (!Enabled() || sceneDepth == VK_NULL_HANDLE || screen.width == 0 || screen.height == 0) return;
     // (cadence: static parts below run every frame; the dynamic ones are gated on !s_dynSkip)
     const u32 cur = s_curSlot;
+
+    s_sunScene = VK_NULL_HANDLE;
+    const bool rays = s_uboPtr[cur] && SunAvailable();
+    if (rays || s_sunMode) s_dynSkip = false;
+    if (rays != s_sunMode) {
+        InvalidateCache();
+        s_sunMode = rays;
+    }
 
     // Phase 3: pick this frame's opaque-static bin/render path. Snapshotted so
     // RenderAtlas reads the SAME decision (a live cvar flip between the two
@@ -2059,11 +2438,22 @@ void MarkPages(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen, c
                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                VK_PIPELINE_STAGE_TRANSFER_BIT);
-    vkCmdFillBuffer(cmd, s_needed->GetHandle(),          0, VK_WHOLE_SIZE, 0u);
-    vkCmdFillBuffer(cmd, s_counter->GetHandle(),         0, VK_WHOLE_SIZE, 0u);
-    vkCmdFillBuffer(cmd, s_rmask->GetHandle(), 0, VK_WHOLE_SIZE, 0u);      // receiver mask reset
+    // needed[] / rmask start from last frame's requests when MarkLastFrame took them (its write ->
+    // transfer read is covered by the barrier above), else empty.
+    if (s_markedPrev) {   // the unique-page counter goes on from last frame's requests
+        const VkBufferCopy pages{ 0, 0, (VkDeviceSize)kPageCount * sizeof(u32) };
+        const VkBufferCopy cells{ 0, 0, (VkDeviceSize)kPageCount * 2 * sizeof(u32) };
+        vkCmdCopyBuffer(cmd, s_neededPrev->GetHandle(), s_needed->GetHandle(), 1, &pages);
+        vkCmdCopyBuffer(cmd, s_rmaskPrev->GetHandle(), s_rmask->GetHandle(), 1, &cells);
+    } else {
+        vkCmdFillBuffer(cmd, s_needed->GetHandle(),  0, VK_WHOLE_SIZE, 0u);
+        vkCmdFillBuffer(cmd, s_counter->GetHandle(), 0, VK_WHOLE_SIZE, 0u);
+        vkCmdFillBuffer(cmd, s_rmask->GetHandle(),   0, VK_WHOLE_SIZE, 0u);    // receiver mask reset
+    }
+    s_markedPrev = false;
+    s_markedViewProj = viewProj; s_markedExtent = screen; s_markedFrame = s_frame; s_markedCamPos = s_curCamPos;
     vkCmdFillBuffer(cmd, s_pageHits->GetHandle(), 0, VK_WHOLE_SIZE, 0u);   // gaze hit counts reset
-    if (!s_dynSkip) vkCmdFillBuffer(cmd, s_dynPageTable->GetHandle(), 0, VK_WHOLE_SIZE, 0xFFFFFFFFu);  // UNMAPPED (frozen on dyn-skip)
+    if (!s_dynSkip) vkCmdFillBuffer(cmd, s_dynPageTable->GetHandle(), 0, kDynWords * sizeof(u32), 0xFFFFFFFFu);  // UNMAPPED (frozen on dyn-skip)
     if (!s_dynSkip) vkCmdFillBuffer(cmd, s_dynAllocInfo->GetHandle(), 0, VK_WHOLE_SIZE, 0u);
     vkCmdFillBuffer(cmd, s_vsmGroupCount->GetHandle(),   0, VK_WHOLE_SIZE, 0u);
     if (s_clCount) vkCmdFillBuffer(cmd, s_clCount->GetHandle(), 0, VK_WHOLE_SIZE, 0u);   // Phase 3 cluster-group counts
@@ -2106,18 +2496,33 @@ void MarkPages(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen, c
                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     // MARK: which pages do visible pixels need?
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_mark.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_mark.layout, 0, 1, &s_markSet[cur], 0, nullptr);
+    // Borrow set 0 from VSM and set 1 from DDGI. No extra bindings on the normal path.
+    const auto demand = VK::DDGI::SharedMarkLayout();
+    if (demand && !s_buildingJoint.load() && !s_jointTried) {
+        if (!s_jointMark.layout) s_jointMark.layout = VK::MakePipelineLayout({ s_mark.setLayout, demand }, sizeof(MarkPush));
+        // Until it is ready both marks run apart, as they do without it.
+        PipelineCache::RequestBuild(s_buildingJoint, [] {
+            CVulkanSPIRVLoader modules;
+            const auto cs = s_jointMark.layout ? modules.Load("vsm_mark_ddgi.comp.spv") : VK_NULL_HANDLE;
+            if (cs) s_jointMark.pipeline = CreateComputePipeline(cs, s_jointMark.layout, "VSM.DDGI");
+            s_jointTried = true;
+        });
+    }
+    const bool fused = demand && !s_buildingJoint.load() && s_jointMark.pipeline;
+    const auto& mark = fused ? s_jointMark : s_mark;
+    const VkDescriptorSet sets[] = { s_markSet[cur], fused ? VK::DDGI::BeginMark(cmd) : VK_NULL_HANDLE };
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mark.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mark.layout, 0, fused ? 2 : 1, sets, 0, nullptr);
     MarkPush pc{};
     pc.invViewProj.invert_44(viewProj);   // FULL 4x4 inverse — viewProj is projective (Fmatrix::invert is affine-only 4x3 → garbage)
     pc.screen[0] = (float)screen.width; pc.screen[1] = (float)screen.height;
     pc.screen[2] = 1.0f / (float)screen.width; pc.screen[3] = 1.0f / (float)screen.height;
     const u32 markStep = ps_r_vsm_mark_half ? 2u : 1u;
     pc.markStep = markStep;
-    pc.lodBias  = s_lodBias;   // throttle: mark N levels coarser (receivers walk to the finest mapped)
+    pc.lodBias  = s_biasPhase;   // throttle: mark N levels coarser (receivers walk to the finest mapped)
     pc.rmaskOn  = 1u;   // receiver mask: record sampled 8×8 cells too
     pc.gazeOn   = ps_r_vsm_cache ? 1u : 0u;   // gaze refresh: count samples per page (pointless with the cache off)
-    vkCmdPushConstants(cmd, s_mark.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdPushConstants(cmd, mark.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     const u32 mw = (screen.width  + markStep - 1) / markStep;
     const u32 mh = (screen.height + markStep - 1) / markStep;
     vkCmdDispatch(cmd, (mw + 7) / 8, (mh + 7) / 8, 1);
@@ -2131,12 +2536,11 @@ void MarkPages(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen, c
     // RESIDENCY (static, toroidal): map each needed page to its fixed slot + flag dirty pages
     // (slot holds a different tile, or a round-robin refresh is due). forceDirty when cache is
     // OFF → mark every visible page dirty = render-all baseline for A/B.
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resid.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resid.layout, 0, 1, &s_residSet, 0, nullptr);
     ResidPush rp{};
     for (u32 L = 0; L < kLevels; ++L) { rp.pageBase[2 * L] = s_pageBase[L][0]; rp.pageBase[2 * L + 1] = s_pageBase[L][1]; }
     rp.frame = s_frame; rp.refreshN = (u32)ps_r_vsm_cache_refresh;
-    rp.sunMoving = s_sunMoving ? 1u : 0u; rp.forceDirty = (ps_r_vsm_cache != 0) ? 0u : 1u;
+    rp.sunMoving = s_sunMoving ? 1u : 0u; // Bit 0 disables caching. Bit 1 validates pages entering the new level.
+    rp.forceDirty = !ps_r_vsm_cache ? 1u : (s_settleFrames ? 2u : 0u);
     // Tree wind-hybrid transitions → invalidation circles: static pages a boundary-crossing
     // tree overlaps re-render THIS frame (its rigid shadow appears/disappears without ghosts).
     rp.inval[3] = ps_r_vsm_base / float(kPagesAxis);   // L0 page width (m); pw(L) = this * 2^L
@@ -2160,13 +2564,22 @@ void MarkPages(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen, c
     // Near-set + static↔dyn transition circles: freeze on dyn-skip so no tree flips
     // static↔dyn while the dyn atlas is frozen (a flip would double- or lose-shadow it).
     if (!s_dynSkip && RImplementation.Trees && RImplementation.Trees->IsBuilt()) {
-        RImplementation.Trees->VsmUpdateNearSet(s_sunView);
+        RImplementation.Trees->VsmUpdateNearSet(s_sunView, rays);
+        if (rays) {
+            PrepareSun(cmd, cur);
+            if (!s_sunScene) RImplementation.Trees->VsmUpdateNearSet(s_sunView, false);
+        }
         Fvector4 sph[4]; const u32 nInv = RImplementation.Trees->VsmPopTransitions(sph, 4);
         for (u32 i = 0; i < nInv; ++i) {
-            Fvector l; s_sunView.transform_tiny(l, Fvector{ sph[i].x, sph[i].y, sph[i].z });
+            const Fvector center{ sph[i].x, sph[i].y, sph[i].z };
+            DDGI::GeometryChanged(center, sph[i].w);
+            Fvector l; s_sunView.transform_tiny(l, center);
             rp.inval[i * 4 + 0] = l.x; rp.inval[i * 4 + 1] = l.y; rp.inval[i * 4 + 2] = sph[i].w;
         }
     }
+    // GatherSun binds a different compute pipeline and descriptor set.
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resid.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resid.layout, 0, 1, &s_residSet, 0, nullptr);
     vkCmdPushConstants(cmd, s_resid.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
     vkCmdDispatch(cmd, (kPageCount + 63) / 64, 1, 1);
 
@@ -2198,7 +2611,15 @@ void MarkPages(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen, c
     if (!s_dynSkip) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_alloc.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_alloc.layout, 0, 1, &s_dynAllocSet, 0, nullptr);
-        vkCmdDispatch(cmd, (kPageCount + 63) / 64, 1, 1);
+        // Finest level first: an overfull atlas drops the coarsest pages (vsm_alloc).
+        for (u32 level = 0; level < kLevels; ++level) {
+            if (level)
+                MemBarrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            const u32 firstPage = level * kPagesPerLvl;
+            vkCmdPushConstants(cmd, s_alloc.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(firstPage), &firstPage);
+            vkCmdDispatch(cmd, kPagesPerLvl / 64, 1, 1);
+        }
     }
     VK::Prof::ZoneEnd(cmd, zResid);
     const int zBins = VK::Prof::ZoneBegin(cmd, "VSM/Bins");
@@ -2444,6 +2865,7 @@ void RenderAtlas(VkCommandBuffer cmd)
     VK::DescriptorWriter(s_renderSet[cur])
         .StorageBuffer(0, s_pageList->GetHandle())
         .StorageBuffer(1, s_casterPages->GetHandle())
+        .StorageBuffer(3, InstanceGPU::HDTransforms() ? InstanceGPU::HDTransforms() : s_pageList->GetHandle())
         .UniformBuffer(2, s_ubo[cur]->GetHandle())
         .Flush();
 
@@ -2475,7 +2897,9 @@ void RenderAtlas(VkCommandBuffer cmd)
             const ClCombo& cb = s_clCombos[g];
             if (cb.count == 0) continue;
             const bool at = cb.mat != nullptr;   // AT combos are sorted after every opaque one
-            VkPipeline pipe = at ? GetPageATPipeline(cb.stride, cb.tcOffset) : GetPagePipeline(cb.stride);
+            const bool hdAT=at && cb.mat->instanceCaster;
+            const auto textures=hdAT ? WorldGPU::CurrentBindless() : VK_NULL_HANDLE;
+            VkPipeline pipe = at ? GetPageATPipeline(cb.stride, cb.tcOffset, hdAT, textures!=VK_NULL_HANDLE) : GetPagePipeline(cb.stride,cb.vb);
             if (pipe == VK_NULL_HANDLE) continue;
             if (at && cb.mat->set == VK_NULL_HANDLE) continue;
             if (pipe != lastPipe) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); lastPipe = pipe; }
@@ -2483,10 +2907,11 @@ void RenderAtlas(VkCommandBuffer cmd)
                 // AT layout has push constants the opaque layout lacks → set 0
                 // compatibility breaks at the first AT combo; rebind both sets
                 // (0 = page routing, 1 = the material's diffuse) per material.
-                VkDescriptorSet sets[2] = { s_renderSet[cur], cb.mat->set };
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_renderATLayout, 0, 2, sets, 0, nullptr);
+                const auto layout=textures ? hdCutoutLayout : s_renderATLayout;
+                VkDescriptorSet sets[2] = { s_renderSet[cur], textures ? textures : cb.mat->set };
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0, nullptr);
                 PageATPush pcAT{ { 1.0f / 1024.0f, 1.0f / 1024.0f }, cb.mat->alphaRef, 0.f };
-                vkCmdPushConstants(cmd, s_renderATLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                    0, sizeof(pcAT), &pcAT);
                 lastMat = cb.mat;
             }
@@ -2501,7 +2926,7 @@ void RenderAtlas(VkCommandBuffer cmd)
     else for (u32 g = 0; g < groupN; ++g) {
         VkBuffer vb, ib; u32 stride; VkIndexType iType;
         if (!VK::ShadowGPU::GetGroupBind(g, vb, ib, stride, iType)) continue;
-        VkPipeline pipe = GetPagePipeline(stride);
+        VkPipeline pipe = GetPagePipeline(stride,vb);
         if (pipe == VK_NULL_HANDLE) continue;
         if (pipe != lastPipe) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); lastPipe = pipe; }
         VkDeviceSize z = 0;
@@ -2533,6 +2958,8 @@ void RenderAtlas(VkCommandBuffer cmd)
         ImageBarrier(cmd, s_dynImage, s_dynFirst ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
         s_dynFirst = false;
+        MemBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         beginAtlas(s_dynView, VK_ATTACHMENT_LOAD_OP_CLEAR, dw, dh);
         const int zNPC = VK::Prof::ZoneBegin(cmd, "VSM/DynNPC");
         RenderSkinnedCasters(cmd, cur);   // viewport/scissor/bias already set by beginAtlas
@@ -2556,6 +2983,8 @@ void RenderAtlas(VkCommandBuffer cmd)
         VK::Prof::ZoneEnd(cmd, zDynTree);
         vkCmdEndRendering(cmd);
         atlasToRead(s_dynImage);
+        MemBarrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     }
 
     Diag::SplitCounts();
@@ -2571,7 +3000,8 @@ void ResolveMask(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen,
     if (s_maskImage[0] == VK_NULL_HANDLE || !AtlasReady()) return;   // need mask targets + a rendered atlas
     const u32 cur  = s_curSlot;
     const u32 prev = (cur + N - 1) % N;
-    const bool histOK = ps_r_vsm_temporal && s_maskValid;
+    // A skipped resolve breaks the correspondence between prev and the saved matrix.
+    const bool histOK = ps_r_vsm_temporal && s_maskValid && s_maskFrame + 1u == s_frame;
 
     // ---- Resolve UBO (matrices + cameras + screen + blend params).
     ResolveParams rp{};
@@ -2620,6 +3050,12 @@ void ResolveMask(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen,
     // taps deviate by ~1/sqrt(taps) on their own, so that clamp would pin the
     // history to the noise and defeat the accumulation that denoises it.
     if (softOn) rp.params2[0] = ps_r_vsm_soft_clamp;
+    // Weight up to four old samples while refreshing the new projection. Disocclusions,
+    // motion and dynamic shadows retain their usual rejection paths.
+    if (histOK && s_sunTransition && ps_r_vsm_cache_refresh > 0) {
+        rp.params[0] = _max(histW, float(_min(s_sunTransition, 4u)) / float(_min(s_sunTransition, 4u) + 1u));
+        rp.params2[0] = _max(rp.params2[0], 0.5f);
+    }
     if (s_resolveUboPtr[cur]) memcpy(s_resolveUboPtr[cur], &rp, sizeof(rp));
 
     // ---- First use of each slot since (re)create: UNDEFINED → GENERAL (so both the
@@ -2633,7 +3069,23 @@ void ResolveMask(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen,
                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     // ---- Descriptor set.
-    VK::DescriptorWriter(s_resolveSet[cur])
+    const VkDescriptorSet set = s_sunScene ? s_sunSet[CommandManager.GetCurrentFrame() % N] : s_resolveSet[cur];
+    if (s_sunScene) {
+        VkWriteDescriptorSetAccelerationStructureKHR as{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        as.accelerationStructureCount = 1;
+        as.pAccelerationStructures = &s_sunScene;
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &as};
+        write.dstSet = set;
+        write.dstBinding = 10;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        vkUpdateDescriptorSets(VulkanHW.m_Device, 1, &write, 0, nullptr);
+        VK::DescriptorWriter(set).StorageBuffer(11, s_forest.positions).StorageBuffer(12, s_forest.attributes)
+            .StorageBuffer(13, RTWorld::AlbedoBuffer())
+            .StorageBuffer(14, GetSunField(), kSunBytes)
+            .StorageBuffer(15, GetSunField(), sizeof(SunTiles), kSunBytes).Flush();
+    }
+    VK::DescriptorWriter(set)
         .ImageSampler (0, sceneDepth,       s_depthSampler)
         .ImageSampler (1, s_atlasView,      s_atlasSampler)
         .StorageBuffer(2, s_pageTable->GetHandle())
@@ -2646,17 +3098,41 @@ void ResolveMask(VkCommandBuffer cmd, VkImageView sceneDepth, VkExtent2D screen,
         .StorageBuffer(9, s_dynPageUsed->GetHandle())
         .Flush();
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolve.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolve.layout, 0, 1, &s_resolveSet[cur], 0, nullptr);
+    const auto& prog = s_sunScene ? s_sun : s_resolve;
+    VkDescriptorSet sets[] = {set, s_sunScene ? RTWorld::TexSet() : VK_NULL_HANDLE};
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prog.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prog.layout, 0, s_sunScene ? 2 : 1, sets, 0, nullptr);
+    if (s_sunScene) {
+        MemBarrier(cmd, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        const int zone = VK::Prof::ZoneBegin(cmd, "Sun/Field");
+        u32 field = 1;
+        vkCmdPushConstants(cmd, prog.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &field);
+        vkCmdDispatch(cmd, kSunSide / 8, kSunSide / 8, 1);
+        field = 0;
+        vkCmdPushConstants(cmd, prog.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &field);
+        VK::Prof::ZoneEnd(cmd, zone);
+    }
     vkCmdDispatch(cmd, (screen.width + 7) / 8, (screen.height + 7) / 8, 1);
 
     // Mask write (compute) → receiver sampled read (fragment, color pass).
     MemBarrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+               VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
+    s_previousField.field[0] = 0.f;
+    if (s_sunScene) {
+        const auto* p = static_cast<const VsmParams*>(s_uboPtr[cur]);
+        s_grassSun = set;
+        s_previousField.view = p->view;
+        for (u32 i = 0; i < 4; ++i) s_previousField.field[i] = p->level[i][3];
+    }
     s_prevViewProj = viewProj;
     s_prevCamPos   = s_curCamPos;
     s_resolvePhase = (s_resolvePhase + 1u) & 63u;
+    s_maskFrame = s_frame;
     s_maskValid = true;
 }
 
@@ -2681,12 +3157,17 @@ void InvalidateCache()
 
 void Destroy()
 {
+    if (s_buildingSun.load() || s_buildingJoint.load()) PipelineCache::StopBuilds();
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
     auto del = [](CVulkanBuffer*& b) { if (b) { xr_delete(b); b = nullptr; } };
 
     // ---- Buffers.
     for (u32 i = 0; i < N; ++i) { del(s_ubo[i]); s_uboPtr[i] = nullptr; }
-    del(s_needed); del(s_counter); del(s_rmask); del(s_pageHits); del(s_readback); s_readPtr = nullptr;
+    del(s_neededPrev); del(s_rmaskPrev); s_markedFrame = 0; s_markedPrev = false;
+    del(s_needed); del(s_counter); del(s_rmask); del(s_pageHits); del(s_readback); s_readPtr = s_counterBase = nullptr;
+    for (bool& ready : s_counterReady) ready = false;
+    s_biasPhase = s_settleFrames = s_fineHeadroom = s_sunTransition = 0;
+    s_fineEstimate = s_pageLimit = 0.f;
     del(s_pageTable); del(s_pageList);
     del(s_dynPageTable); del(s_dynPageList); del(s_dynAllocInfo); del(s_dynPageUsed);
     del(s_physTile); del(s_slotDirty); del(s_dirtyList); del(s_drawClear); del(s_residRB); s_residPtr = nullptr; s_physInit = false;
@@ -2698,6 +3179,7 @@ void Destroy()
     DestroyMaskTargets();
     for (u32 i = 0; i < N; ++i) { del(s_skinMeta[i]); s_skinMetaPtr[i] = nullptr; }
     del(s_skinCasterPages); del(s_skinIndirect); del(s_skinStats); del(s_skinStatsRB); s_skinStatsPtr = nullptr;
+    s_bounds.clear();
     s_skinCasters.clear(); s_skinCount = 0;
     del(s_grassPairs); del(s_grassPairCnt); del(s_grassPairInd);
     del(s_grassPairsS); del(s_grassPairCntS); del(s_grassPairIndS);
@@ -2714,16 +3196,28 @@ void Destroy()
     s_pageATPipes.clear();
     for (auto& kv : s_skinPagePipes) if (kv.second) vkDestroyPipeline(VulkanHW.m_Device, kv.second, nullptr);
     s_skinPagePipes.clear();
+    if (s_grassPlain) { vkDestroyPipeline(VulkanHW.m_Device, s_grassPlain, nullptr); s_grassPlain = VK_NULL_HANDLE; }
     if (s_grassPagePipeS) { vkDestroyPipeline(VulkanHW.m_Device, s_grassPagePipeS, nullptr); s_grassPagePipeS = VK_NULL_HANDLE; }
     // The AT page layout is NOT a program: it binds the material cache's set too, so
     // it is built by hand in EnsurePageATResources and freed by hand here.
+    if (hdCutoutLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device,hdCutoutLayout,nullptr); hdCutoutLayout=VK_NULL_HANDLE; }
     if (s_renderATLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, s_renderATLayout, nullptr); s_renderATLayout = VK_NULL_HANDLE; }
     s_pageATFailed = false;
 
     // ---- Programs: each frees its pipeline, pipeline layout, descriptor pool and set
     // layout (see VK::ComputeProgram). Adding a pass can no longer half-free it.
+    s_jointMark.Destroy(); s_jointTried = false;
     s_mark.Destroy();    s_alloc.Destroy();  s_resid.Destroy();  s_hzb.Destroy();
     s_clear.Destroy();   s_bin.Destroy();    s_binCl.Destroy();  s_render.Destroy();
+    s_sun.Destroy();
+    s_wind.Destroy();
+    s_sunFailed = false;
+    s_grassSun = VK_NULL_HANDLE;
+    s_sunField.Destroy();
+    for (auto& field : s_oldField) field.Destroy();
+    s_previousField = {};
+    s_sunScene = VK_NULL_HANDLE;
+    s_sunMode = false;
     s_resolve.Destroy(); s_skinBin.Destroy(); s_skinPage.Destroy();
     s_binWork.Destroy();
     for (u32 i = 0; i < N; ++i) { del(s_binArgs[i]); s_binWorkSet[i] = VK_NULL_HANDLE; }
@@ -2731,7 +3225,7 @@ void Destroy()
 
     // Descriptor sets die with their pool; null the copies the passes hold.
     for (u32 i = 0; i < N; ++i) {
-        s_markSet[i] = s_binSet[i] = s_binClSet[i] = s_renderSet[i] = s_resolveSet[i] = VK_NULL_HANDLE;
+        s_markSet[i] = s_markPrevSet[i] = s_binSet[i] = s_binClSet[i] = s_renderSet[i] = s_resolveSet[i] = VK_NULL_HANDLE;
         s_skinBinSet[i] = s_skinPageSet[i] = VK_NULL_HANDLE;
         s_grassBinSet[i] = s_grassPageSet[i] = s_grassPageSetS[i] = VK_NULL_HANDLE;
     }
@@ -2751,7 +3245,7 @@ void Destroy()
     s_atlasFirst = true; s_dynFirst = true;
 
     s_clusterFrame = false; s_lastClusterMode = false; s_lastClusterK = -1.f; s_lastAtMode = false;
-    s_inited = false; s_dead = false; s_frame = 0;
+    s_inited = false; s_dead = false; s_frame = 0; s_pbPrevOk = false;
 }
 
 }}  // namespace VK::VSM

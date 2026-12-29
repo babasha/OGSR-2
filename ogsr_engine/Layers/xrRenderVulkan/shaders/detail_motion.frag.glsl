@@ -3,6 +3,7 @@
 #define DETAIL_ACTORS
 #include "light_ubo.glsl"
 #include "detail_sample.glsl"
+#include "common_math.glsl"
 // xrRenderVulkan — grass wind-sway motion vectors (fragment). Pairs with
 // detail_motion.vert. Turns the cur/prev clip positions into a screen-space motion
 // vector (MV = prevUV − curUV, same convention as motion_vec.frag), alpha-testing
@@ -18,8 +19,6 @@ layout(location = 4) flat in vec2 vCutout;
 layout(set = 0, binding = 0) uniform sampler2D uDiffuse;   // grass per-type diffuse (same set as forward)
 
 layout(location = 0) out vec2 outMV;
-
-vec2 ndc2uv(vec2 n) { return vec2(n.x * 0.5 + 0.5, 0.5 - 0.5 * n.y); }
 
 void main()
 {

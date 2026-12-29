@@ -63,7 +63,8 @@ bool Wanted();      // r_vol != 0
 // `smoke`/`smokeCount` = this frame's smoke particles to inject as media (Stage 1);
 // pass nullptr/0 for none. Internally clamped to the splat capacity.
 // `sceneDepthPrev` (optional): the scene depth ATTACHMENT view — Execute runs before
-// this frame's prepass, so it still holds LAST frame's depth in SHADER_READ layout.
+// this frame's prepass, so a carried image still holds LAST frame's depth;
+// Execute opens it for sampling and hands it back as an attachment.
 // Enables froxel depth rejection (r_vol_depth_reject): fog behind the geometry of its
 // own view column gets no in-scatter (kills the through-wall glow the trilinear volume
 // fetch smears onto walls). Pass VK_NULL_HANDLE to disable (editor path).
@@ -77,7 +78,9 @@ bool Wanted();      // r_vol != 0
 void Execute(VkCommandBuffer cmd, const ProjTerms& pt, u32 slot,
              const SmokeParticle* smoke, u32 smokeCount,
              VkImageView sceneDepthPrev = VK_NULL_HANDLE,
-             bool onComputeQueue = false);
+             bool onComputeQueue = false, bool clustered = false, bool smokeOnly = false);
+// smokeOnly: r_vol is 0 and the grid runs for the smoke alone (VK::SmokeNeedsAir). Same shaders,
+// an eighth of the cells, two volumes of its own; nothing is integrated, as no haze is composited.
 
 // GRAPHICS-queue call, recorded right after Pass_SunShadow. Under async compute
 // (r_async) the inject records onto the COMPUTE queue, where sampling the live sun
@@ -92,10 +95,9 @@ void SnapshotShadows(VkCommandBuffer cmd);
 // smoke light probe)? False under async compute: the inject writes that volume on
 // the compute queue while the particle pass — which lives in the scene segment and
 // deliberately does NOT wait on compute — would be reading it. Returning false costs
-// the smoke its volumetric probe under r_async and nothing else; the fix that gives
-// it back is ping-ponging the scatter volume so the graphics queue reads the
-// previous frame's copy. The integrated volume needs no such gate: its only consumer
-// is the tonemap, which sits in the post segment and already waits on the timeline.
+// the smoke its volumetric probe under r_async. Both volume banks are used by
+// compute; sampling the previous one on graphics would require a dependency
+// on the previous injection. Tonemap already waits in the post segment.
 bool ProbeAvailableToGraphics();
 
 // May the inject record onto the COMPUTE queue this frame? Only once a COMPLETED
@@ -119,8 +121,18 @@ VkImageView GetIntegratedView();
 // (sun shaft / flashlight cone / campfire glow + HG phase + shadows) at that point,
 // which the particle pass uses to volumetrically light smoke billboards (Stage 0).
 // Execute leaves it in SHADER_READ when r_vol is on; eager-created so always valid.
+constexpr u32 kHazeBanks = 2;                   // r_vol: this frame and the last one
+constexpr u32 kScatterBanks = kHazeBanks + 2;   // and the same pair of the smoke alone
+u32 ScatterIndex(); // particle descriptor bank for the most recent injection
 VkImageView GetScatterView();
+// The same plus the torches, for the puffs (vol_inject, storeSmokeLit): the volume of the last smokeOnly
+// Execute, null after any other. Always in GENERAL. A torch in it needs no work in the pixels of the smoke.
+VkImageView SmokeLitView();
+bool        TorchInSmokeLit(const void* light);
 VkSampler   GetSampler();
+// What the traced air reference (r_gi_patch 11) reads: 0 = parameters, 1 = top-down depth,
+// 2 = terrain height, 3 = grass canopy, 4 = the integrated volume.
+void WriteAirReference(VkDescriptorSet set, u32 slot);
 u32         Generation();   // bumps when the volumes are (re)created (init only)
 
 // The exp-Z grid params the LAST Execute used — the composite needs the EXACT

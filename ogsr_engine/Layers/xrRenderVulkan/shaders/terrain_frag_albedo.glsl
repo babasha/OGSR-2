@@ -76,6 +76,15 @@
     glossT *= dot(bw,vec4(0.43,1.0,0.56,0.92)) * mix(0.72,1.08,grit);
     glossT *= 1.0 - 0.46*cav;
 
+    if(streetWeight>0.0){
+        vec2 slope=streetShape.rg*2.0-1.0;
+        vec3 patchNormal=normalize(geomN+vec3(slope.x,0.,slope.y));
+        Nw=normalize(mix(Nw,patchNormal,streetWeight));
+        albedo=mix(albedo,pow(streetSoil.rgb,vec3(2.2)),streetWeight);
+        glossT=mix(glossT,1.0-streetShape.b,streetWeight);
+        pud=max(pud,smoothstep(.52,.89,streetShape.a)*streetWeight);
+    }
+
     // Mud print shading. The soil is PRESSED IN, not painted over: the print reads
     // through geometry (POM carve + tessellation), the gradient-normal dimple and
     // micro-AO; albedo only gets a subtle packed-moisture darkening (more when wet).

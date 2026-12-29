@@ -13,19 +13,14 @@
 //   • rainRipples     — the `s_rainsplash` ring texture (drop-impact ripples)
 
 // ---- value-noise (for the puddle mask) ------------------------------------
-float vHash(vec2 p)
-{
-    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-}
+#include "hash12.glsl"   // hash12
 
 float vNoise(vec2 p)
 {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(vHash(i), vHash(i + vec2(1.0, 0.0)), f.x),
-               mix(vHash(i + vec2(0.0, 1.0)), vHash(i + vec2(1.0, 1.0)), f.x), f.y);
+    return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), f.x),
+               mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 
 // PuddlesMask stand-in: distinct organic puddle BODIES from a domain-warped value-

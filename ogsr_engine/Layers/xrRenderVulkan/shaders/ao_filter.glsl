@@ -2,12 +2,16 @@
 // reconstruction. The normal code fits in the exact integer range of FP16.
 layout(set=0, binding=2) uniform sampler2D uNormal;
 
-vec3 surfaceNormal(vec2 uv)
+vec3 surfaceNormal(vec4 gb)
 {
-    vec4 gb = textureLod(uNormal, uv, 0.0);
     vec3 n = gb.rgb * 2.0 - 1.0;
     if (gb.a < 0.25 || dot(n,n) < 0.05) return vec3(0.0);
     return normalize(n);
+}
+
+vec3 surfaceNormal(vec2 uv)
+{
+    return surfaceNormal(textureLod(uNormal, uv, 0.0));
 }
 
 float normalWeight(vec3 a, vec3 b)

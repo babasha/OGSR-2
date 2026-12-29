@@ -14,10 +14,18 @@
 #define CLUSTER_SET 1
 #endif
 
+#ifndef CLUSTER_LIGHT_BINDING
+#define CLUSTER_LIGHT_BINDING 17
+#endif
 struct ClusterLight { vec4 pos; vec4 color; vec4 dir; };
-layout(std430, set = CLUSTER_SET, binding = 17) readonly buffer ClusterLights { ClusterLight clusterLights[]; };
-layout(std430, set = CLUSTER_SET, binding = 18) readonly buffer ClusterGrid   { uint clusterGrid[];   };
-layout(std430, set = CLUSTER_SET, binding = 19) readonly buffer ClusterIndex  { uint clusterIndex[];  };
+layout(std430, set = CLUSTER_SET, binding = CLUSTER_LIGHT_BINDING + 0) readonly buffer ClusterLights { ClusterLight clusterLights[]; };
+layout(std430, set = CLUSTER_SET, binding = CLUSTER_LIGHT_BINDING + 1) readonly buffer ClusterGrid   { uint clusterGrid[];   };
+#ifdef SAMPLE_LAMPS
+layout(std430, set = CLUSTER_SET, binding = CLUSTER_LIGHT_BINDING + 2) buffer ClusterIndex
+#else
+layout(std430, set = CLUSTER_SET, binding = CLUSTER_LIGHT_BINDING + 2) readonly buffer ClusterIndex
+#endif
+  { uint clusterIndex[];  };
 
 // Base cluster index for this fragment. fragXY = gl_FragCoord.xy, invScreen =
 // (1/W, 1/H) (= L.ao_params.xy). cp = cluster_params (sliceScale, sliceBias,

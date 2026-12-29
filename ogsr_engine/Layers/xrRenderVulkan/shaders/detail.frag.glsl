@@ -1,9 +1,37 @@
-#version 450
+#version 460
+#ifdef SUN_GRASS_TEST
+#define SUN_GRASS
+#endif
+#ifdef SUN_GRASS
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_control_flow_attributes : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 #define DETAIL_ACTORS
+#ifdef SUN_GRASS_TEST
+layout(early_fragment_tests) in;
+#endif
+#ifdef SUN_GRASS
+#define RT_SET 2
+#define RT_B_TLAS 10
+#define RT_B_VERTS 11
+#define RT_B_MATS 12
+#define RT_B_ALBEDO 13
+#define RT_TEX_SET 3
+#define RT_ALPHA_LOD 0.0
+#include "rt_shade.glsl"
+#endif
+#if !defined(GRASS_DEPTH_ONLY) && !defined(DETAIL_R1)
+#define VSM_DETAIL_ROOT
+layout(location = 9) flat in vec3 vRoot;
+#endif
+#define LEAF_CONTACT_PCF
 #define VSM_GRASS_DIRECT           // grass samples the VSM static atlas at its OWN 3D pos (b15/16/23)
+#define VSM_GRASS_CANOPY           // the blade takes over where its casters stop
 #include "vsm_sample.glsl"         // vsmSunShadow (set 1 b14) + vsmSunShadowGrassDirect
 #include "light_ubo.glsl"          // DynLight + Lighting UBO (set 1 b0) + samplers (set 1 b1..13)
+#define CLUSTER_SET 1
 #include "foliage_shadow.glsl"     // foliageLightShadow — grass receives spot/point pool shadows
 #include "surface_class.glsl"      // SC_* classification + snow (grass)
 #include "shore_wet.glsl"       // shoreWet/shoreFoam — reeds standing in water
@@ -39,27 +67,41 @@ float rainVisGrass(vec3 wp)
 // irradiance the world does instead of a private point-sampled copy.
 #include "sky_ambient.glsl"
 
-// Sky specular sheen for grass (r_ibl). Blades have no normal → up-reflected blurry
-// sky, gated by baked openness + WET (dry grass ≈ matte; the payoff is wet grass
-// glistening). Karis EnvBRDFApprox → common_math.glsl. `openness` = vHemi baked hemi.
-// ⚠wetF is passed IN, not looked up here — the exact duplication the crown's
-// canopySkySheen already paid for once: this function used to call rainVisGrass
-// AND shoreWet itself while main() called both again lines later, two
-// independent lookups of the same answer at the same position (shoreWet is up
-// to five taps). On the most overdrawn pass in the frame that is pure waste.
-vec3 grassSkySheen(vec3 wp, float openness, float wetF)
+#include "foliage_sheen.glsl"
+
+// Dielectric cuticle. The sun uses the same irradiance scale as the
+// diffuse pass (pi times BRDF). Narrower along the blade than across it.
+float leafSpec(vec3 N,vec3 V,vec3 S,vec3 along,float rough,float aspect)
 {
-    if (L.ibl_params.x < 0.004) return vec3(0.0);
-    if (wetF < 0.02 && openness < 0.01) return vec3(0.0);
-    const vec3 up = vec3(0.0, 1.0, 0.0);
-    vec3  V   = normalize(L.eye_pos.xyz - wp);
-    float NoV = clamp(dot(up, V), 0.0, 1.0);
-    vec3  R   = reflect(-V, up);
-    float rough = mix(0.75, 0.55, wetF);
-    vec3  pref  = textureLod(uSkySpec, R, rough * L.ibl_params.z).rgb;
-    // Very subtle dry, glistens wet — grass is near-ground and matte.
-    return pref * EnvBRDFApprox(vec3(0.04), rough, NoV)
-         * (L.ibl_params.x * L.ibl_params.y * openness * (0.05 + 0.95 * wetF));
+    float nl=dot(N,S), nv=max(.001,dot(N,V));
+    if(nl<=0. || dot(S+V,S+V)<1e-7)return 0.;
+    vec3 H=normalize(S+V);
+    float a=rough*rough;
+
+    vec2 axes=vec2(a/aspect,a*aspect);
+    vec3 tangent=along-N*dot(N,along);
+    if(dot(tangent,tangent)<1e-10)
+        tangent=cross(N,abs(N.y)<.96 ? vec3(0.,1.,0.) : vec3(1.,0.,0.));
+    tangent=normalize(tangent);
+    vec3 side=cross(N,tangent);
+    vec3 h=vec3(vec2(dot(H,tangent),dot(H,side))/axes,max(dot(N,H),0.));
+    float denom=dot(h,h);
+    float d=1./(axes.x*axes.y*denom*denom);
+    vec2 l=axes*vec2(dot(S,tangent),dot(S,side));
+    vec2 v=axes*vec2(dot(V,tangent),dot(V,side));
+    float vis=.5/max(1e-6,nv*sqrt(nl*nl+dot(l,l))+nl*sqrt(nv*nv+dot(v,v)));
+    float f=.035+.965*pow(1.-clamp(dot(H,V),0.,1.),5.);
+    return nl*d*vis*f;
+}
+
+vec3 leafSky(vec3 N,vec3 V,float rough,float access)
+{
+    if(L.ibl_params.x<.004)return vec3(0.);
+    vec3 R=reflect(-V,N);
+    float horizon=smoothstep(-.22,.34,R.y);
+    vec3 probe=textureLod(uSkySpec,R,rough*L.ibl_params.z).rgb;
+    return probe*EnvBRDFApprox(vec3(.035),rough,clamp(dot(N,V),0.,1.))*
+        (L.ibl_params.x*L.ibl_params.y*horizon*access);
 }
 
 // dynLightsFoliage → foliage_shadow.glsl (shared with the other foliage pass).
@@ -72,6 +114,8 @@ vec3 grassSkySheen(vec3 wp, float openness, float wetF)
 // ---- INTERPOLANTS: 8 components (was 13) — see detail.vert for the diet.
 // vHemi/vSunOcc are `flat` (per-slot values from the instance record); the sun
 // COLOUR is rebuilt here from the push constant instead of interpolated.
+layout(location = 7) in vec4 vLeaf;
+layout(location = 8) in vec3 vLeafContact;
 layout(location = 0) in vec2  vUV;
 layout(location = 1) flat in float vHemi;    // baked per-slot hemi occlusion
 layout(location = 2) in float vHeight;
@@ -90,6 +134,7 @@ layout(location = 4) in vec3  vWPos;
 layout(location = 5) flat in uint vGI9;
 #endif
 layout(location = 0) out vec4 outColor;
+#include "rr_guides.glsl"
 
 // 1-tap sun shadow - see world_lmap.frag.
 float sunShadow1(vec3 worldPos)
@@ -140,8 +185,9 @@ float grassVisibility(float distanceM, out float contact)
     return min(ground, 1.0 - roots);
 }
 
-#include "detail_debug.glsl"      // grassDebugColor
+#include "detail_debug.glsl"      // grassDebugColor, SPEC_GRASS_DEBUG
 
+#include "leaf_transmission.glsl"
 #include "foliage_light.glsl"
 
 #include "detail_sample.glsl"
@@ -153,16 +199,19 @@ void main()
     // broad sky exposure only, never probe bias or specular reflection.
     vec3 plane = cross(dFdx(vWPos), dFdy(vWPos));
     float up = abs(plane.y) * inversesqrt(max(dot(plane, plane), 1e-24));
-    vec4 diff = sampleGrass(uDiffuse, vUV, camDist, pc.vConsts.xy);
+    bool scanned=abs(vLeaf.w)>0.;
+    vec3 V=normalize(L.eye_pos.xyz-vWPos);
+    vec3 N=vec3(0.,1.,0.);
+    vec2 dx=dFdx(vUV), dy=dFdy(vUV);
+    vec3 px=dFdx(vWPos), py=dFdy(vWPos);
+    vec4 diff = sampleGrass(uDiffuse, vUV, camDist, pc.vConsts.xy, scanned && vLeafContact.x >= 0.);
 #ifdef GRASS_DEPTH_ONLY
     // r_grass_prepass: the depth twin. Same VS, same cutout code on the same
     // interpolants, so it keeps exactly the fragments the colour pass keeps;
     // colour writes are masked off in the pipeline. Everything below is lighting.
-    outColor = vec4(0.0);
+    outColor = vec4(0.0, 0.0, 0.0, 0.125);   // the tag of grass in the normal G-buffer (lamp_rays.comp)
     return;
-#endif
-
-#ifdef DETAIL_R1
+#elif defined(DETAIL_R1)
     // nfs22 (Switch): R1 detail lighting -- the tuft's baked sun occlusion and sky openness times the environment's sun
     // and hemi colours (x1.5, the sky boost the crowns use), plus the flat ambient; fogged. No shadows, SH, GI, AO,
     // SSIL, dynamic lights, wetness, sheen or foam: the grass a handheld screen can afford, and what R1 drew.
@@ -172,11 +221,12 @@ void main()
         outColor = vec4(mix(r1, L.fog_color.rgb, fogR1), 1.0);
         return;
     }
-#endif
+#else
 
     // r_grass_debug: lighting-component isolation views (see grassDebugColor).
-    int gdbg = int(L.spot_params.z + 0.5);
-    if (gdbg > 0 && gdbg != 9) {
+    int gdbg = SPEC_GRASS_DEBUG ? int(L.spot_params.z + 0.5) : 0;
+    if (gdbg > 0 && gdbg != 9)
+    {
         outColor = vec4(grassDebugColor(gdbg), 1.0);
         return;
     }
@@ -206,8 +256,77 @@ void main()
     // Rebuilt here instead of interpolated — same move as the crown: both
     // factors are constant across the draw (push constant × flat per-slot
     // scalar), so this is one multiply against three interpolants held for the
-    // whole shader. Sun colour arrives pre-boosted (r_sun_boost).
-    vec3 sunPart = pc.vSunColor.rgb * vSunOcc;
+    // whole shader. Sun colour arrives final from the CPU.
+    vec3 along=py*dx.x-px*dy.x;
+    bool broad=vLeaf.w<0.;
+    // Match the scan at the end of the close-up normal-map fade.
+    float rough=broad ? .56 : .46;
+
+    if(scanned) {
+        N=dot(vLeaf.xyz,vLeaf.xyz)>.0001 ? normalize(vLeaf.xyz) : N;
+        if(camDist<9.) {
+            vec3 T=px*dy.y-py*dx.y, B=py*dx.x-px*dy.x;
+            float dir=sign(dx.x*dy.y-dy.x*dx.y);
+            T-=N*dot(T,N);
+            if(dot(T,T)>1e-22 && dir!=0.) {
+                T=normalize(T)*dir;
+                vec3 bitan=cross(N,T)*sign(dot(cross(N,T),B)*dir);
+                // Bottom half shares the colour sampler. Its blue channel is
+                // 128, which becomes 0.216 on an sRGB view. Alpha stays linear.
+                vec4 data=textureGrad(uDiffuse,vUV+vec2(0.,.5),dx,dy);
+
+                vec2 encoded=data.xy;
+                if(data.b<.35)
+                    encoded=mix(12.92*encoded,1.055*pow(encoded,vec2(1./2.4))-.055,greaterThan(encoded,vec2(.0031308)));
+                float fade=smoothstep(4.,9.,camDist);
+                rough=mix(clamp(data.a,.26,.85),rough,fade);
+                vec2 bump=encoded*2.-1.;
+                N=normalize(N+(T*bump.x-bitan*bump.y)*(.82*(1.-smoothstep(4.,9.,camDist))));
+            }
+        }
+        if(dot(N,V)<0.) N=-N;
+    }
+    float wetLeaf=clamp(L.rain_params.y*rainVis,0.,1.);
+    float fibreRough=rough;
+    if(scanned) {
+        // On dry vegetation, fine cuticle texture broadens the GGX lobe.
+        // Accumulate variance in alpha (roughness squared). A rain film
+        // fills the fine relief first, preserving coarser veins and straw.
+        float micro=broad ? .61 : .56;
+        float alpha=rough*rough;
+        float dry=sqrt(length(vec2(alpha,micro*micro)));
+        float soaked=max(.34,rough*.84);
+        rough=mix(dry,soaked,wetLeaf);
+    } else rough=mix(rough,.24,wetLeaf);
+    rough=mix(rough,.81,snow);
+    // Filter a subpixel highlight as the change in normal across one pixel grows.
+    vec3 nx=dFdx(N),ny=dFdy(N);
+    float variance=min(.036,.031*(dot(nx,nx)+dot(ny,ny)));
+    rough=sqrt(rough*rough+variance);
+    // RR accepts a single isotropic roughness. Match the area of the
+    // elliptical GGX lobe and mix in alpha space, even inside shadow.
+    float closeLeaf=vLeafContact.x>=0. ? 1.-smoothstep(6.,12.,camDist) : 0.;
+    float fibreWeight=broad ? 0. : .78*closeLeaf*(1.-wetLeaf)*(1.-snow);
+    float aspect=1.,ridge=rough;
+    if(fibreWeight>0.) {
+        // Project screen-space normal gradients onto the blade.
+        // The curved cross-section should not blur the longitudinal lobe.
+        vec2 axis=vec2(-dy.x,dx.x);
+        axis*=inversesqrt(max(dot(axis,axis),1.e-22));
+        vec3 dn=nx*axis.x+ny*axis.y;
+        float longitudinal=max(.033,.16*fibreRough*fibreRough)+min(.036,.031*dot(dn,dn));
+        float transverse=max(.18,.65*fibreRough*fibreRough)+variance;
+        aspect=sqrt(transverse/longitudinal);
+        ridge=sqrt(longitudinal*aspect);
+    }
+    // UV and position differentials both shrink with pixel footprint.
+    // Normalize their product before testing for a degenerate tangent.
+    if(fibreWeight>0.) along*=inversesqrt(max(dot(along,along),1e-30));
+    float guideRough=sqrt(mix(rough*rough,ridge*ridge,fibreWeight));
+    vec3 sunGlint=vec3(0.), scatterLight=vec3(0.), shadowLight=vec3(0.);
+    // Slot-average sunlight includes occlusion already resolved by the
+    // leaf's own VSM tap. Keep baked visibility only without live shadows.
+    vec3 sunPart = pc.vSunColor.rgb * ((scanned && L.shadow_params.w>.5 && L.puddle_geo.w<.5) ? 1. : vSunOcc);
     if (dot(sunPart, sunPart) > 0.0) {
         // VSM (r_vsm) vs the 1-tap cascade - gated by shadow_params.w. Grass does NOT
         // read the screen-space mask (it belongs to the surface BEHIND the blade —
@@ -215,14 +334,58 @@ void main()
         // BOTH VSM atlases directly at the blade's own 3D position (static = trees/
         // buildings; dyn = grass/NPC with the r_grass_self_bias anti-acne slack).
         // Zero parallax by construction — same principle as the cascade path.
+        vec3 passed=vec3(0.); float hit;
+        // The baked visibility replaces the first 15 cm along the
+        // sun ray. Leave static occluders and longer VSM paths live.
+        float grassBias=mix(min(L.spot_params.w,mix(.035,.008,closeLeaf)),.15,vLeafContact.z);
         float sunSh = (L.shadow_params.w > 0.5)
-            ? vsmSunShadowGrassDirect(vWPos, L.spot_params.w)
+            ? sampleLeafShadow(vWPos, scanned ? grassBias : L.spot_params.w,hit,passed,closeLeaf)
             : sunShadow1(vWPos);
+        // Blades cast only near the camera: into the animated level 0 of the clipmap, and up to
+        // the caster fade. Past either edge they sit in the static atlas behind its 0.6 m bias
+        // or nowhere, so a distant tuft got a sun its near neighbours never see; their darkening is
+        // already gone by the caster fade, so the term comes in ahead of it. Take the canopy
+        // still above this point instead (Beer-Lambert along the sun ray, never brighter than the
+        // atlas). The path grows with the sun's cotangent; above ~55 deg the light drops between
+        // the tufts. Tips count too (1.25): at a low sun the neighbours reach over them. Fitted
+        // so near grass without casters comes out about as dark as with them (sun 9 deg).
+        if (L.shadow_params.w > 0.5 && vsmCE.grassFade.x > 0.5) {
+            vec2 fromCentre = abs((vsmCE.view * vec4(vWPos, 1.0)).xy - vsmCE.level[0].xy - 0.5 * vsmCE.level[0].z);
+            float farGrass = max(smoothstep(0.6, 1.0, 2.0 * max(fromCentre.x, fromCentre.y) / vsmCE.level[0].z),
+                                 smoothstep(0.5 * VSM_GRASS_FADE_NEAR, VSM_GRASS_FADE_NEAR, camDist));
+            float cotSun = length(L.sun_dir.xz) / max(-L.sun_dir.y, 0.02);
+            float through = exp(-4.0 * vCoverage * (1.25 - vHeight) * max(cotSun - 0.7, 0.0));
+            sunSh = mix(sunSh, min(sunSh, through), farGrass);
+        }
         // Only exposed tips receive the full forward-scattering lobe.
         // Leave diffuse light, snow, and already-shadowed leaves alone.
         vec3 leaf = foliageSun(diff.rgb, vWPos, snow, 1.0);
         float shelter = vCoverage * (1.0 - smoothstep(0.08, 0.92, vHeight));
-        sunPart *= sunSh * (leaf - max(leaf - 1.0, vec3(0.0)) * shelter);
+        if(scanned) {
+            vec3 S=-L.sun_dir.xyz;
+            float nl=dot(N,S);
+            // Wrap back light around a thin blade. Scattered light is already
+            // pigment-filtered, unlike the reflected diffuse component.
+            vec3 scattered=thinScatter(diff.rgb,nl,dot(-S,V),snow);
+            // Close neighbours intercept only the unblocked sun. Keep
+            // light transmitted through them coloured, never specular.
+            float contactShade=(1.-clamp(vLeafContact.x,0.,1.))*closeLeaf;
+            float blocked=sunSh*contactShade;
+            sunSh-=blocked;
+            passed+=blocked*leafFilter(diff.rgb)*(1.-snow);
+            vec3 incident=sunPart*(vec3(sunSh)+passed);
+            scatterLight=incident*scattered;
+            shadowLight=sunPart*passed*(scattered+diff.rgb*max(0.,nl)*.965);
+            // Longitudinal fibres scatter less along the stem than
+            // across it. Split the same specular energy between exposed
+            // ridges and weathered tissue, fading into the rain film.
+            float lobe=leafSpec(N,V,S,along,rough,broad ? 1. : 1.48);
+            if(fibreWeight>0.) {
+                lobe=mix(lobe,leafSpec(N,V,S,along,ridge,aspect),fibreWeight);
+            }
+            sunGlint+=sunPart*sunSh*lobe;
+            sunPart=incident*max(0.,nl)*.965;
+        } else sunPart *= sunSh * (leaf - max(leaf - 1.0, vec3(0.0)) * shelter);
     }
 
     float contact;
@@ -231,12 +394,13 @@ void main()
     // bilateral taps miss. Use world-space probes across the whole tuft.
     float giFade = L.ddgi_params.x > 0.0 ? ddgiVolumeFade(vWPos) : 0.0;
     float weight = L.ddgi_params.x * giFade;
-    vec3 fill = skyAmbientUp() * (vHemi * L.sky_params.y);
+    vec3 fill = (scanned ? skyAmbient(N) : skyAmbientUp()) * (vHemi * L.sky_params.y);
     if (weight > 0.0) {
 #ifdef GRASS_GI_INST
         vec3 gi = unpackRGB9E5(vGI9);
+        if(scanned && camDist<9.) gi=mix(ddgiSampleIrradiance(vWPos,N,V,N),gi,smoothstep(5.,9.,camDist));
 #else
-        const vec3 upN = vec3(0.0, 1.0, 0.0);
+        vec3 upN = N;
         vec3 gi = ddgiSampleIrradiance(vWPos, upN, normalize(L.eye_pos.xyz - vWPos), upN);
 #endif
         fill = mix(fill, gi * mix(1.0, vHemi, L.ddgi_params.y), weight);
@@ -250,14 +414,36 @@ void main()
     float nearWeight = 1.0 - smoothstep(8.0, 24.0, camDist);
     float exposed = smoothstep(0.02, 0.83, vHeight);
     float skyAccess = mix(0.52, 1.0, exposed) * mix(0.65, 1.0, up);
-    ambient *= mix(1.0, skyAccess, nearWeight);
+    ambient *= scanned ? abs(vLeaf.w) : mix(1.0, skyAccess, nearWeight);
 
     if (gdbg == 9) {
         outColor = vec4(ambient, 1.0);
         return;
     }
 
-    vec3 col = diff.rgb * (ambient + sunPart + dynLightsFoliage(vWPos));
+    vec3 lamps = dynLightsFoliage(vWPos);
+    float sw   = shoreWet(vWPos);
+    float wetF = max(clamp(L.rain_params.y, 0.0, 1.0) * rainVis, sw);
+
+    // Sky specular sheen (r_ibl) — additive, after the wet darken (reflected sky, not absorbed).
+    // Directional contact and hemispherical occlusion cover the same
+    // leaves. Limit sky reflection by the stronger of the two.
+    float skySpecAccess=min(abs(vLeaf.w),mix(1.,vLeafContact.y,nearWeight));
+    vec3 skySheen = scanned ? leafSky(N,V,rough,skySpecAccess*vHemi)
+                         : foliageSkySheen(vWPos,vHemi,wetF,.75,.05);
+#ifdef SUN_GRASS
+    // Finish material and probe lookups before the ray. Only the three
+    // directional terms can change when a nearby blocker is found.
+    if (L.shadow_params.w > 0.5 && !gl_HelperInvocation &&
+        any(notEqual(sunPart + scatterLight + sunGlint, vec3(0.))) &&
+        possibleSunHit((vsmCE.view * vec4(vWPos, 1.0)).xy) &&
+        rtOccluded(vWPos, -transpose(mat3(vsmCE.view))[2],
+                   vsmCE.zparams.w / vsmCE.zparams.y, 1.0 / vsmCE.zparams.y)) {
+        sunPart = scatterLight = sunGlint = vec3(0.);
+    }
+#endif
+    vec3 col = diff.rgb * (ambient + sunPart + lamps);
+    vec3 sheen = skySheen + sunGlint;
 
     // Wet grass: blades open to the rain darken slightly (+ a touch cooler).
     float wet = clamp(L.rain_params.y, 0.0, 1.0) * max(L.rain_params.z, 0.0);
@@ -267,16 +453,7 @@ void main()
         col = mix(col, col * vec3(0.85, 0.92, 1.0), 0.5 * wv);
     }
 
-    // Rain OR standing water — reeds grow out of a river and were bone dry to
-    // the waterline, because every wet surface in this renderer was wet from
-    // the sky. ONE shoreWet lookup, shared by the sheen, the soak darken and
-    // the debug view below.
-    float sw   = shoreWet(vWPos);
-    float wetF = max(clamp(L.rain_params.y, 0.0, 1.0) * rainVis, sw);
-
-    // Sky specular sheen (r_ibl) — additive, after the wet darken (reflected sky, not absorbed).
-    vec3 sheen = grassSkySheen(vWPos, vHemi, wetF);
-    col += sheen;
+    col += sheen+scatterLight;
 
     // SOAKED IS DARK. The sheen alone does not read as wet — it is a grazing-angle
     // highlight, and a reed standing in a river is read by TONE first. Applied
@@ -300,5 +477,12 @@ void main()
     if (L.ibl_params.w > 0.5) { outColor = vec4(sheen, 1.0); return; }   // r_ibl_debug
     vec4 ptdbg = foliagePointDebug(vWPos);
     if (ptdbg.a > 0.5) { outColor = vec4(ptdbg.rgb, 1.0); return; }
+    vec3 guideN=N;
+    if(!scanned && dot(plane,plane)>1e-20) guideN=normalize(plane);
+    if(dot(guideN,V)<0.) guideN=-guideN;
+    float stain = wet>.005 ? .5*wet*rainVis : 0.;
+    vec3 guideDiff=diff.rgb*(1.-stain)*mix(vec3(1),vec3(.85,.92,1),stain)*(1.-.65*sw);
+    rrWriteGuides(guideN,scanned ? guideRough : mix(.75,.55,wetF),guideDiff,vec3(scanned ? .035 : .04),V);
     outColor = vec4(col, 1.0);
+#endif
 }

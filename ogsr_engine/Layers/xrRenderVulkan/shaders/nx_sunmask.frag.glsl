@@ -22,15 +22,7 @@ float torchTerm(vec3 wp)
     float t = 1.0;
     const int tile = spotTileOf(s);
     if (tile >= 0) t = spotShadowF(wp, L.lights[s].pos.w, tile);
-    if (L.shadow_params.z > 0.5) {
-        const vec4 cc = L.spot_vp * vec4(wp, 1.0);
-        if (cc.w > 0.0) {
-            vec2 cuv = (cc.xy / cc.w) * 0.5 + 0.5;
-            cuv.y = 1.0 - cuv.y;
-            t *= dot(textureLod(uSpotCookie, clamp(cuv, 0.0, 1.0), 0.0).rgb, vec3(0.2126, 0.7152, 0.0722));
-        }
-    }
-    return t;
+    return t * dot(spotCookie(s, wp), vec3(0.2126, 0.7152, 0.0722));
 }
 
 void main()

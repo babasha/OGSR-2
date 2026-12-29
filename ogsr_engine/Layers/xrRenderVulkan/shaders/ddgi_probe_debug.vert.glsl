@@ -37,18 +37,13 @@ layout(push_constant) uniform Push {
 layout(location = 0) out vec3 vCol;
 layout(location = 1) out vec2 vUV;
 
-// Blue → green → red by luminance. Mode 1 shows the probe's colour, which answers
-// "what does it see"; this answers "how much", and the two are not the same
+// powerRamp: blue → green → red by luminance. Mode 1 shows the probe's colour, which
+// answers "what does it see"; this answers "how much", and the two are not the same
 // question. Scaling colour and tone mapping it saturates to white the moment the
 // scale is high enough to see anything at all — which is exactly what happened on
 // the first indoor screenshot, where every probe went white together and the
 // gradient the room was being judged on disappeared into the clipping.
-vec3 powerRamp(float x)
-{
-    x = clamp(x, 0.0, 1.0);
-    return (x < 0.5) ? mix(vec3(0.05, 0.1, 0.8), vec3(0.1, 0.9, 0.2), x * 2.0)
-                     : mix(vec3(0.1, 0.9, 0.2), vec3(1.0, 0.25, 0.05), (x - 0.5) * 2.0);
-}
+#include "debug_ramp.glsl"
 
 void main()
 {
@@ -61,7 +56,7 @@ void main()
     const int c    = gp / perC;
     const int slot = gp - c * perC;
 
-    const ivec3 absC = ddgiSlotToAbs(ddgiSlotCoord(slot), ddgi.base[c].xyz);
+    const ivec3 absC = ddgiSlotToAbs(ddgiSlotCoord(slot), c);
     const vec3  P    = ddgiProbePos(absC, c, gp);
 
     // ⚠ A cascade that has never been measured is PARKED at base = 1<<24, i.e. a

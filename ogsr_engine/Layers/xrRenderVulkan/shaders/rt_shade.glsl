@@ -77,6 +77,10 @@ layout(std430, set = RT_SET, binding = RT_B_MATS)   readonly buffer RtMats   { u
 // ⚠ The 0.9 cap below stays: a surface returning more than it received makes the
 // multi-bounce feedback ring, and this knob is exactly how someone would get there.
 float rtAlbedoBoost = 1.0;
+#include "gi_reflectance.glsl"
+bool giCalibrateDiffuse = false;
+bool giWhiteMaterial = false;
+bool giBalanced = false; // includes use this without depending on the DDGI UBO
 
 // Limit the reflectance of a bounce without clipping R, G and B separately.
 // A warm wall should still return warm light when the indoor gain is high.
@@ -89,6 +93,8 @@ vec3 rtBounceAlbedo(vec3 base)
 
 // Material slot -> (fallback linear albedo rgb, texture slot in w; w < 0 = no texture).
 layout(std430, set = RT_SET, binding = RT_B_ALBEDO) readonly buffer RtAlbedo { vec4  rtAlbedoTab[]; };
+// Packed part IDs and half-UV pairs are raw words, including float subnormals.
+layout(std430, set = RT_SET, binding = RT_B_ALBEDO) readonly buffer RtAlbedoWords { uvec4 rtAlbedoWords[]; };
 
 #ifdef RT_TEX_SET
 // The diffuse of every material in the static world set, as one descriptor array
@@ -102,6 +108,9 @@ layout(std430, set = RT_SET, binding = RT_B_ALBEDO) readonly buffer RtAlbedo { v
 #define RT_TEX_COUNT 4096
 #endif
 layout(set = RT_TEX_SET, binding = 0) uniform sampler2D rtDiffuse[RT_TEX_COUNT];
+// w of a textured row = diffuse slot + RT_TEX_COUNT * detail slot (0 = no detail).
+int rtDiffuseSlot(vec4 tab) { return int(tab.w) % RT_TEX_COUNT; }
+int rtDetailSlot(vec4 tab)  { return int(tab.w) / RT_TEX_COUNT; }
 
 // The gather already turned the source's quantised texcoord into a real UV and
 // packed it as a half2 — level statics quantise at 1/1024 and trees at 1/2048,
@@ -137,12 +146,109 @@ vec3 rtVertex(uint i)
     return vec3(rtVertF[i * 3u + 0u], rtVertF[i * 3u + 1u], rtVertF[i * 3u + 2u]);
 }
 
-// Barycentric UV of one triangle of the soup.
+// Local BLAS: customIndex = 0x800000 | placement. Keep RTHit at its
+// original size, using bit 31 and 14:17 placement/face in the hit key.
+uint rtHitKey(uint base, uint face)
+{
+    return (base & 0xffc000u)==0x800000u ?
+        0x80000000u | ((base & 16383u)<<17u) | face : base+face;
+}
+uint rtLocalHeader(uint key)
+{
+    return uint(rtAlbedoTab[rtAlbedoTab.length()-1].x)+3u*((key>>17u)&16383u);
+}
+uint rtLocalRow(uint key, uint header)
+{
+    return uint(rtAlbedoTab[header].w)+2u*(key&131071u);
+}
+#include "hd_patch.glsl"
+uint rtWorldSlot(uint word) { return (word&0x80000000u)!=0u ? word&0x7ffffu : word; }
+#ifdef RT_RIGID_GI
+// Bits 30..31 = 01. Vulkan numbers primitives locally within each geometry.
+layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer RigidWords { uint w[]; };
+uvec4 rtRigidRow(uint i);
+bool rtRigid(uint key) { return (key >> 30u) == 1u; }
+// An includer with a larger table of its own (surface_rays.comp) raises the last geometry.
+#ifndef RT_RIGID_LAST
+#define RT_RIGID_LAST 127u
+#endif
+uint rtRigidBase(uint key) { return 2u*((key >> 20u)&RT_RIGID_LAST); }
+uvec3 rtRigidIndices(uint key)
+{
+    uint row = rtRigidBase(key);
+    RigidWords ib = RigidWords(rtRigidRow(row).zw);
+    uvec4 meta = rtRigidRow(row+1u);
+    uint first = 3u*(key&0xfffffu);
+    if (meta.y!=0u) return uvec3(ib.w[first],ib.w[first+1u],ib.w[first+2u]);
+    first += meta.z;
+    uint a=ib.w[first>>1u], b=ib.w[(first>>1u)+1u];
+    return (first&1u)==0u ? uvec3(a&65535u,a>>16u,b&65535u) : uvec3(a>>16u,b&65535u,b>>16u);
+}
+vec3 rtRigidP(RigidWords v, uint i)
+{
+    return uintBitsToFloat(uvec3(v.w[i],v.w[i+1u],v.w[i+2u]));
+}
+uint rtRigidUV(RigidWords v, uint i)
+{
+    return packHalf2x16(uintBitsToFloat(uvec2(v.w[i+7u],v.w[i+8u])));
+}
+#endif
+uvec4 rtAttributes(uint key)
+{
+#ifdef RT_RIGID_GI
+    if (rtRigid(key)) {
+        uint row=rtRigidBase(key);
+        RigidWords v=RigidWords(rtRigidRow(row).xy);
+        uvec3 i=9u*rtRigidIndices(key);
+        return uvec4(rtRigidRow(row+1u).x,rtRigidUV(v,i.x),rtRigidUV(v,i.y),rtRigidUV(v,i.z));
+    }
+#endif
+    if ((key>>31u)==0u) {
+        uint a=key*4u;
+        return uvec4(rtWorldSlot(rtAttr[a]),rtAttr[a+1u],rtAttr[a+2u],rtAttr[a+3u]);
+    }
+    uint h=rtLocalHeader(key);
+    uvec4 attr=rtAlbedoWords[rtLocalRow(key,h)];
+    attr.x=uint(rtAlbedoTab[uint(rtAlbedoTab[h+1u].w)+(attr.x&65535u)].x);
+    return attr;
+}
+vec4 rtShapeWeights(uint packedMask)
+{
+    return vec4((uvec4(packedMask)>>uvec4(0,4,8,12))&15u)/15.;
+}
+vec4 rtShape(uint key, vec2 bary)
+{
+    if ((key>>31u)==0u) {
+        uint w=rtAttr[key*4u];
+        return (w>>31u)!=0u ? hdPatchWeights(w>>19u) : vec4(1.);
+    }
+    uint row=rtLocalRow(key,rtLocalHeader(key));
+    uint a=rtAlbedoWords[row].x>>16u, bc=rtAlbedoWords[row+1u].w;
+    return vec4(1.)-((1.-bary.x-bary.y)*rtShapeWeights(a)
+        +bary.x*rtShapeWeights(bc)+bary.y*rtShapeWeights(bc>>16u));
+}
+vec3 rtFaceCross(uint key)
+{
+#ifdef RT_RIGID_GI
+    if (rtRigid(key)) {
+        RigidWords v=RigidWords(rtRigidRow(rtRigidBase(key)).xy);
+        uvec3 i=9u*rtRigidIndices(key);
+        vec3 a=rtRigidP(v,i.x);
+        return cross(rtRigidP(v,i.y)-a,rtRigidP(v,i.z)-a);
+    }
+#endif
+    if ((key>>31u)==0u) {
+        vec3 a=rtVertex(key*3u);
+        return cross(rtVertex(key*3u+1u)-a,rtVertex(key*3u+2u)-a);
+    }
+    uint h=rtLocalHeader(key);
+    vec3 n=rtAlbedoTab[rtLocalRow(key,h)+1u].xyz;
+    return vec3(dot(rtAlbedoTab[h].xyz,n),dot(rtAlbedoTab[h+1u].xyz,n),dot(rtAlbedoTab[h+2u].xyz,n));
+}
 vec2 rtUVAt(uint tri, vec2 bary)
 {
-    return (1.0 - bary.x - bary.y) * rtUnpackUV(rtAttr[tri * 4u + 1u])
-         + bary.x                  * rtUnpackUV(rtAttr[tri * 4u + 2u])
-         + bary.y                  * rtUnpackUV(rtAttr[tri * 4u + 3u]);
+    uvec4 a=rtAttributes(tri);
+    return (1.0-bary.x-bary.y)*rtUnpackUV(a.y)+bary.x*rtUnpackUV(a.z)+bary.y*rtUnpackUV(a.w);
 }
 
 #ifdef RT_TEX_SET
@@ -205,7 +311,7 @@ float rtAtestHash(uint tri, vec2 b)
 
 bool rtAlphaAccept(uint tri, vec2 bary, float t)
 {
-    const uint slot = rtAttr[tri * 4u + 0u];
+    const uint slot = rtWorldSlot(rtAttr[tri * 4u + 0u]);
     const vec4 tab  = rtAlbedoTab[min(slot, uint(rtAlbedoTab.length() - 1))];
     if (tab.w < 0.0 || tab.x < 0.0) return true;   // no texture, or not a cutout material
 #ifdef RT_ATEST_DYN
@@ -216,13 +322,17 @@ bool rtAlphaAccept(uint tri, vec2 bary, float t)
         // the crown (see above); sampling one does not, because the mean alpha
         // IS the coverage the finer levels would have thresholded to.
         return rtAtestHash(tri, bary)
-             < textureLod(rtDiffuse[nonuniformEXT(int(tab.w))], rtUVAt(tri, bary), max(rtAtest.z, 3.0)).a;
+             < textureLod(rtDiffuse[nonuniformEXT(rtDiffuseSlot(tab))], rtUVAt(tri, bary), max(rtAtest.z, 3.0)).a;
     }
     const float lod = clamp(log2(1.0 + t * 0.25), rtAtest.z, 3.0 + rtAtest.z);
 #else
+#ifdef RT_ALPHA_LOD
+    const float lod = RT_ALPHA_LOD;
+#else
     const float lod = clamp(log2(1.0 + t * 0.25), 0.0, 3.0);
 #endif
-    return textureLod(rtDiffuse[nonuniformEXT(int(tab.w))], rtUVAt(tri, bary), lod).a >= tab.x;
+#endif
+    return textureLod(rtDiffuse[nonuniformEXT(rtDiffuseSlot(tab))], rtUVAt(tri, bary), lod).a >= tab.x;
 }
 #endif
 
@@ -265,19 +375,25 @@ RTHit rtTraceGeometry(vec3 o, vec3 d, float tmin, float tmax, uint mask, out vec
 
     // The instance's custom index is the FIRST TRIANGLE of the structure it came
     // from, so this lands in the one flat soup both of them were built over.
-    const uint  prim = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true))
-                     + uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    uint inst=uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq,true));
+    uint face=uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq,true));
+    uint prim=rtHitKey(inst,face);
+#ifdef RT_RIGID_GI
+    if(inst==0xffffffu)
+        prim=0x40000000u | (uint(rayQueryGetIntersectionGeometryIndexEXT(rq,true))<<20u) | face;
+#ifdef RT_SELF_ROW
+    // The player's own body: RTDyn keeps its rows after everyone else's.
+    if(inst==0xfffffeu)
+        prim=0x40000000u | ((RT_SELF_ROW+uint(rayQueryGetIntersectionGeometryIndexEXT(rq,true)))<<20u) | face;
+#endif
+#endif
     const float t    = rayQueryGetIntersectionTEXT(rq, true);
     bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
-
-    const vec3 v0 = rtVertex(prim * 3u + 0u);
-    const vec3 v1 = rtVertex(prim * 3u + 1u);
-    const vec3 v2 = rtVertex(prim * 3u + 2u);
 
     // The instance is built TRIANGLE_FACING_CULL_DISABLE because collision winding
     // is not dependable, so the sign of the cross product carries no information —
     // orient against the ray instead.
-    vec3  n = cross(v1 - v0, v2 - v0);
+    vec3  n = rtFaceCross(prim);
     float l = length(n);
     n = (l > 1e-12) ? (n / l) : -d;
     h.back = dot(n, d) > 0.0;   // before the flip: this is the only place the winding survives
@@ -291,10 +407,46 @@ RTHit rtTraceGeometry(vec3 o, vec3 d, float tmin, float tmax, uint mask, out vec
     return h;
 }
 
+#include "hd_layers.glsl"
+#ifdef RT_TEX_SET
+// Raster shades 2*base*detail. A detail map repeats many times inside the patch
+// a ray stands for, so its mean (the last mip) is the factor to bounce with.
+// Terrain blends four of them by the splat mask, as terrain_frag_albedo.glsl does.
+vec3 rtDetailColour(uint prim, vec2 bary, vec2 uv, vec4 tab)
+{
+    const int slot = rtDetailSlot(tab);
+    if (slot > 0) return 2.0 * textureLod(rtDiffuse[nonuniformEXT(slot)], vec2(0.5), 16.0).rgb;
+    if (tab.y >= 0.0) return vec3(1.0);
+    const int first = int(-tab.y) - 1;
+    if (tab.x > -1.0 || tab.x <= -2.0 || first + 8 >= RT_TEX_COUNT) return vec3(1.0);
+    const vec4 affine = rtAlbedoTab[uint((-1.0 - tab.x) * 65536.0 + 0.5)];
+    if (affine.z > 0.0) {
+        const vec3 a = rtVertex(prim*3u), b = rtVertex(prim*3u+1u), c = rtVertex(prim*3u+2u);
+        const vec3 p = a*(1.0-bary.x-bary.y) + b*bary.x + c*bary.y;
+        uv = (p.xz - affine.xy) * affine.zw;
+    }
+    vec4 w = textureLod(rtDiffuse[nonuniformEXT(first)], uv, 0.0);
+    const float total = dot(w, vec4(1.0));
+    w = total > 1e-4 ? w/total : vec4(1.0, 0.0, 0.0, 0.0);
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 4; ++i)
+        if (w[i] > 0.0)
+            sum += w[i] * textureLod(rtDiffuse[nonuniformEXT(first+5+i)], vec2(0.5), 16.0).rgb;
+    return 2.0 * sum;
+}
+#endif
 vec3 rtHitAlbedo(uint prim, vec2 bary, float t)
 {
+    if (giWhiteMaterial) return vec3(0.75);
+#ifdef RT_RIGID_GI
+    if (rtRigid(prim)) {
+        uint tex=rtRigidRow(rtRigidBase(prim)+1u).x;
+        float lod=clamp(log2(1.0+t*0.5),2.0,8.0);
+        return rtBounceAlbedo(textureLod(rtDiffuse[nonuniformEXT(tex)],rtUVAt(prim,bary),lod).rgb);
+    }
+#endif
 
-    const uint slot = rtAttr[prim * 4u + 0u];
+    const uint slot = rtAttributes(prim).x;
     const vec4 tab  = rtAlbedoTab[min(slot, uint(rtAlbedoTab.length() - 1))];
 #ifdef RT_TEX_SET
     if (tab.w >= 0.0) {
@@ -305,16 +457,31 @@ vec3 rtHitAlbedo(uint prim, vec2 bary, float t)
         // distance. It also keeps far hits inside whatever mips the streamer has
         // resident, which the finest levels routinely are not.
         const float lod = clamp(log2(1.0 + t * 0.5), 2.0, 8.0);
-        const vec3 c = textureLod(rtDiffuse[nonuniformEXT(int(tab.w))], uv, lod).rgb;
-        // ⚠ NO sRGB->LINEAR HERE, AND THAT IS DELIBERATE. r_linear_color defaults
-        // to 0, so the views are UNORM and the raster's own lighting multiplies
-        // this very number by the sun colour. A bounce has to agree with the light
-        // it is a bounce OF — converting only here would make every indirect term
-        // about 3x darker than the direct one it comes from, which reads as "the
-        // GI does nothing" rather than as a colour-space bug. When the linear
-        // colour arc lands, this is the line that changes.
-        // Cap at 0.9: a surface that returns more than it received makes the
-        // multi-bounce feedback ring.
+        vec3 c = textureLod(rtDiffuse[nonuniformEXT(rtDiffuseSlot(tab))], uv, lod).rgb;
+        c *= rtDetailColour(prim, bary, uv, tab);
+        // Raster and RT share the image view, including its sRGB decode.
+        // Negative alpha tag -2 is reserved by vk_rt_world for opaque statics.
+        if (tab.x <= -3.) {
+            uint start=uint(-tab.x)-3u;
+            HDMaterial m;
+            m.response=rtAlbedoTab[start];
+            m.layers=rtAlbedoTab[start+1u];
+            vec4 meta=rtAlbedoTab[start+2u];
+            m.control=uvec4(0,uint(meta.x)&31u,0,0);
+            m.textures=uvec4(0);
+            m.metric=vec4(0);
+            int first=int(meta.w);
+            float mapLod=clamp(lod+log2(meta.y),1.,9.);
+            vec4 orm=textureLod(rtDiffuse[nonuniformEXT(first)],uv*meta.y,mapLod);
+            vec4 relief=textureLod(rtDiffuse[nonuniformEXT(first+1)],uv*meta.y,mapLod);
+            vec3 n=rtFaceCross(prim);
+            float up=clamp(n.y*inversesqrt(max(dot(n,n),1.e-20)),0.,1.);
+            float rough=m.response.x, metal=m.response.y;
+            vec3 colour=c;
+            hdLayers(m,uint(meta.z)<<8u,up,relief,orm,((prim>>31u)!=0u || (uint(meta.x)&32u)!=0u) ? rtShape(prim,bary) : vec4(1.),colour,rough,metal);
+            return rtBounceAlbedo(colour*(1.-metal));
+        }
+        if (giCalibrateDiffuse && tab.x == -2.0) return giLegacyReflectance(c);
         return rtBounceAlbedo(c);
     }
 #endif
@@ -336,6 +503,12 @@ RTHit rtTraceClosest(vec3 o, vec3 d, float tmin, float tmax)
 
 // Any-hit visibility. Cheaper than rtTraceClosest — it stops at the first hit and
 // reads no attributes — so this is what shadow and occlusion rays use.
+#ifndef RT_SHADOW_FLAGS
+#define RT_SHADOW_FLAGS gl_RayFlagsTerminateOnFirstHitEXT
+#endif
+#ifndef RT_SHADOW_HIT
+#define RT_SHADOW_HIT(rq)
+#endif
 bool rtOccluded(vec3 o, vec3 d, float tmin, float tmax)
 {
     rayQueryEXT rq;
@@ -343,7 +516,7 @@ bool rtOccluded(vec3 o, vec3 d, float tmin, float tmax)
     // through a crown asks the leaf texture whether it was actually stopped. Force
     // opacity instead and the forest floor goes uniformly black — the raster's own
     // tree shadows are alpha-tested for the same reason.
-    rayQueryInitializeEXT(rq, rtTLAS, gl_RayFlagsTerminateOnFirstHitEXT,
+    rayQueryInitializeEXT(rq, rtTLAS, RT_SHADOW_FLAGS,
                           0xFF, o, tmin, d, tmax);
     while (rayQueryProceedEXT(rq)) {
 #ifdef RT_TEX_SET
@@ -358,6 +531,7 @@ bool rtOccluded(vec3 o, vec3 d, float tmin, float tmax)
         rayQueryConfirmIntersectionEXT(rq);
 #endif
     }
+    RT_SHADOW_HIT(rq);
     return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
@@ -468,7 +642,8 @@ vec3 rtShadeHit(RTHit h, vec3 toSun, vec3 sunColor, vec3 skyColor, float shadowR
 //  Requires RT_B_LIGHTS (binding) and light_atten.glsl for the shared falloff.
 // ---------------------------------------------------------------------------
 layout(std430, set = RT_SET, binding = RT_B_LIGHTS) readonly buffer RtLights {
-    vec4 rtLight[];   // 3 vec4 per light: pos+range, colour+isSpot, dir+cos(half)
+    vec4 rtLight[256 * 3];   // 3 vec4 per light: pos+range, colour+isSpot, dir+cos(half)
+    uint rtPageMask[]; // 8 words per physical page, same ordering as the flat list
 };
 
 #include "window_light.glsl"
@@ -493,10 +668,25 @@ float rtWindowRoof(vec3 P, vec3 N, inout float roof)
     return roof;
 }
 
-vec3 rtShadeLights(vec3 P, vec3 N, int count, float maxRange, float roof)
+vec3 rtShadeLights(vec3 P, vec3 N, int count, float maxRange, float roof, int page)
 {
     vec3 acc = vec3(0.0);
-    for (int i = 0; i < count; ++i) {
+    int next = 0, word = 0;
+    uint bits = 0u;
+    while (next < count) {
+        int i;
+        if (page < 0) {
+            i = next++;
+        } else {
+            if (bits == 0u) {
+                bits = rtPageMask[page * 8 + word];
+                next = 32 * word++;
+                if (bits == 0u) { next += 32; continue; }
+            }
+            i = next + findLSB(bits);
+            bits &= bits - 1u;
+            if (bits == 0u) next += 32;
+        }
         const vec4 lpos = rtLight[i * 3 + 0];
         const vec4 lcol = rtLight[i * 3 + 1];
         const vec4 ldir = rtLight[i * 3 + 2];
@@ -512,12 +702,13 @@ vec3 rtShadeLights(vec3 P, vec3 N, int count, float maxRange, float roof)
         // Stop just short of the light so the ray cannot hit the fixture it comes
         // from, and never outlive the bubble: past its boundary "no hit" means
         // "nothing built", which would let a lamp shine through a wall that exists.
-        if (rtOccluded(P + N * 0.02, ld, 0.01, min(dist * 0.99, maxRange))) continue;
+        float end = min(lampShadowLength(dist, lcol, ldir), maxRange);
+        if (end > 0.01 && rtOccluded(P + N * 0.02, ld, 0.01, end)) continue;
 
         // Only a visible outdoor emitter can contribute the entry term.
         // Use the shadow ray above even for lights outside the raster pool.
         float direct = w;
-        if (dist <= maxRange && rtWindowRoof(P, N, roof) > 0.0 &&
+        if (!giBalanced && dist <= maxRange && rtWindowRoof(P, N, roof) > 0.0 &&
             rtIndoorUp(lpos.xyz, 8.0, vec2(0.0)) < 0.5) {
             if (lcol.w > 0.5)
                 direct *= 1.0 + WINDOW_SPOT_EXTRA * roof;

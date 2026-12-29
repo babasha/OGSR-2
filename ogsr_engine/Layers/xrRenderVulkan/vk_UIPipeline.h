@@ -90,8 +90,4 @@ namespace VulkanUI
     };
     extern RT::PerSlot<UISlot> g_UISlots;
     inline UISlot& UI() { return g_UISlots.cur(); }   // by role: extract writes its slot, End_Render replays its own
-
-    // Stats — minimal counters; vkUIRender already does its own throttled logging.
-    struct FrameStats { u32 droppedCmds = 0; u32 bufferWraps = 0; u32 deferredCmds = 0; u32 deferredDraws = 0; u32 totalVerts = 0; };
-    extern FrameStats s_FrameStats;
 }

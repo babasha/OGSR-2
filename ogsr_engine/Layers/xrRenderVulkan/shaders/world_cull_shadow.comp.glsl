@@ -73,5 +73,5 @@ void main()
     cmds[base + o].instanceCount = 1u;
     cmds[base + o].firstIndex    = pageSlotBase[2u * m._p1] + m.ibFirst;   // page-local -> pool offset
     cmds[base + o].vertexOffset  = int(pageSlotBase[2u * m._p1 + 1u] + m.firstVertex);   // + page VB base (slice 2)
-    cmds[base + o].firstInstance = 0u;
+    cmds[base + o].firstInstance = m.flags >> 13u;
 }

@@ -56,7 +56,7 @@
 #pragma once
 #include "HW_Vulkan.h"
 
-namespace VK { namespace RTWorld {
+namespace VK { struct ComputeProgram; namespace RTWorld {
 
 // True once the group/material tables are resolved against a built WorldGPU set.
 // Cheap after the first success; builds the tables on the first call of a level
@@ -66,6 +66,8 @@ bool Ready();
 void Destroy();
 void OnLevelUnload();          // the pools die with the level; forget their addresses
 
+// Render thread, after joining the previous selection and before launching the next.
+void SnapshotResidency();
 // WORKER THREAD. Picks what this bubble will contain — the static entries whose
 // LOD cut lands in it, plus every tree instance that reaches it — and returns the
 // total triangle count. The job lists stay inside the module; RecordGather uses
@@ -79,6 +81,8 @@ u32 Select(const Fvector& center, float half, u32 maxTris);
 // have to ask the shader (leaf cards, fences, grates). Ray flags are per geometry
 // — without the split, one leaf card would make the whole world non-opaque.
 u32 OpaqueTris();
+// Append the model-space hit records for the active RT material source.
+bool AppendLocalHits(xr_vector<Fvector4>& albedo, bool collision);
 
 // Why the last Select picked what it picked. Without this the RT world is one
 // triangle count with no way to tell "the LOD cut is too coarse" from "half the
@@ -101,6 +105,16 @@ const SelectStats& LastSelect();
 // expect) and `outAttr` (4 uints per triangle: material slot + 3 half2 UVs).
 // Records its own barriers for the pool reads. `tris` must be what Select
 // returned — it bounds every write.
+struct SunGeometry {
+    VkBuffer positions, attributes;
+    VkDeviceAddress address;
+    u32 triangles;
+};
+void BeginSunFrame(bool enabled);
+bool SunWindLayout(ComputeProgram& wind, VkDescriptorSet* sets, u32 count);
+bool GatherSun(VkCommandBuffer cmd, SunGeometry& out, const ComputeProgram& wind, VkDescriptorSet set,
+               const Fmatrix& tiles, VkBuffer field, u32 offset);
+
 bool RecordGather(VkCommandBuffer cmd, u32 tris, VkBuffer outPos, VkBuffer outAttr);
 
 // ---------------------------------------------------------------------------
@@ -112,6 +126,8 @@ bool RecordGather(VkCommandBuffer cmd, u32 tris, VkBuffer outPos, VkBuffer outAt
 // unwritten (PARTIALLY_BOUND would be legal but silently rewards a bug).
 VkDescriptorSetLayout TexSetLayout();
 VkDescriptorSet       TexSet();
+u32 DynamicTexture(const void* material);
+u32 DynamicTexture(const void* material, u32& hint);   // hint = where it was found last time
 // Per-frame: re-publish the array when texture streaming has swapped a view
 // under us. Ring-buffered, so the set written now is never one an in-flight
 // frame still reads.

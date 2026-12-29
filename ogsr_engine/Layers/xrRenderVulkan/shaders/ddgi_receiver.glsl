@@ -122,10 +122,9 @@ vec3 gatherUpsample(vec2 fragXY, float zView)
 }
 
 // ---- THE HALF-RES GATHER AS A PER-PIXEL IRRADIANCE PROBE (r_gather_sh) ------
-// ⛔PARKED 2026-08-23, gather_params.y is 0 by default and this function is not
-// reached — the directional term looked worse than its absence, because at one ray
-// per pixel the L1 it reads is noise-dominated. Kept intact on purpose. The verdict
-// and the way out are in the PARKED banner in vk_console_min.cpp.
+// On in the RT and Extreme presets. Parked 2026-08-23 with the old uncentered L1
+// estimator, which was mostly noise; back on 2026-12-15 with the centered one,
+// measured against path tracing (docs/VDDGI-relief.md). Off elsewhere.
 // The upsample above answers with ONE colour, which is the answer for the flat
 // surface the depth buffer holds. Every bump the normal map carves into that
 // surface therefore receives identical ambient — and revealing exactly that kind
@@ -146,7 +145,27 @@ vec3 gatherUpsample(vec2 fragXY, float zView)
 // energy (the mean of a clipped zero-mean signal is not zero) — the one way this
 // term could brighten the frame. Scaling d down instead keeps L0 - |d| >= 0 by
 // construction, so no clamp is needed on the result at all for k <= 1.
-vec3 gatherUpsampleSH(vec2 fragXY, float zView, vec3 N)
+//
+// DEPTH ALONE CANNOT TELL a lit ledge from the dark wall next to it, so a tap also has
+// to face the way this surface does. G is the geometric normal (zero = the receiver has
+// none, and depth decides alone). gather_seat.glsl sees to it that the four taps hold
+// both surfaces wherever a block of pixels shows two.
+struct GatherSum { vec3 light; float mass; mat3 dir; };
+
+vec3 gatherEvaluate(GatherSum s, vec3 N)
+{
+    const vec3 L0 = s.light / s.mass;
+    vec3 e;
+    for (int c = 0; c < 3; ++c) {
+        vec3 d = s.dir[c] / s.mass;
+        const float len = length(d);
+        if (len > L0[c]) d *= L0[c] / max(len, 1e-6);   // the limiter — see above
+        e[c] = L0[c] + L.gather_params.z * dot(d, N);
+    }
+    return max(e, vec3(0.0));   // only reachable with the exaggeration knob past 1
+}
+
+vec3 gatherUpsampleSH(vec2 fragXY, float zView, vec3 N, vec3 G)
 {
     const vec2  uv = fragXY * L.ao_params.xy;
     const vec2  ts = vec2(textureSize(uGather, 0));
@@ -156,9 +175,8 @@ vec3 gatherUpsampleSH(vec2 fragXY, float zView, vec3 N)
     const ivec2 b  = ivec2(floor(t));
     const ivec2 hi = ivec2(ts) - 1;
 
-    vec3  sum  = vec3(0.0);
-    float wsum = 0.0;
-    mat3  dsum = mat3(0.0);              // column c = channel c's deviation, weighted
+    GatherSum near = GatherSum(vec3(0.0), 0.0, mat3(0.0));   // depth alone
+    GatherSum same = near;                                   // and the same facing
     for (int i = 0; i < 4; ++i) {
         const ivec2 o = ivec2(i & 1, i >> 1);
         const ivec2 p = clamp(b + o, ivec2(0), hi);
@@ -169,27 +187,33 @@ vec3 gatherUpsampleSH(vec2 fragXY, float zView, vec3 N)
         const float dw = (L.gather_params.x < 0.5) ? 1.0
                                                    : exp(-abs(s.a - zView) * 16.0 / max(zView, 0.1));
         const float w  = bw * dw;
-        sum  += s.rgb * w;
-        wsum += w;
-        for (int c = 0; c < 3; ++c)
-            dsum[c] += texelFetch(uGatherSH, ivec2(p.x, p.y + c * H), 0).xyz * w;
+        mat3 d;
+        vec3 tapN;
+        for (int c = 0; c < 3; ++c) {
+            const vec4 m = texelFetch(uGatherSH, ivec2(p.x, p.y + c * H), 0);
+            d[c] = m.xyz;
+            tapN[c] = m.w;
+        }
+        near.light += s.rgb * w;
+        near.mass  += w;
+        near.dir   += d * w;
+        // Vertex normals are not turned towards the viewer, hence abs.
+        const float k = dot(tapN, tapN) > 0.25 && dot(G, G) > 0.25 ? w * smoothstep(0.7, 0.95, abs(dot(tapN, G))) : w;
+        same.light += s.rgb * k;
+        same.mass  += k;
+        same.dir   += d * k;
     }
-    if (wsum <= 1e-4) return textureLod(uGather, uv, 0.0).rgb;   // as above: bilinear, not black
-
-    const vec3 L0 = sum / wsum;
-    vec3 e;
-    for (int c = 0; c < 3; ++c) {
-        vec3 d = dsum[c] / wsum;
-        const float len = length(d);
-        if (len > L0[c]) d *= L0[c] / max(len, 1e-6);   // the limiter — see above
-        e[c] = L0[c] + L.gather_params.z * dot(d, N);
-    }
-    return max(e, vec3(0.0));   // only reachable with the exaggeration knob past 1
+    if (near.mass <= 1e-4) return textureLod(uGather, uv, 0.0).rgb;   // as above: bilinear, not black
+    const float agree = smoothstep(0.02, 0.10, same.mass / near.mass);
+    if (agree <= 0.0) return gatherEvaluate(near, N);
+    const vec3 light = gatherEvaluate(same, N);
+    return agree >= 1.0 ? light : mix(gatherEvaluate(near, N), light, agree);
 }
 
 // Called only inside the volume. N anchors the probe lookup, while the
-// bent normal steers both directional light sources into the open hemisphere.
-vec3 ddgiTraced(vec3 P, vec3 N, vec3 irradianceN, vec3 V, float bakeSky)
+// bent normal steers the probes and the sky into the open hemisphere.
+// G: the geometric normal, or zero for a receiver without one in the G-buffer.
+vec3 ddgiTraced(vec3 P, vec3 N, vec3 G, vec3 irradianceN, vec3 V, float bakeSky)
 {
     // A fully weighted gather already includes its probe fallback at range.
     // Skip the per-fragment cascade walk only at the exact blend endpoint.
@@ -202,7 +226,9 @@ vec3 ddgiTraced(vec3 P, vec3 N, vec3 irradianceN, vec3 V, float bakeSky)
     // fragment shader, and ddgi_params.z is 0 whenever the image does not exist.
     if (L.ddgi_params.z > 0.0) {
         const float zv = dot(P - L.eye_pos.xyz, L.cam_dir.xyz);
-        const vec3 g = (L.gather_params.y > 0.5) ? gatherUpsampleSH(gl_FragCoord.xy, zv, irradianceN)
+        // The shading normal, not the bent one: these rays already found what
+        // hides the light. Leaning the normal away from it counts that twice.
+        const vec3 g = (L.gather_params.y > 0.5) ? gatherUpsampleSH(gl_FragCoord.xy, zv, N, G)
                                                  : gatherUpsample(gl_FragCoord.xy, zv);
         gi = mix(gi, g, L.ddgi_params.z);
     }
@@ -215,25 +241,29 @@ vec3 ddgiAmbient(vec3 skyFill, vec3 P, vec3 N, vec3 V, float bakeSky)
     if (L.ddgi_params.x <= 0.0) return skyFill;
     float k = L.ddgi_params.x * ddgiVolumeFade(P);
     if (k <= 0.0) return skyFill;
-    return mix(skyFill, ddgiTraced(P, N, N, V, bakeSky), k);
+    return mix(skyFill, ddgiTraced(P, N, vec3(0.0), N, V, bakeSky), k);
 }
 
 // Probes and final gather already account for broad occlusion. Use strong
 // local visibility loss as a contact proxy. Preserve the r_ao_gi endpoints:
-// at 0 the traced term is untouched, at 1 it receives the full AO product.
+// at 0 the traced term loses no light to static geometry, which its rays already
+// see; at 1 it receives the full AO product. The rays do not see NPCs, doors and
+// props, so below 0.5 their occlusion fades in on its own. Surface relief is not
+// in the ray geometry either: detail keeps the weight it has at 0.5.
 // The curve is monotone in both visibility and weight. Keep POM and SSIL
 // out of the contact estimate so indirect colour cannot masquerade as AO.
 vec3 ddgiAmbientAO(float visibility, vec3 ao, vec3 detail)
 {
     float w = L.gather_params.w;
     float local = w + w * (1.0 - w) * (1.0 - 2.0 * visibility);
-    return mix(vec3(1.0), ao, local) * mix(vec3(1.0), detail, w);
+    float moving = mix(1.0, movingVisibility(visibility), clamp(1.0 - 2.0 * w, 0.0, 1.0));
+    return moving * mix(vec3(1.0), ao, local) * mix(vec3(1.0), detail, max(w, 0.5));
 }
 
 // Apply each visibility to its own source before blending the radiance.
 // Mixing the lights and the two AO factors independently creates cross terms
 // at cascade boundaries and at fractional r_ddgi_light settings.
-vec3 ddgiSurfaceAmbient(vec3 sky, vec3 P, vec3 N, vec3 bent, float bakeSky,
+vec3 ddgiSurfaceAmbient(vec3 sky, vec3 P, vec3 N, vec3 G, vec3 bent, float bakeSky,
                         float visibility, vec3 ao, vec3 detail,
                         out float flatK, out vec3 unoccluded)
 {
@@ -246,9 +276,16 @@ vec3 ddgiSurfaceAmbient(vec3 sky, vec3 P, vec3 N, vec3 bent, float bakeSky,
     if (k <= 0.0) return analytic;
 
     flatK -= L.ddgi_params.w * fade;
-    vec3 gi = ddgiTraced(P, N, bent, normalize(L.eye_pos.xyz - P), bakeSky);
+    vec3 gi = ddgiTraced(P, N, G, bent, normalize(L.eye_pos.xyz - P), bakeSky);
     unoccluded = mix(sky, gi, k);  // r_shade_debug 11
     return mix(analytic, gi * ddgiAmbientAO(visibility, ao, detail), k);
+}
+
+// Also used by the HUD. It has a probe sample but no matching screen depth.
+vec3 ddgiBlendField(vec3 skyFill, vec3 gi, float bakeSky, float weight)
+{
+    gi *= mix(1.0, bakeSky, L.ddgi_params.y);
+    return mix(skyFill, gi, weight);
 }
 
 // The same answer for a surface whose FIELD LOOKUP ALREADY HAPPENED — in a vertex
@@ -278,8 +315,7 @@ vec3 ddgiAmbientFromField(vec3 skyFill, vec4 field, float bakeSky, float zv)
     // outright under r_gather_upsample 0 — which is therefore still the A/B.
     if (L.ddgi_params.z > 0.0)
         gi = mix(gi, gatherUpsample(gl_FragCoord.xy, zv), L.ddgi_params.z);
-    gi *= mix(1.0, bakeSky, L.ddgi_params.y);
-    return mix(skyFill, gi, field.w);
+    return ddgiBlendField(skyFill, gi, bakeSky, field.w);
 }
 
 #endif // DDGI_RECEIVER_GLSL

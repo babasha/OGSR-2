@@ -34,6 +34,10 @@ void AddStatic(const char* texture, const Fvector& P, float size, CDB::TRI* T, c
 // their TTL, frees the dead ones.
 void Render(FrameContext& ctx);
 
+// How much blood a game material drinks: 1 = sinks in and leaves no film (cloth, soil), 0 = stays on top.
+// `unknown` answers for the bones and faces that carry no material of their own.
+float Soak(u16 material, float unknown);
+
 void Prewarm();   // level load: the decal/rain pipelines + vertex rings, so the first bullet hole does not build them
 void Clear();     // level unload — drop all marks
 void Destroy();   // device teardown — frees the vertex rings

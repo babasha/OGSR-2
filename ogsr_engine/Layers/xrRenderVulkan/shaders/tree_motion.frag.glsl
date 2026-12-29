@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common_math.glsl"
 // xrRenderVulkan — tree wind-sway motion vectors (fragment). Pairs with
 // tree_motion.vert. Turns the cur/prev clip positions into a screen-space motion
 // vector (MV = prevUV − curUV), alpha-testing the leaf punch-out at the SAME cutoff
@@ -26,8 +28,6 @@ layout(push_constant) uniform PC {
 } pc;
 
 layout(location = 0) out vec2 outMV;
-
-vec2 ndc2uv(vec2 n) { return vec2(n.x * 0.5 + 0.5, 0.5 - 0.5 * n.y); }
 
 void main()
 {

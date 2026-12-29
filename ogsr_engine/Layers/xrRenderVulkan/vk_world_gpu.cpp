@@ -12,13 +12,16 @@
 #include "vk_render_view.h"
 #include "vk_profiler.h"   // TEMP VUID-hunt: VK::Prof::NameSet
 #include "vk_world_gpu.h"
+#include "vk_instance_gpu.h"
 #include "vk_rr_guides.h"       // VK::RRGuide — world-scope attachment list
+#include "vk_hd_decor.h"
 #include "vk_cluster_stream.h"  // Stage B: cluster-IB page streaming (pools + residency bits)
 #include "CRender_Vulkan.h"     // RImplementation.Visuals
 #include "vk_Visual.h"          // vkFVisual, vkFHierrarhyVisual, m_mesh, m_pWorldMaterial
 #include "vk_world_material.h"  // WorldMaterial / WorldMaterialCache
 #include "vk_render_queue.h"    // VK::RenderQueue (SubmitCpuMeshes)
 #include "vk_terrain_cache.h"   // TerrainCache capture (composite ground cache)
+#include "vk_barriers.h"        // VK::MemBarrier
 #include "vk_buffer.h"          // CVulkanBuffer
 #include "vk_pipeline_cache.h"  // PipelineCache pipelines/layouts
 #include "vk_compute_util.h"    // VK::MakePipelineLayout / CreateComputePipeline
@@ -66,10 +69,30 @@ extern int ps_r_ssao_debug;     // r_ssao_debug — gates the statics-normal cov
 extern float ps_r_tess;         // global tessellation toggle — decides tessellated-material routing at Build
 extern int ps_r_pool_compact;   // Stage B (б): free cluster-repacked slices from the level VB/IB pools — read at load
 extern int ps_r_gpu_shadows_at; // AT casters through the cluster shadow cull/draw (live A/B; cull+draw read it in the same record)
+extern int ps_r_hd_distance, ps_r_hd_range_pct;
 extern float ps_r_ssa_px;       // SSA cull of plain whole meshes: projected-diameter threshold in px (0 = off) — live
 extern int ps_r_fsinv_split;    // FS-invocation attribution diag — also arms the [VK Cut] view-cut composition log
 
+namespace VK {
+namespace PipelineCache { VkPipeline ReliefPipeline(u32 pass); VkPipelineLayout ReliefLayout(); }
+namespace WorldMaterialCache { float ReliefAmplitude(u32 key); }
+}
 namespace VK { namespace WorldGPU {
+
+// The drawn IB slice = exactly what the CPU path draws: PROGRESSIVE meshes use
+// their finest sliding-window slice, not the whole span (the coarse slices
+// poke through the fine mesh — same rule as the meta fill / vk_shadow_gpu).
+void DrawnSlice(vkFVisual* fv, u32& first, u32& count)
+{
+    first = fv->m_mesh.iBase; count = fv->m_mesh.iCount;
+    if (fv->Type == MT_PROGRESSIVE) {
+        auto* pg = static_cast<vkFProgressive*>(fv);
+        if (pg->sw_count > 0 && pg->sw_offsets && pg->sw_counts) {
+            first = fv->m_mesh.iBase + pg->sw_offsets[0];
+            count = pg->sw_counts[0];
+        }
+    }
+}
 
 namespace {
 
@@ -131,7 +154,7 @@ xr_vector<Group> s_groups;
 // world_bindless.glsl). Latched at Build with the groups. Terrain, alpha-tested, glass/emissive/decal/water stay one
 // group per material (few, and their depth/shadow/TES shaders read the material set).
 constexpr u32 kBlFrames = VK_FRAMES_IN_FLIGHT;
-struct BlMatRec { float detailScale; u32 streamID; u32 _p0, _p1; };   // world_bindless.glsl WorldMatRec
+struct BlMatRec { float detailScale; u32 streamID; u32 hdMaterial, _p1; };   // world_bindless.glsl WorldMatRec
 bool                              s_bindless = false;
 xr_vector<WorldMaterial*>         s_blMats;                    // material index -> material
 xr_map<const WorldMaterial*, u32> s_blIndex;                   // material -> index (Build only)
@@ -145,7 +168,7 @@ u32                               s_blUpdatedFrame = ~0u;
 
 bool BlEligible(const WorldMaterial* m)
 {
-    return m && !m->isTerrain && m->alphaRef < -0.5f && m->alphaRef > -1.5f && m->set != VK_NULL_HANDLE
+    return m && !m->isTerrain && !(m->hdMaterial && WorldMaterialCache::ReliefAmplitude(m->hdMaterial)>0.f) && ((m->alphaRef < -0.5f && m->alphaRef > -1.5f) || (m->instanceCaster && m->alphaRef>=0.f)) && m->set != VK_NULL_HANDLE
         && !m->isWmark && !m->isGlass && !m->isEmisAdd && !m->isLitBlend && !m->isWater;
 }
 
@@ -168,7 +191,7 @@ bool BlCreate()
     const u32 nMat = (u32)s_blMats.size();
     const u32 nTex = PipelineCache::WorldBindlessMaxTextures();
     const VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nTex * kBlFrames },
-                                         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2u * kBlFrames } };
+                                         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3u * kBlFrames } };
     VkDescriptorPoolCreateInfo pci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     pci.maxSets = kBlFrames; pci.poolSizeCount = 2; pci.pPoolSizes = ps;
     if (vkCreateDescriptorPool(VulkanHW.m_Device, &pci, nullptr, &s_blPool) != VK_SUCCESS) { s_blPool = VK_NULL_HANDLE; return false; }
@@ -183,7 +206,7 @@ bool BlCreate()
         s_blMatPtr[f] = (BlMatRec*)s_blMatRec[f]->Map();
         if (!s_blMatPtr[f]) { BlDestroy(); return false; }
         s_blBound[f].assign(nMat * 5u, VK_NULL_HANDLE);
-        VK::DescriptorWriter(s_blSet[f]).StorageBuffer(1, s_blMatRec[f]->GetHandle()).Flush();
+        VK::DescriptorWriter(s_blSet[f]).StorageBuffer(1, s_blMatRec[f]->GetHandle()).StorageBuffer(5, WorldMaterialCache::HDTable()).Flush();
     }
     return true;
 }
@@ -218,7 +241,7 @@ void BlUpdate()
             w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             s_write.push_back(w);
         }
-        s_blMatPtr[f][i] = { m->detailScale, m->streamID, 0u, 0u };
+        s_blMatPtr[f][i] = { m->detailScale, m->streamID, m->ShaderMaterial(), 0u };
     }
     for (u32 j = 0; j < (u32)s_write.size(); ++j) s_write[j].pImageInfo = &s_info[j];
     if (!s_write.empty())
@@ -433,14 +456,6 @@ void EmitIndirect(VkCommandBuffer cmd, DrawSet set, VkDeviceSize cmdOff,
 // moved. Empty indirect packets are free here; the REAL draws are not (World/Depth
 // fits 4.77 ms + 95 ns x draws at ~48k draws).
 
-void MemBarrier(VkCommandBuffer cmd, VkAccessFlags src, VkAccessFlags dst,
-                VkPipelineStageFlags ss, VkPipelineStageFlags ds)
-{
-    VkMemoryBarrier b{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    b.srcAccessMask = src; b.dstAccessMask = dst;
-    vkCmdPipelineBarrier(cmd, ss, ds, 0, 1, &b, 0, nullptr, 0, nullptr);
-}
-
 // The level's leaf visuals, walked ONCE for every load-time consumer — see
 // LeafVisuals() in the header for why. `s_leaves` is first-seen ordered and
 // deduped; the recursion below is the only place that touches the tree.
@@ -581,34 +596,22 @@ bool ReadbackBuffer(VkBuffer src, VkDeviceSize size, xr_vector<u8>& out)
     CVulkanBuffer stg;
     stg.Create(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                false, false, /*hostRead*/ true);   // cached: this mapping is READ
+    if (!stg.IsValid()) return false;
     VkCommandBuffer cmd = VulkanHW.BeginSingleTimeCommands();
     if (cmd == VK_NULL_HANDLE) { stg.Destroy(); return false; }
     VkBufferCopy cp{ 0, 0, size };
     vkCmdCopyBuffer(cmd, src, stg.GetHandle(), 1, &cp);
+    MemBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
     VulkanHW.EndSingleTimeCommands(cmd);   // waits (one-shot)
-    stg.Invalidate();
     void* p = stg.Map();
     if (!p) { stg.Destroy(); return false; }
+    stg.Invalidate();
     out.resize((size_t)size);
     memcpy(out.data(), p, (size_t)size);
     stg.Unmap();
     stg.Destroy();
     return true;
-}
-
-// The drawn IB slice = exactly what the CPU path draws: PROGRESSIVE meshes use
-// their finest sliding-window slice, not the whole span (the coarse slices
-// poke through the fine mesh — same rule as the meta fill / vk_shadow_gpu).
-void DrawnSlice(vkFVisual* fv, u32& first, u32& count)
-{
-    first = fv->m_mesh.iBase; count = fv->m_mesh.iCount;
-    if (fv->Type == MT_PROGRESSIVE) {
-        auto* pg = static_cast<vkFProgressive*>(fv);
-        if (pg->sw_count > 0 && pg->sw_offsets && pg->sw_counts) {
-            first = fv->m_mesh.iBase + pg->sw_offsets[0];
-            count = pg->sw_counts[0];
-        }
-    }
 }
 
 // Which cluster-meta entries belong to a mesh. Per-mesh DAGs own a contiguous
@@ -662,11 +665,14 @@ void ClusterCachePath(string_path& fn, u32& stamp)
     FS.update_path(lp, "$level$", "");
     string64 name;
     xr_sprintf(name, "vk_cluster_%08x.bin", crc32(lp, (u32)xr_strlen(lp)));
+    const u32 decor = HDDecor::GeometryStamp();
+    if (decor)
+        xr_sprintf(name, "vk_cluster_%08x_%08x.bin", crc32(lp, (u32)xr_strlen(lp)), decor);
     FS.update_path(fn, "$app_data_root$", name);
 
     stamp = 0;
     if (IReader* r = FS.r_open("$level$", "level.geom")) {
-        stamp = (u32)r->length() ^ crc32(r->pointer(), (u32)_min<size_t>(65536, (size_t)r->length()));
+        stamp = decor ^ (u32)r->length() ^ crc32(r->pointer(), (u32)_min<size_t>(65536, (size_t)r->length()));
         FS.r_close(r);
     }
 }
@@ -870,7 +876,9 @@ void BuildClusters(const xr_vector<vkFVisual*>& meshes,
     // gains nothing from clustering below ~2 meshlets.
     xr_vector<vkFVisual*> eligMeshes;
     for (vkFVisual* fv : meshes) {
-        if (fv->m_pWorldMaterial->isTerrain) continue;
+        // Keep HD leaves resident until RT LOD is available. Otherwise component
+        // merging could fold it into a simplified wall or the ceiling.
+        if (fv->m_pWorldMaterial->isTerrain || fv->m_pWorldMaterial->hdStatic) continue;
         if (fv->m_mesh.vStride < 12 || fv->m_mesh.vCount == 0) continue;
         u32 first, count; DrawnSlice(fv, first, count);
         if (count < 3) continue;
@@ -887,6 +895,8 @@ void BuildClusters(const xr_vector<vkFVisual*>& meshes,
         return;
     }
 
+    // Immediate graphics submissions do not wait on the async upload timeline.
+    CommandManager.FlushUploadsAndWait();
     // Read back each unique VB/IB pool ONCE (host copies), then slice in memory —
     // per-mesh readback would mean thousands of queue round-trips.
     xr_map<VkBuffer, xr_vector<u8>> vbData, ibData;
@@ -1993,7 +2003,7 @@ void Build()
             const bool bl = s_bindless && BlEligible(m);
             order[i] = { m->isTerrain ? 0u : 1u,
                          a->m_mesh.vStride, a->m_mesh.tcOffset,
-                         bl ? (const void*)(uintptr_t)(m->tessellated ? 2u : 1u) : (const void*)m,
+                         bl ? (const void*)(uintptr_t)(m->instanceCaster && m->alphaRef>=0.f ? 3u : m->tessellated ? 2u : 1u) : (const void*)m,
                          (const void*)effectiveVB(clOf[i], a), (const void*)effectiveIB(clOf[i], a),
                          (const void*)m, a, clOf[i] };
         }
@@ -2085,7 +2095,8 @@ void Build()
         // bit1 = plain WHOLE mesh → SSA-cullable (r_ssa_px). Only set here:
         // clusters (even parentError=INF orphans) must never SSA-cull — a large
         // surface's small clusters would evaporate chunk by chunk at range.
-        m.flags        = flags | 2u;
+        // InstanceGPU does the pixel cut at emission, after occlusion.
+        m.flags = flags | (fv->m_pWorldMaterial->instanceCaster ? (4u | (u32(std::min(1023, (ps_r_hd_distance * ps_r_hd_range_pct + 50) / 100))<<3) | (InstanceGPU::HDRowIndex(fv)<<13)) : 2u);
         m.lodSelf.set(m.sphere_P.x, m.sphere_P.y, m.sphere_P.z, m.sphere_R);
         m.selfError    = 0.f;        // plain mesh: exact geometry ...
         m.parentError  = kErrInf;    // ... with no coarser parent → always drawn
@@ -2140,7 +2151,7 @@ void Build()
         // stays one material.
         const WorldMaterial* fm = fv->m_pWorldMaterial;
         const bool bl = s_bindless && BlEligible(fm);
-        const bool sameMat = bl ? (cur.bindless && fm->tessellated == cur.mat->tessellated)
+        const bool sameMat = bl ? (cur.bindless && fm->alphaRef==cur.mat->alphaRef && fm->instanceCaster == cur.mat->instanceCaster && fm->hdStatic == cur.mat->hdStatic && fm->overlay == cur.mat->overlay && fm->omitWorldBLAS == cur.mat->omitWorldBLAS && fm->tessellated == cur.mat->tessellated)
                                 : (!cur.bindless && fm == cur.mat);
         const u32  addEntries = clOf[i] ? (u32)clOf[i]->entries.size() : 1u;
         const bool fits = !kMaxGroupEntries || (u32)meta.size() - cur.entryOffset + addEntries <= kMaxGroupEntries;
@@ -2430,6 +2441,14 @@ void Build()
                         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
     s_count2 = xr_new<CVulkanBuffer>();
     s_count2->Create((VkDeviceSize)nGroups * sizeof(u32), iu, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+    for (const auto& ref:s_compactRefs)
+    {
+        if (!ref.fv->m_pWorldMaterial->instanceCaster) continue;
+        const u32 id=meta[ref.metaFirst].group;
+        InstanceGPU::RegisterHDEntry(ref.fv,id,s_groups[id].entryOffset,ref.metaFirst,
+                                     s_groups[id].bindless ? s_blIndex.at(ref.fv->m_pWorldMaterial) : ~0u);
+    }
+    InstanceGPU::BindHDLists(s_count->GetHandle(),s_indirect->GetHandle(),s_count2->GetHandle(),s_indirect2->GetHandle());
     s_occlReady = CreateCullColorPipeline();
     if (!s_occlReady) Msg("![VK WorldGPU] Hi-Z occlusion cull unavailable (r_hzb_cull will be a no-op)");
 
@@ -2595,6 +2614,7 @@ void Cull(VkCommandBuffer cmd, const Fmatrix& viewProj, const Fvector& camPos, c
     pc.numGroups = nGroups; pc.ssaCull = SsaCull(); pc.total = s_total;
     vkCmdPushConstants(cmd, s_cullLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, (s_total + 255) / 256, 1, 1);
+    InstanceGPU::PackHD(cmd,0);
 
     // r_fsinv_split companion — [VK Cut]: THIS view's drawn-cut composition with
     // TRIANGLE sums, CPU-recomputed (frustum + SSA + residency + DAG cut mirror
@@ -2733,6 +2753,7 @@ void CullEarly(VkCommandBuffer cmd, const Fmatrix& viewProj, const Fvector& camP
     pc.hzbEyeX = eye.x; pc.hzbEyeY = eye.y; pc.hzbEyeZ = eye.z;
     vkCmdPushConstants(cmd, s_cullLayoutTwo, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, (s_total + 255) / 256, 1, 1);
+    InstanceGPU::PackHD(cmd,0);
 
     // Set A feeds the prepass draw; the late list feeds phase 2 both as storage
     // (the items) and as an indirect argument (the group count).
@@ -2790,6 +2811,7 @@ void CullLate(VkCommandBuffer cmd, const Fmatrix& viewProj, const Fvector& camer
     // The group count came out of phase 1 and never touched the CPU. Zero groups
     // is legal and does nothing — exactly what an empty late list should cost.
     vkCmdDispatchIndirect(cmd, s_late->GetHandle(), 0);
+    InstanceGPU::PackHD(cmd,1);
 
     // Snapshot both count sets → host readback, exactly as CullColor does (it does
     // not run on this path, so nothing else is writing that buffer). Read a frame
@@ -2986,6 +3008,7 @@ void CullColor(VkCommandBuffer cmd, const Fmatrix& viewProj, const Fvector& came
     pc.numGroups = nGroups; pc.ssaCull = SsaCull(); pc.total = s_total;
     vkCmdPushConstants(cmd, s_cullLayout2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, (s_total + 255) / 256, 1, 1);
+    InstanceGPU::PackHD(cmd,1);
 
     // Snapshot both count sets → host readback (for the throttled stats log above,
     // read next frame). Global compute-write→transfer-read barrier covers s_count
@@ -3003,9 +3026,70 @@ void CullColor(VkCommandBuffer cmd, const Fmatrix& viewProj, const Fvector& came
                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
 }
 
+// The trial uses ordinary WorldGPU visibility and indirect addresses. Its
+// small, opaque lightmapped groups stay out of the bindless merge. Shadow
+// and ray proxies deliberately retain the undisplaced control mesh.
+static bool DrawTrial(VkCommandBuffer cmd,const Fmatrix& vp,DrawSet set,u32 g,u32 pass,VkDescriptorSet env)
+{
+    const auto& group=s_groups[g];
+    const auto* m=group.mat;
+    if (!m->hdStatic || group.bindless || group.tcOffset!=24 || group.stride!=32 ||
+        m->alphaRef>=0.f || !m->set) return false;
+    const float amplitude=WorldMaterialCache::ReliefAmplitude(m->hdMaterial);
+    if (!(amplitude>0)) return false;
+    VkBuffer commands{};
+    VkDeviceAddress address{};
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT draw{};
+    if (reliefMeshEnabled) {
+        if (group.entryCount!=1) return false;
+        commands=WorldMaterialCache::ReliefCommands(m->hdMaterial,address);
+        static const auto fn=reinterpret_cast<PFN_vkCmdDrawMeshTasksIndirectCountEXT>(
+            vkGetDeviceProcAddr(VulkanHW.m_Device,"vkCmdDrawMeshTasksIndirectCountEXT"));
+        draw=fn;
+        if (!commands || !draw) return false;
+    }
+    VkPipeline pipe=PipelineCache::ReliefPipeline(pass);
+    if (!pipe) return false;
+    const auto layout=reliefMeshEnabled ? PipelineCache::ReliefLayout() : PipelineCache::GetLayout();
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipe);
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&m->set,0,nullptr);
+    if (env) vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,1,1,&env,0,nullptr);
+    const Fvector eye=RV().vCameraPosition;
+    struct Push {
+        Fmatrix vp;
+        float uv[2], alpha, detail, hemi, factor, nearM, farM, eyeHeight[4], pn;
+        u32 stream, material; float modelZ;
+    };
+    static_assert(sizeof(Push)==128);
+    Push push{vp,{1.f/1024,1.f/1024},m->alphaRef,m->detailScale,1.f,
+        8.f,1.5f,6.f,{eye.x,eye.y,eye.z,amplitude},0.f,m->streamID,m->hdMaterial};
+    if (draw) {
+        static thread_local bool reported[256][4]{};
+        if (!reported[m->hdMaterial&255u][pass]) {
+            reported[m->hdMaterial&255u][pass]=true;
+            Msg("[HD relief] mesh draw row=%u pass=%u",m->hdMaterial&255u,pass);
+        }
+        // The two unused tessellation push slots carry the BDA of this cage.
+        memcpy(&push.nearM,&address,sizeof(address));
+        vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_MESH_BIT_EXT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
+        const auto offset=VkDeviceSize(g)*sizeof(u32);
+        if (set!=DrawSet::B) draw(cmd,commands,0,s_count->GetHandle(),offset,1,12);
+        if (set!=DrawSet::A) draw(cmd,commands,0,s_count2->GetHandle(),offset,1,12);
+        return true;
+    }
+    vkCmdPushConstants(cmd,layout,PipelineCache::GetPushStages(),0,sizeof(push),&push);
+    VkDeviceSize offset=0;
+    vkCmdBindVertexBuffers(cmd,0,1,&group.vb,&offset);
+    vkCmdBindIndexBuffer(cmd,group.ib,0,group.iType);
+    EmitIndirect(cmd,set,VkDeviceSize(group.entryOffset)*sizeof(VkDrawIndexedIndirectCommand),
+        VkDeviceSize(g)*sizeof(u32),group.entryCount);
+    return true;
+}
+
 void DrawDepth(VkCommandBuffer cmd, const Fmatrix& viewProj, bool displaceTerrain, DrawSet set, bool mvTarget)
 {
     if (!Built()) return;
+    InstanceGPU::DrawHD(cmd,viewProj,InstanceGPU::HDPass::Depth,u32(set),mvTarget);
     VkPipelineLayout layoutSolid = PipelineCache::GetDepthLayout();
     VkPipelineLayout layoutAT    = PipelineCache::GetDepthATLayout();
     if (layoutSolid == VK_NULL_HANDLE) return;
@@ -3037,6 +3121,12 @@ void DrawDepth(VkCommandBuffer cmd, const Fmatrix& viewProj, bool displaceTerrai
     for (u32 i = 0; i < nGroups; ++i) {
         const u32 g = i < nGroups - first ? i + first : i - (nGroups - first);
         const Group& grp = s_groups[g];
+        if (grp.mat->instanceCaster) continue;
+        if (grp.mat->hdMaterial && displaceTerrain && DrawTrial(cmd,viewProj,set,g,mvTarget?1:0,VK_NULL_HANDLE)) {
+            lastPipe=VK_NULL_HANDLE; lastLayout=VK_NULL_HANDLE; lastMatSet=VK_NULL_HANDLE;
+            lastVB=lastIB=VK_NULL_HANDLE; vpPushedFor=VK_NULL_HANDLE;
+            continue;
+        }
         WorldMaterial* mat = grp.mat;
 
         // Terrain in the DEPTH PREPASS: snow-displaced terrain depth pipeline (same
@@ -3076,8 +3166,8 @@ void DrawDepth(VkCommandBuffer cmd, const Fmatrix& viewProj, bool displaceTerrai
         // its own pipeline — AT entries are hard-cut in the cull (meta flag).
         const bool fade = ClusterFade() > 0.f;
         VkPipeline pipe = at ? PipelineCache::GetDepthATPipeline(grp.stride, grp.tcOffset, mvTarget)
-                             : (fade ? PipelineCache::GetDepthFadePipeline(grp.stride, mvTarget) : VK_NULL_HANDLE);
-        if (!at && pipe == VK_NULL_HANDLE) pipe = PipelineCache::GetDepthPipeline(grp.stride, mvTarget);
+                             : (fade ? PipelineCache::GetDepthFadePipeline(grp.stride, mvTarget, PipelineCache::StaticOneSided(mat)) : VK_NULL_HANDLE);
+        if (!at && pipe == VK_NULL_HANDLE) pipe = PipelineCache::GetDepthPipeline(grp.stride, mvTarget, PipelineCache::StaticOneSided(mat));
         if (pipe == VK_NULL_HANDLE) continue;
         VkPipelineLayout layout = at ? layoutAT : layoutSolid;
 
@@ -3126,6 +3216,7 @@ void DrawDepth(VkCommandBuffer cmd, const Fmatrix& viewProj, bool displaceTerrai
 void DrawNormals(VkCommandBuffer cmd, const Fmatrix& viewProj, DrawSet set)
 {
     if (!Built()) return;
+    InstanceGPU::DrawHD(cmd,viewProj,InstanceGPU::HDPass::Normal,u32(set));
     VkPipelineLayout layoutSolid = PipelineCache::GetNormalLayout();
     VkPipelineLayout layoutAT    = PipelineCache::GetNormalATLayout();
     if (layoutSolid == VK_NULL_HANDLE) return;
@@ -3148,6 +3239,12 @@ void DrawNormals(VkCommandBuffer cmd, const Fmatrix& viewProj, DrawSet set)
 
     for (u32 g = 0; g < nGroups; ++g) {
         const Group& grp = s_groups[g];
+        if (grp.mat->instanceCaster) continue;
+        if (grp.mat->hdMaterial && DrawTrial(cmd,viewProj,set,g,2,VK_NULL_HANDLE)) {
+            lastPipe=VK_NULL_HANDLE; lastLayout=VK_NULL_HANDLE; lastMatSet=VK_NULL_HANDLE;
+            lastVB=lastIB=VK_NULL_HANDLE; vpPushedFor=VK_NULL_HANDLE;
+            continue;
+        }
         WorldMaterial* mat = grp.mat;
         if (mat && mat->isTerrain) { ++nTerrain; continue; }
 
@@ -3158,8 +3255,8 @@ void DrawNormals(VkCommandBuffer cmd, const Fmatrix& viewProj, DrawSet set)
         const bool bl = grp.bindless && grp.tcOffset == 24 && grp.stride >= 32 && layoutBl && blSet;
         const bool lmap = bl || (!grp.bindless && PipelineCache::HasNormalLightmap(mat, grp.stride, grp.tcOffset));
         const bool textured = at || lmap;
-        VkPipeline pipe = textured ? PipelineCache::GetNormalATPipeline(grp.stride, grp.tcOffset, bl)
-                             : PipelineCache::GetNormalPipeline(grp.stride);
+        VkPipeline pipe = textured ? PipelineCache::GetNormalATPipeline(grp.stride, grp.tcOffset, bl, PipelineCache::StaticOneSided(mat))
+                             : PipelineCache::GetNormalPipeline(grp.stride, PipelineCache::StaticOneSided(mat));
         if (pipe == VK_NULL_HANDLE) { ++nNoPipe; continue; }
         VkPipelineLayout layout = bl ? layoutBl : (textured ? layoutAT : layoutSolid);
 
@@ -3224,6 +3321,16 @@ void DrawNormals(VkCommandBuffer cmd, const Fmatrix& viewProj, DrawSet set)
 VkBuffer MetaBuffer()      { return s_meta      ? s_meta->GetHandle()      : VK_NULL_HANDLE; }
 VkBuffer GroupBaseBuffer() { return s_groupBase ? s_groupBase->GetHandle() : VK_NULL_HANDLE; }
 u32      EntryCount()      { return s_total; }
+VkBuffer EntryMaterialBuffer() { return s_bindless && s_blEntryMat ? s_blEntryMat->GetHandle() : VK_NULL_HANDLE; }
+VkDescriptorSet CurrentBindless()
+{
+    if (!s_bindless) return VK_NULL_HANDLE;
+    BlUpdate();
+    return s_blSet[CommandManager.GetCurrentFrame() % kBlFrames];
+}
+u32 BindlessMaterialCount() { return s_bindless ? (u32)s_blMats.size() : 0u; }
+const WorldMaterial* BindlessMaterial(u32 index) { return index < BindlessMaterialCount() ? s_blMats[index] : nullptr; }
+bool GroupUsesEntryMaterials(u32 group) { return s_bindless && group < s_groups.size() && s_groups[group].bindless; }
 u32      GroupCount()      { return (u32)s_groups.size(); }
 const xr_vector<GpuMeshMeta>& HostMeta() { return s_metaCPU; }
 u32      BuildStamp()      { return s_buildStamp; }
@@ -3321,17 +3428,30 @@ void DrawShadow(VkCommandBuffer cmd, u32 target, const Fmatrix& lightVP, bool sk
     constexpr u32 kAtArefOffset = sizeof(Fmatrix) + 2 * sizeof(float);   // 72
     for (u32 g = 0; g < nGroups; ++g) {
         const Group& grp = s_groups[g];
+        if (grp.mat && grp.mat->overlay) continue;
         const bool at = grp.mat && grp.mat->alphaRef >= 0.f;
         if (at && (!atOn || grp.mat->set == VK_NULL_HANDLE)) continue;   // legacy split: AT → CPU cutout path
         if (skipTerrain && grp.terrain) continue;            // spot/point maps exclude terrain
-        VkPipeline pipe = at ? PipelineCache::GetDepthATPipeline(grp.stride, grp.tcOffset)
+        const bool hd=grp.mat && grp.mat->instanceCaster;
+        const bool atBL=hd && at && grp.bindless;
+        VkPipeline pipe = hd && at ? PipelineCache::HDCutout(false,false,atBL) :
+                          hd ? PipelineCache::HDDepth(false) :
+                          at ? PipelineCache::GetDepthATPipeline(grp.stride, grp.tcOffset)
                              : PipelineCache::GetDepthPipeline(grp.stride);
+        if (hd)
+        {
+            VkBuffer transforms=InstanceGPU::HDTransforms();
+            VkDeviceSize offset=0;
+            vkCmdBindVertexBuffers(cmd,1,1,&transforms,&offset);
+        }
         if (pipe == VK_NULL_HANDLE) continue;
-        VkPipelineLayout layout = at ? layoutAT : layoutSolid;
+        VkPipelineLayout layout = atBL ? PipelineCache::GetNormalBindlessLayout() :
+                                  hd && at ? PipelineCache::GetNormalATLayout() : at ? layoutAT : layoutSolid;
         if (layout != lastLayout) { lastLayout = layout; lastMatSet = VK_NULL_HANDLE; vpPushedFor = VK_NULL_HANDLE; }
         if (pipe != lastPipe) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); lastPipe = pipe; }
         if (at) {
-            if (grp.mat->set != lastMatSet) { vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &grp.mat->set, 0, nullptr); lastMatSet = grp.mat->set; }
+            const VkDescriptorSet set=atBL ? CurrentBindless() : grp.mat->set;
+            if (set != lastMatSet) { vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr); lastMatSet = set; }
             if (hoist) {
                 if (vpPushedFor != layout) {
                     ATPush head{}; head.mvp = vp; head.uvScale[0] = 1.0f/1024.0f; head.uvScale[1] = 1.0f/1024.0f;
@@ -3413,6 +3533,12 @@ void DrawColor(VkCommandBuffer cmd, const Fmatrix& viewProj, VkDescriptorSet env
 #endif
     for (u32 g = 0; g < nGroups; ++g) {
         const Group& grp = s_groups[g];
+        if (grp.mat->instanceCaster) continue;
+        if (grp.mat->hdMaterial && DrawTrial(cmd,viewProj,drawSet,g,3,envSet)) {
+            lastPipe=VK_NULL_HANDLE; lastLayout=VK_NULL_HANDLE; lastMatSet=VK_NULL_HANDLE;
+            lastVB=lastIB=VK_NULL_HANDLE; lastMatPushed=nullptr;
+            continue;
+        }
         WorldMaterial* mat = grp.mat;
         // Terrain→mesh transition (r_fsinv_split): flip query 1 → 2 once.
         if (fsSplit && fsInTerrain && !grp.terrain) {
@@ -3428,10 +3554,11 @@ void DrawColor(VkCommandBuffer cmd, const Fmatrix& viewProj, VkDescriptorSet env
         VkPipeline       pipe;
         VkPipelineLayout layout;
         VkDescriptorSet  set;
-        const bool terrain = grp.terrain && mat->terrainSet != VK_NULL_HANDLE
-                          && PipelineCache::GetTerrainPipeline() != VK_NULL_HANDLE;
-        if (terrain) {
-            pipe = PipelineCache::GetTerrainPipeline(); layout = PipelineCache::GetTerrainLayout(); set = mat->terrainSet;
+        const VkPipeline terrainPipe = grp.terrain && mat->terrainSet != VK_NULL_HANDLE
+            ? PipelineCache::GetTerrainPipeline() : VK_NULL_HANDLE;
+        if (grp.terrain && !terrainPipe && PipelineCache::LoadScreen()) continue;   // still building
+        if (terrainPipe) {
+            pipe = terrainPipe; layout = PipelineCache::GetTerrainLayout(); set = mat->terrainSet;
         } else {
             PipelineCache::Key k{};
             k.stride = grp.stride; k.tcOffset = grp.tcOffset;
@@ -3459,6 +3586,7 @@ void DrawColor(VkCommandBuffer cmd, const Fmatrix& viewProj, VkDescriptorSet env
             // r_world_bindless: the group spans materials -- the *_bl twins on the bindless layout, whose set 0 (bound
             // once below) carries every material; no per-group material set.
             k.bindless = grp.bindless;
+            k.oneSided = PipelineCache::StaticOneSided(mat);
             pipe = PipelineCache::Get(k);
             layout = grp.bindless ? PipelineCache::GetLayoutBindless() : PipelineCache::GetLayout();
             set    = grp.bindless ? blSet : mat->set;
@@ -3487,7 +3615,8 @@ void DrawColor(VkCommandBuffer cmd, const Fmatrix& viewProj, VkDescriptorSet env
         if (!hoist || mat != lastMatPushed) {
             float tail[3] = { mat->alphaRef, mat->detailScale, 1.0f };   // hemi=1.0 (statics = open sky)
             vkCmdPushConstants(cmd, layout, kStages, kTailOffset, sizeof(tail), tail);
-            vkCmdPushConstants(cmd, layout, kStages, kStreamIDOffset, sizeof(u32), &mat->streamID);
+            const u32 ids[] = {mat->streamID, mat->ShaderMaterial(), 0u};  // static model Z
+            vkCmdPushConstants(cmd, layout, kStages, kStreamIDOffset, sizeof(ids), ids);
             lastMatPushed = mat;
         }
 
@@ -3504,8 +3633,10 @@ void DrawColor(VkCommandBuffer cmd, const Fmatrix& viewProj, VkDescriptorSet env
             VK::VRS::SubStatsEnd(cmd, (u32)fsFrame, 1);
             VK::VRS::SubStatsBegin(cmd, (u32)fsFrame, 2);
         }
-        VK::VRS::SubStatsEnd(cmd, (u32)fsFrame, 2);
     }
+    // Include HD in the mesh invocation query and use the resolved A/B draw set.
+    InstanceGPU::DrawHD(cmd,viewProj,InstanceGPU::HDPass::Color,u32(drawSet),false,envSet,prepassZ,blSet);
+    if (fsSplit) VK::VRS::SubStatsEnd(cmd, (u32)fsFrame, 2);
 }
 
 // Lazily build one debug pipeline per (vertex stride, fill/line). Mirrors the
@@ -3969,6 +4100,7 @@ void CompactPools()
 void Destroy()
 {
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
+    InstanceGPU::ReleaseHDLists();
     BlDestroy(); s_bindless = false; s_blMats.clear(); s_blIndex.clear();   // r_world_bindless
     if (s_cullPipe)   { vkDestroyPipeline(VulkanHW.m_Device, s_cullPipe, nullptr); s_cullPipe = VK_NULL_HANDLE; }
     if (s_cullLayout) { vkDestroyPipelineLayout(VulkanHW.m_Device, s_cullLayout, nullptr); s_cullLayout = VK_NULL_HANDLE; }

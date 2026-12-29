@@ -1,3 +1,4 @@
+#include "light_atten.glsl"
 // xrRenderVulkan - Vulkan renderer for X-Ray Engine
 // Copyright (c) 2024-2026 Egor Babushkin (https://github.com/babasha)
 //
@@ -17,7 +18,7 @@
 vec2 wetTags(RTHit h)
 {
     if (!h.hit) return vec2(0);
-    uint slot = rtAttr[h.prim * 4u];
+    uint slot = rtAttributes(h.prim).x;
     vec4 tab = rtAlbedoTab[min(slot, uint(rtAlbedoTab.length()-1))];
     return tab.w >= 0.0 && tab.y >= 0.0 ? tab.yz : vec2(0);
 }
@@ -38,9 +39,9 @@ float groundType(vec3 wp, out vec4 material)
         material.w = 0.0;
         return 0.0;
     }
-    uint tri=uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q,true))
-            +uint(rayQueryGetIntersectionPrimitiveIndexEXT(q,true));
-    uint slot=rtAttr[tri*4u];
+    uint tri=rtHitKey(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q,true)),
+             uint(rayQueryGetIntersectionPrimitiveIndexEXT(q,true)));
+    uint slot=rtAttributes(tri).x;
     vec4 tab=rtAlbedoTab[min(slot,uint(rtAlbedoTab.length()-1))];
     if (tab.w<0.0) return 0.0;
     if (tab.y>=0.0) return tab.y;
@@ -91,10 +92,10 @@ vec3 reflectedLamps(vec3 o, vec3 d, float rough)
         float width = 0.012 + rough*0.13 + min(0.12,0.08/s);
         float x = max(0.0,1.0-dot(d,toLight))/(width*width);
         if (x > 5.0) continue;
-        float att = 1.0-s*s/(l.pos.w*l.pos.w);
-        if (l.color.w > 0.5) att *= smoothstep(l.dir.w,min(1.0,l.dir.w+0.08),dot(-toLight,l.dir.xyz));
-        if (att < 0.01 || rtOccluded(o,toLight,0.025,s-0.08)) continue;
-        sum += l.color.rgb * (att*att*exp(-x)*3.0/(1.0+rough*6.0));
+        vec3 ld; float dist, ndl;
+        float att = dynLightAtten(l.pos, l.color, l.dir, o, vec3(0), ld, dist, ndl);
+        if (att <= 0.0 || rtOccluded(o,toLight,0.025,s-0.08)) continue;
+        sum += l.color.rgb * (att*exp(-x)*3.0/(1.0+rough*6.0));
     }
     return sum;
 }

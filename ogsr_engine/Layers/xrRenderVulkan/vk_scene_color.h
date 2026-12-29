@@ -42,5 +42,6 @@ u32         Generation();                      // bumped on every (re)create —
 // whole-frame average luminance (R4 auto-exposure source). Call once per frame
 // after the scene passes, before the tonemap samples.
 void        GenerateMips(VkCommandBuffer cmd, u32 index);
+bool        HasMips(u32 index);                 // false until GenerateMips has run once on this image: mips 1.. are still UNDEFINED
 
 }}  // namespace VK::SceneColor

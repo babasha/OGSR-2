@@ -24,7 +24,7 @@ struct DynLight {
 
 layout(set = ENV_SET, binding = 0) uniform Lighting {
     vec4 sun_dir;        // xyz = travel dir (downward)
-    vec4 sun_color;      // rgb (final: r_sun_boost premultiplied)
+    vec4 sun_color;      // rgb final (vk_env_light SunRadiance), w = balanced transport
     vec4 hemi_color;     // rgb
     vec4 ambient;        // rgb (final: r_ambient_floor added)
     mat4 sun_vp;         // sun light view-proj (far cached map lookup)
@@ -215,6 +215,17 @@ layout(set = ENV_SET, binding = 7)  uniform samplerCube uSky1;         // sky am
 layout(set = ENV_SET, binding = 8)  uniform sampler2D   uAO;           // GTAO (half-res, bilinear upsample)
 layout(set = ENV_SET, binding = 9)  uniform sampler2D   uRainMap;      // top-down rain occlusion (wetness mask)
 layout(set = ENV_SET, binding = 10) uniform sampler2D   uSpotCookie;   // flashlight beam texture (cookie)
+// The projective texture of light i at a point (R4 lamp texture). One light a
+// frame carries it, the others are white.
+vec3 spotCookie(int i, vec3 wp)
+{
+    if (i != int(L.shadow_params.x) || L.shadow_params.z < 0.5) return vec3(1.0);
+    vec4 c = L.spot_vp * vec4(wp, 1.0);
+    if (c.w <= 0.0) return vec3(1.0);
+    vec2 uv = (c.xy / c.w) * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+    return textureLod(uSpotCookie, clamp(uv, 0.0, 1.0), 0.0).rgb;
+}
 layout(set = ENV_SET, binding = 11) uniform sampler2D   uWater;        // water depth (flow sim, metres)
 layout(set = ENV_SET, binding = 12) uniform sampler2D   uFlow;         // water velocity (flow sim, uv/sec)
 layout(set = ENV_SET, binding = 13) uniform sampler2D   uGround;       // top-down ground-height (statics+terrain, no trees)

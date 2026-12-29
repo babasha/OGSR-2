@@ -29,21 +29,48 @@ set ERR=0
 for %%f in (*.vert.glsl) do call :one "%%f" vertex
 for %%f in (*.frag.glsl) do call :one "%%f" fragment
 for %%f in (*.comp.glsl) do call :one "%%f" compute
-call :onedef "tree.frag.glsl"            fragment TREE_FLAT "tree_flat.frag.spv"
-call :onedef "tree.frag.glsl"            fragment TREE_NO_GATHER "tree_nogather.frag.spv"
-call :onedef2 "world_terrain.frag.glsl"   fragment TERRAIN_FLAT EARLY_ZTEST "world_terrain_flat_earlyz.frag.spv"
-call :onedef2 "world_terrain.frag.glsl"   fragment TERRAIN_FLAT NO_DISCARD "world_terrain_flat_nokill.frag.spv"
-call :onedef2 "world_terrain.frag.glsl"   fragment TERRAIN_FLAT TERRAIN_FAR "world_terrain_far.frag.spv"
+call :onedef "rt_gather_tree.comp.glsl" compute SUN_RAYS "rt_sun_tree.comp.spv" -O
+call :onedef "vsm_resolve.comp.glsl" compute SUN_RAYS "vsm_resolve_rays.comp.spv" -O
+call :onedef "gather.comp.glsl" compute SAMPLE_LAMPS "lamp_sample.comp.spv" -O
+call :onedef "lamp_rays.comp.glsl" compute LAMP_KNOWN "lamp_rays_known.comp.spv" -O
+call :onedef "particle.vert.glsl" vertex PARTICLE_LAMPS "particle_lamps.vert.spv" -O
+call :onedef "particle.frag.glsl" fragment PARTICLE_LAMPS "particle_lamps.frag.spv" -O
+call :onedef "particle.frag.glsl" fragment PARTICLE_SOFT "particle_soft.frag.spv"
+call :onedef2 "particle.frag.glsl" fragment PARTICLE_SOFT PARTICLE_PUFF "particle_puff.frag.spv" -O
+call :onedef "lamp_rays.comp.glsl" compute LAMP_EYE "lamp_rays_eye.comp.spv" -O
+call :onedef2 "gather.comp.glsl" compute GI_REFERENCE GI_LAMPS "gather_lamps.comp.spv" -O
+call :onedef3 "gather.comp.glsl" compute GI_REFERENCE GI_LAMPS GI_AIR "gather_air.comp.spv"
+call :onedef "gather.comp.glsl" compute GI_REFERENCE "gather_reference.comp.spv" -O
+call :onedef2 "gather.comp.glsl" compute GI_REFERENCE GI_STAGES "gather_reference_stages.comp.spv" -O
+call :onedef "gather_resolve.comp.glsl" compute GI_STAGES "gather_resolve_stages.comp.spv"
+call :onedef "gather_resolve.comp.glsl" compute GI_SEQUENCE "gather_sequence.comp.spv"
 for %%f in (*.tesc.glsl) do call :one "%%f" tesscontrol
 for %%f in (*.tese.glsl) do call :one "%%f" tesseval
+for %%f in (*.mesh.glsl) do call :one "%%f" mesh
 
 REM EARLY_ZTEST twins of the world FS (forced early depth test; bound only to
 REM no-z-write statics pipelines by EarlyTwin in vk_pipeline_cache.cpp). Same
 REM sources, -DEARLY_ZTEST, distinct .spv names.
 call :onedef "world_lmap.frag.glsl"      fragment EARLY_ZTEST "world_lmap_earlyz.frag.spv"
+call :onedef "vsm_page.vert.glsl" vertex HD_CUTOUT "vsm_hd_cutout.vert.spv"
+call :onedef "vsm_hd_cutout.frag.glsl" fragment WORLD_BINDLESS "vsm_hd_cutout_bl.frag.spv"
+call :onedef "hd_cutout.frag.glsl" fragment WORLD_BINDLESS "hd_cutout_bl.frag.spv"
+call :onedef "hd_cutout_normal.frag.glsl" fragment WORLD_BINDLESS "hd_cutout_normal_bl.frag.spv"
+call :onedef "vsm_page.vert.glsl" vertex HD_INSTANCED "vsm_hd.vert.spv"
+call :onedef "world_hd.frag.glsl"      fragment EARLY_ZTEST "world_hd_earlyz.frag.spv"
+call :onedef  "world_hd.frag.glsl"      fragment WORLD_FLAT "world_hd_flat.frag.spv"
+call :onedef2 "world_hd.frag.glsl"      fragment WORLD_FLAT EARLY_ZTEST "world_hd_flat_earlyz.frag.spv"
+call :onedef2 "world_hd.frag.glsl"      fragment WORLD_BINDLESS EARLY_ZTEST "world_hd_earlyz_bl.frag.spv" -O
+call :onedef2 "world_hd.frag.glsl"      fragment WORLD_BINDLESS WORLD_FLAT "world_hd_flat_bl.frag.spv"
+call :onedef3 "world_hd.frag.glsl"      fragment WORLD_BINDLESS WORLD_FLAT EARLY_ZTEST "world_hd_flat_earlyz_bl.frag.spv"
+call :onedef "world_hd.frag.glsl" fragment WORLD_BINDLESS "world_hd_bl.frag.spv" -O
+call :onedef "world_hd.vert.glsl" vertex WORLD_BINDLESS "world_hd_bl.vert.spv"
 call :onedef "world_vlit.frag.glsl"      fragment EARLY_ZTEST "world_vlit_earlyz.frag.spv"
 call :onedef "world_lmap_fade.frag.glsl" fragment EARLY_ZTEST "world_lmap_fade_earlyz.frag.spv"
 call :onedef "world_vlit_fade.frag.glsl" fragment EARLY_ZTEST "world_vlit_fade_earlyz.frag.spv"
+REM Window glass (glass.glsl), bound by PipelineCache::Key::glass.
+call :onedef "world_lmap.frag.glsl"      fragment WORLD_GLASS "world_lmap_glass.frag.spv"
+call :onedef "world_vlit.frag.glsl"      fragment WORLD_GLASS "world_vlit_glass.frag.spv"
 
 REM Pool mask with the SECOND target the shore wetness runs on (live water
 REM surface + ground height per tile texel). Same source, one more attachment;
@@ -51,15 +78,16 @@ REM the plain twin above still drives the 2048^2 level map, which would pay
 REM 16 MB for a second target that means nothing at 2 m per texel.
 call :onedef "water_mask.frag.glsl"      fragment WATER_MASK_SURF "water_mask_surf.frag.spv"
 
+REM Fog with one ray per froxel for lamps without a shadow map (needs a TLAS).
+call :onedef "vol_inject.comp.glsl" compute FOG_RAY "vol_inject_rt.comp.spv"
+
 REM LEAN water surface (r_wtr_lean, the Switch preset): no spectral field, no ripple
 REM sim, no shelter/refraction/shore break, six swell octaves, R1 sun lookup.
+call :onedef "hd_pane.frag.glsl" fragment RT_REFLECTIONS "hd_pane_rt.frag.spv"
 call :onedef "water.frag.glsl" fragment RT_REFLECTIONS "water_rt.frag.spv"
 call :onedef2 "water.frag.glsl" fragment RT_REFLECTIONS RT_SCALAR "water_rt_scalar.frag.spv"
-call :onedef "tonemap.frag.glsl" fragment RT_REFLECTIONS "tonemap_rt.frag.spv"
-call :onedef2 "tonemap.frag.glsl" fragment RT_REFLECTIONS RT_SCALAR "tonemap_rt_scalar.frag.spv"
-call :onedef "tonemap.frag.glsl" fragment RR_PUDDLES "puddle_rr.frag.spv"
-call :onedef2 "tonemap.frag.glsl" fragment RR_PUDDLES RT_SCALAR "puddle_rr_scalar.frag.spv"
-call :onedef "tonemap.frag.glsl" fragment PUDDLES_RESOLVED "tonemap_post_rr.frag.spv"
+call :onedef "puddles.frag.glsl" fragment RT_REFLECTIONS "puddles_rt.frag.spv"
+call :onedef2 "puddles.frag.glsl" fragment RT_REFLECTIONS RT_SCALAR "puddles_rt_scalar.frag.spv"
 call :onedef "water.frag.glsl"           fragment WATER_LEAN "water_lean.frag.spv"
 
 REM r_tree_gi_inst 1 twin of the crown VERTEX shader: reads the per-tree probe
@@ -69,6 +97,8 @@ REM r_grass_gi_inst 1 twin of the grass FS: reads the per-tuft probe field
 REM detail_generate.comp packed into the instance record (rgb9e5 in color.g)
 REM instead of walking ~16 atlas taps per fragment. Same cure as the crown.
 call :onedef "detail.frag.glsl"          fragment GRASS_GI_INST "detail_giinst.frag.spv"
+call :onedef2 "detail.frag.glsl"         fragment GRASS_GI_INST SUN_GRASS "detail_sun.frag.spv" -O
+call :onedef2 "detail.frag.glsl"         fragment GRASS_GI_INST SUN_GRASS_TEST "detail_sun_test.frag.spv" -O
 call :onedef "detail.frag.glsl"          fragment GRASS_DEPTH_ONLY "detail_depth.frag.spv"
 
 REM Reduced-cost twins the minimal (Switch) preset selects by cvar; the PC defaults never bind them.
@@ -95,6 +125,7 @@ call :onedef "world_terrain.frag.glsl"   fragment ZOFF "world_terrain_zoff.frag.
 
 REM RG16F fallback of the DDGI distance blend, for a device without linear
 REM filtering of RG32F (vk_ddgi.cpp picks the atlas format and this .spv to match).
+call :onedef "vsm_mark.comp.glsl" compute VSM_DDGI "vsm_mark_ddgi.comp.spv"
 call :onedef "ddgi_blend_dep.comp.glsl"  compute  DDGI_DEP_FP16 "ddgi_blend_dep_fp16.comp.spv"
 
 REM ALPHA-TESTED twin of the statics NORMAL G-buffer (GTAO real normals for
@@ -132,14 +163,14 @@ call :onedef  "world_lmap.vert.glsl"      vertex WORLD_BINDLESS "world_lmap_bl.v
 call :onedef  "world_vlit.vert.glsl"      vertex WORLD_BINDLESS "world_vlit_bl.vert.spv"
 call :onedef  "world_lmap_fade.vert.glsl" vertex WORLD_BINDLESS "world_lmap_fade_bl.vert.spv"
 call :onedef  "world_vlit_fade.vert.glsl" vertex WORLD_BINDLESS "world_vlit_fade_bl.vert.spv"
-call :onedef  "world_lmap.frag.glsl"      fragment WORLD_BINDLESS "world_lmap_bl.frag.spv"
-call :onedef  "world_vlit.frag.glsl"      fragment WORLD_BINDLESS "world_vlit_bl.frag.spv"
-call :onedef  "world_lmap_fade.frag.glsl" fragment WORLD_BINDLESS "world_lmap_fade_bl.frag.spv"
-call :onedef  "world_vlit_fade.frag.glsl" fragment WORLD_BINDLESS "world_vlit_fade_bl.frag.spv"
-call :onedef2 "world_lmap.frag.glsl"      fragment WORLD_BINDLESS EARLY_ZTEST "world_lmap_earlyz_bl.frag.spv"
-call :onedef2 "world_vlit.frag.glsl"      fragment WORLD_BINDLESS EARLY_ZTEST "world_vlit_earlyz_bl.frag.spv"
-call :onedef2 "world_lmap_fade.frag.glsl" fragment WORLD_BINDLESS EARLY_ZTEST "world_lmap_fade_earlyz_bl.frag.spv"
-call :onedef2 "world_vlit_fade.frag.glsl" fragment WORLD_BINDLESS EARLY_ZTEST "world_vlit_fade_earlyz_bl.frag.spv"
+call :onedef  "world_lmap.frag.glsl"      fragment WORLD_BINDLESS "world_lmap_bl.frag.spv" -O
+call :onedef  "world_vlit.frag.glsl"      fragment WORLD_BINDLESS "world_vlit_bl.frag.spv" -O
+call :onedef  "world_lmap_fade.frag.glsl" fragment WORLD_BINDLESS "world_lmap_fade_bl.frag.spv" -O
+call :onedef  "world_vlit_fade.frag.glsl" fragment WORLD_BINDLESS "world_vlit_fade_bl.frag.spv" -O
+call :onedef2 "world_lmap.frag.glsl"      fragment WORLD_BINDLESS EARLY_ZTEST "world_lmap_earlyz_bl.frag.spv" -O
+call :onedef2 "world_vlit.frag.glsl"      fragment WORLD_BINDLESS EARLY_ZTEST "world_vlit_earlyz_bl.frag.spv" -O
+call :onedef2 "world_lmap_fade.frag.glsl" fragment WORLD_BINDLESS EARLY_ZTEST "world_lmap_fade_earlyz_bl.frag.spv" -O
+call :onedef2 "world_vlit_fade.frag.glsl" fragment WORLD_BINDLESS EARLY_ZTEST "world_vlit_fade_earlyz_bl.frag.spv" -O
 call :onedef2 "world_lmap.frag.glsl"      fragment WORLD_BINDLESS WORLD_FLAT "world_lmap_flat_bl.frag.spv"
 call :onedef2 "world_vlit.frag.glsl"      fragment WORLD_BINDLESS WORLD_FLAT "world_vlit_flat_bl.frag.spv"
 call :onedef2 "world_lmap_fade.frag.glsl" fragment WORLD_BINDLESS WORLD_FLAT "world_lmap_fade_flat_bl.frag.spv"
@@ -186,7 +217,7 @@ goto :eof
 
 :onedef
 REM %1 = source .glsl (quoted), %2 = stage, %3 = preprocessor define, %4 = output .spv (quoted)
-"%GLSLC%" --target-env=vulkan1.3 -fshader-stage=%2 -D%3 "%~1" -o "%~4"
+"%GLSLC%" --target-env=vulkan1.3 -fshader-stage=%2 -D%3 %5 "%~1" -o "%~4"
 if errorlevel 1 (
     echo   FAILED: %~1 [%3]
     set /a ERR+=1
@@ -197,7 +228,7 @@ goto :eof
 
 :onedef2
 REM %1 = source .glsl (quoted), %2 = stage, %3 + %4 = two preprocessor defines, %5 = output .spv (quoted)
-"%GLSLC%" --target-env=vulkan1.3 -fshader-stage=%2 -D%3 -D%4 "%~1" -o "%~5"
+"%GLSLC%" --target-env=vulkan1.3 -fshader-stage=%2 -D%3 -D%4 %6 "%~1" -o "%~5"
 if errorlevel 1 (
     echo   FAILED: %~1 [%3 %4]
     set /a ERR+=1

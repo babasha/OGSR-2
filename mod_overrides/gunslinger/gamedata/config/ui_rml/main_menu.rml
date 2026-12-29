@@ -1,0 +1,980 @@
+<rml>
+<head>
+    <title>Main menu</title>
+    <link type="text/rcss" href="base.rcss"/>
+    <link type="text/rcss" href="menu.rcss"/>
+</head>
+
+<!--
+  ГЛАВНОЕ МЕНЮ. Перенос на RmlUi с разметки И СКРИПТОВ ЭТОЙ СБОРКИ, а не с
+  ванильных: ui_mm_main.xml + ui_main_menu.script, ui_mm_opt.xml + пять
+  ui_mm_opt_*.script, ui_mm_save_dlg.xml / ui_mm_load_dlg.xml, ui_keybinding.xml.
+  Все они лежат в архивах; достать их можно консольной командой `fs_extract`.
+  Разметка — здесь, состояние — в ui_rml_menu.cpp.
+
+  ⭐ЧТО ЧЕМ УПРАВЛЯЕТСЯ
+
+  data-loc   — ключ таблицы строк. C++ подставляет перевод при сборке документа.
+               Ставить ТОЛЬКО на элемент без детей: подстановка затирает
+               содержимое.
+  data-act   — действие меню (см. do_action в ui_rml_menu.cpp). Исполняется на
+               СЛЕДУЮЩЕМ кадре после клика, потому что почти каждое из них
+               сносит этот самый документ.
+  data-cmd   — сырая консольная команда, тоже отложенная.
+  data-url   — открыть ссылку в браузере.
+  data-opt   — консольная переменная, которой управляет строка настроек.
+               data-type = track | list | check; орган управления создаёт C++
+               внутри дочернего <span class="ctl"/>.
+               data-step / data-min / data-max / data-int / data-invert — как
+               одноимённые атрибуты старого <track_*>.
+               data-restart="1" — после смены нужен перезапуск.
+               data-cond="ingame" — строка живая только при запущенной игре.
+  data-hint / data-hint2 — ключи подсказки в панели справа.
+
+  На <body>:
+  data-video / data-video-night — ролик фона днём и ночью (граница 8 и 20 часов
+               по ИГРОВОМУ времени, если игра идёт, иначе по системному).
+  ⚠⚠data-video-rect ОБЯЗАТЕЛЕН: Theora отдаёт текстуру 1024x1024, а кадр в ней
+               — 1024x768. Без прямоугольника снизу идёт мусор из невыровненной
+               памяти, и на экране это читается как «фон полосатый».
+  data-music — трек стартового экрана.
+
+  ⭐КАРТИНКИ. src="ui/что-то" и decorator: image(ui/что-то) — это ФАЙЛ (у имени
+  есть путь). sprite="что-то" — запись в описании текстур (файл + прямоугольник);
+  свои прямоугольники объявляются через @spritesheet в menu.rcss. Перепутать
+  легко, в логе это выглядит как «texture ... did not load».
+
+  ⭐⭐ОДНО МЕНЮ НА ПК И SWITCH (03-10). data-space="screen" на <body> переводит
+  документ в Space::Screen: dp = высота экрана / 1080, без растяжки, шрифты тоже
+  в dp. Та же разметка и тот же menu.rcss рисуют ту же картинку на 1440p и на
+  720p — меняется только число пикселей. Отдельного слоя под Switch больше нет.
+  Вид — по мотивам True Stalker (панель слева, настройки справа, органы
+  «‹‹ значение ››» с полоской ячеек), графика своя: textures/ui/rml_skin/*,
+  генератор _tools/make_rml_skin.sh в репозитории.
+
+  data-pad="A|B|Y|X|+|-" — какая кнопка геймпада нажимает эту кнопку окна (Switch:
+  нажатие ищет ВИДИМУЮ кнопку с этим именем, на кнопке рисуется метка).
+  data-nx-text — подпись вместо обычной только на Switch («Закрыть игру»).
+
+  data-off / data-on — подписи двух состояний переключателя (флажки строк
+  data-type="check" теперь тоже «‹‹ Выкл. ››»).
+-->
+<body data-space="screen" data-off="Выкл." data-on="Вкл."
+      data-video="ui/ui_mm_main_back" data-video-night="ui/ui_mm_night_back"
+      data-video-rect="0 0 1024 768" data-music="music\ogse_music">
+<div id="stage">
+
+<!-- ==================================================== ГЛАВНЫЙ ЭКРАН ==== -->
+<div class="screen" id="scr-main">
+    <!-- Панель слева: плита с рельсами, логотип, линия под ним. -->
+    <div id="panel"/>
+    <div id="emblem"/>
+    <div id="logo">
+        <div id="logo-top">S.T.A.L.K.E.R.</div>
+        <div id="logo-big">OGSR</div>
+        <div id="logo-sub">ONLINE</div>
+    </div>
+    <div id="logo-line"/>
+
+    <!-- data-row = шаг строки (= высота .mmbtn), data-mag = смещение рамки над
+         строкой; обе в dp. data-move = секунды хода рамки на ОДНУ строку (дальше
+         +1/4 за строку, не больше двух). Без него — старая формула барабана
+         (~0.7 с на строку, слишком медленно). C++ (select_button) двигает #wheel. -->
+    <div id="shniaga" data-row="47" data-mag="-6" data-move="0.09">
+        <div id="wheel"/>
+
+        <div id="sets">
+            <!-- <menu_main> — с диска нечего грузить -->
+            <div class="btnset" id="set-main">
+                <div class="mmbtn" data-act="newgame" data-loc="ui_mm_newgame"/>
+                <div class="mmbtn" data-act="load"    data-loc="ui_mm_load_game"/>
+                <div class="mmbtn" data-act="options" data-loc="ui_mm_options_n"/>
+                <div class="mmbtn" data-act="credits" data-loc="ui_mm_credits"/>
+                <div class="mmbtn" data-act="quit"    data-loc="ui_mm_quit2windows" data-nx-text="Закрыть игру"/>
+            </div>
+
+            <!-- <menu_main_last_save> — есть последнее сохранение: оно ПЕРВЫМ пунктом
+                 (03-10, просьба юзера), чтобы A сразу продолжал игру. -->
+            <div class="btnset" id="set-main-last-save">
+                <div class="mmbtn" data-act="continue" >Продолжить</div>
+                <div class="mmbtn" data-act="newgame"  data-loc="ui_mm_newgame"/>
+                <div class="mmbtn" data-act="load"     data-loc="ui_mm_load_game"/>
+                <div class="mmbtn" data-act="options"  data-loc="ui_mm_options_n"/>
+                <div class="mmbtn" data-act="credits"  data-loc="ui_mm_credits"/>
+                <div class="mmbtn" data-act="quit"     data-loc="ui_mm_quit2windows" data-nx-text="Закрыть игру"/>
+            </div>
+
+            <!-- <menu_main_single> — идёт игра -->
+            <div class="btnset" id="set-single">
+                <div class="mmbtn" data-act="return"     data-loc="ui_mm_return_game"/>
+                <div class="mmbtn" data-act="continue"   >Продолжить</div>
+                <div class="mmbtn" data-act="load"       data-loc="ui_mm_load_game"/>
+                <div class="mmbtn" data-act="save"       data-loc="ui_mm_save_game"/>
+                <div class="mmbtn" data-act="cmd:vk_menu_shot">Сделать скриншот</div>
+                <div class="mmbtn" data-act="options"    data-loc="ui_mm_options_n"/>
+                <div class="mmbtn" data-act="credits"    data-loc="ui_mm_credits"/>
+                <div class="mmbtn" data-act="disconnect" data-loc="ui_mm_quit_game"/>
+                <div class="mmbtn" data-act="quit"       data-loc="ui_mm_quit2windows" data-nx-text="Закрыть игру"/>
+            </div>
+
+            <!-- <menu_main_single_dead> — актёр мёртв: ни «продолжить», ни «сохранить» -->
+            <div class="btnset" id="set-single-dead">
+                <div class="mmbtn" data-act="continue"   >Продолжить</div>
+                <div class="mmbtn" data-act="load"       data-loc="ui_mm_load_game"/>
+                <div class="mmbtn" data-act="options"    data-loc="ui_mm_options_n"/>
+                <div class="mmbtn" data-act="credits"    data-loc="ui_mm_credits"/>
+                <div class="mmbtn" data-act="disconnect" data-loc="ui_mm_quit_game"/>
+                <div class="mmbtn" data-act="quit"       data-loc="ui_mm_quit2windows" data-nx-text="Закрыть игру"/>
+            </div>
+
+            <!-- <menu_new_game> — выбор сложности -->
+            <div class="btnset" id="set-newgame">
+                <div class="mmbtn" data-act="difficulty:gd_novice"  data-loc="ui_mm_novice"/>
+                <div class="mmbtn" data-act="difficulty:gd_stalker" data-loc="ui_mm_stalker"/>
+                <div class="mmbtn" data-act="difficulty:gd_veteran" data-loc="ui_mm_veteran"/>
+                <div class="mmbtn" data-act="difficulty:gd_master"  data-loc="ui_mm_master"/>
+                <div class="mmbtn" data-act="back"                  data-loc="ui_mm_back"/>
+            </div>
+        </div>
+    </div>
+
+    <!-- Значения двух первых строк подставляет C++; третья — просто текст. -->
+    <div class="ver" id="ver-mod"/>
+    <div class="ver" id="ver-engine"/>
+    <div class="ver" id="ver-dlc">+ Kulgband quest DLC</div>
+
+    <div class="link" id="lnk-github"  data-url="https://github.com/OGSR"/>
+    <div class="link" id="lnk-discord" data-url="https://discord.com/servers/ogsr-508530704674455562"/>
+    <div class="link" id="lnk-steam"   data-url="https://store.steampowered.com/app/4500/STALKER_Shadow_of_Chernobyl/"/>
+</div>
+
+<!-- ======================================================= НАСТРОЙКИ ===== -->
+<div class="screen" id="scr-options">
+    <div class="dim"/>
+    <div class="dialog">
+    <div id="tabline"/>
+
+    <div class="tab" id="tab-video"    data-act="opt-tab:video"    data-loc="ui_mm_video"/>
+    <div class="tabmark" id="tm-video"/>
+    <div class="tab" id="tab-sound"    data-act="opt-tab:sound"    data-loc="ui_mm_sound"/>
+    <div class="tabmark" id="tm-sound"/>
+    <div class="tab" id="tab-gameplay" data-act="opt-tab:gameplay" data-loc="ui_mm_gameplay"/>
+    <div class="tabmark" id="tm-gameplay"/>
+    <div class="tab" id="tab-controls" data-act="opt-tab:controls" data-loc="ui_mm_controls"/>
+    <div class="tabmark" id="tm-controls"/>
+
+    <!-- --------------------------------------------- ГРАФИКА (простая) -->
+    <!--
+      ⚠⚠18-08: ЭТА СТРАНИЦА БЫЛА ПОЧТИ ЦЕЛИКОМ ПЛАЦЕБО.
+
+      Она переносилась с ui_mm_opt.xml мода один в один, а тот писался под DX —
+      и аудит показал, что из сорока строк расширенной графики РОВНО ШЕСТЬ
+      что-то меняли на вулкане (гамма/насыщенность/экспозиция и три ползунка
+      травы). Остальные писали в переменные, которых не читает ни одна строка
+      Layers/xrRenderVulkan: r2_volumetric_lights, r2_sun_quality,
+      r__smap_cascade0_size, r4_enable_tessellation, r2_steep_parallax,
+      r_sslr_enable, r2_visor_refl, r3_volumetric_smoke, r_sunshafts_mode
+      (в исходнике так и написано: «INERT on the Vulkan path»), r_aa_mode,
+      r_aa_cas, r_3dss_scale_factor, rs_v_sync, r_fps_lock…
+
+      ⭐ПРАВИЛО НОВОГО СПИСКА: строка живёт здесь, только если её значение
+      кто-то ЧИТАЕТ в этом рендере. Всё, что осталось мёртвым, убрано, а не
+      оставлено «на всякий случай»: неподвижный ползунок хуже отсутствующего.
+      Пять из них (разрешение, полный экран, вертикальная синхронизация,
+      ограничение кадров, сглаживание) для этого пришлось ПОЧИНИТЬ в движке —
+      см. vk_RenderDeviceRender::vk_apply_window_mode, ChoosePresentMode,
+      on_idle и CCC_AAMode.
+
+      ⭐data-values="значение|подпись;…" - список, расписанный прямо здесь.
+      Нужен потому, что почти все переключатели этого рендера — обычные целые
+      (CCC_Integer 0..N), а не token-команды: ползунок 0..4 с числом вместо
+      названия настройкой не является. Заодно подпись перестаёт быть
+      идентификатором токена.
+      Третье поле пункта - свой data-need только для него: "fsr31|FSR 3.1|r_fsr_avail".
+      ⭐data-need="квар" — строка показывается, только если названный квар
+      существует И не ноль. `r_dlss_avail` выставляет проба NGX, так что группа
+      DLSS исчезает на железе, которое её не тянет.
+      ⭐data-tip/-tip2 - текст подсказки прямо здесь (у data-hint/-hint2 это
+      КЛЮЧИ строковой таблицы; у настроек этого рендера своих строк в моде нет).
+    -->
+    <div class="page" id="page-video">
+        <div class="opt" data-opt="_preset" data-type="list" data-preset="1"
+             data-values="Switch|Switch (минимум);Minimum|Минимальное;Low|Низкое;Default|Обычное;High|Высокое;Extreme|Максимальное;RT|RT (трассировка лучей);RT High|RT High (трассировка, максимум)"
+             data-tip="Общее качество" data-tip2="Один выбор вместо восьмидесяти. Применяется сразу и переписывает всю расширенную страницу. Пресеты лежат в gamedata/config/rspec_vk_*.ltx и состоят только из настроек, которые этот рендер действительно читает. RT - вся цепочка трассированного освещения для карт послабее, RT High - то же на максимальном качестве; при первом выборе включает линейный цвет и просит перезапуск.">
+            <span class="lbl" data-loc="ui_mm_quality_presets"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="rs_fullscreen" data-type="check"
+             data-tip="Полноэкранный режим" data-tip2="Включено - окно без рамки на весь монитор, разрешение равно родному. Выключено - обычное окно размером с выбранное разрешение.">
+            <span class="lbl">Полноэкранный режим</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="vid_mode" data-type="list"
+             data-tip="Разрешение" data-tip2="Размер окна. В полноэкранном режиме равен разрешению монитора; чтобы выбрать другое, снимите флажок выше.">
+            <span class="lbl" data-loc="ui_mm_resolution"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_render_scale" data-type="track" data-step="0.05"
+             data-tip="Масштаб рендера" data-tip2="Доля разрешения экрана, в которой рисуется сцена; интерфейс всегда в полном. 1.0 - без масштабирования. Игнорируется, пока DLSS сам уменьшает разрешение рендера.">
+            <span class="lbl">Масштаб рендера</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_upscaler" data-type="list" data-preset="1"
+             data-values="st_opt_off|Выкл.;dlss4|DLSS 4|r_dlss_avail;dlss45|DLSS 4.5|r_dlss_avail;fsr1|FSR 1|r_fsr1_avail;fsr31|FSR 3.1|r_fsr_avail;fsr41|FSR 4.1|r_fsr4_avail"
+             data-tip="Апскейлер" data-tip2="Кто восстанавливает картинку из меньшего разрешения и сглаживает её. DLSS - только на NVIDIA RTX: 4 дешевле, 4.5 чище и тяжелее. FSR 3.1 работает на любой карте по движению и прошлым кадрам. FSR 1 самый дешёвый: растягивает один кадр и не сглаживает.">
+            <span class="lbl">Апскейлер</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_upscale_quality" data-type="list" data-need="r_ups_on"
+             data-values="native|Нативное (DLAA);quality|Качество;balanced|Баланс;performance|Производительность;ultra_perf|Ультра"
+             data-tip="Качество апскейла" data-tip2="Во сколько раз по каждой стороне сцена рисуется мельче экрана: 1, 1.5, 1.7, 2 и 3. Нативное - апскейла нет, только сглаживание апскейлера (у FSR 1 - только резкость).">
+            <span class="lbl">Качество</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="rs_v_sync" data-type="check"
+             data-tip="Вертикальная синхронизация" data-tip2="Кадр показывается только по обновлению монитора: разрывов нет, задержка ввода чуть выше.">
+            <span class="lbl" data-loc="ui_mm_vsync"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_fps_lock" data-type="list"
+             data-values="nofpslock|Без ограничения;fpslock60|60;fpslock120|120;fpslock144|144;fpslock240|240"
+             data-tip="Ограничение кадров" data-tip2="Потолок частоты кадров. Ниже нагрев и шум вентиляторов, ровнее время кадра.">
+            <span class="lbl" data-loc="ui_mm_fps_lock"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="ssfx_gamma" data-type="track" data-step="0.01"
+             data-tip="Гамма">
+            <span class="lbl" data-loc="ui_mm_gamma"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="ssfx_saturation" data-type="track" data-step="0.01"
+             data-tip="Насыщенность">
+            <span class="lbl" data-loc="ui_mm_contrast"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="ssfx_exposure" data-type="track" data-step="0.01"
+             data-tip="Экспозиция">
+            <span class="lbl" data-loc="ui_mm_brightness"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="rs_always_active" data-type="check"
+             data-tip="Не засыпать в фоне" data-tip2="Игра продолжает считать кадры, когда её окно неактивно.">
+            <span class="lbl" data-loc="ui_mm_always_active"/><span class="ctl"/>
+        </div>
+    </div>
+
+    <!-- ------------------------------------------ ГРАФИКА (расширенная) -->
+    <!--
+      Порядок разделов — от того, что заметнее всего стоит кадров, к мелочам.
+      Цвет подписи, как и раньше, это ЦЕНА: зелёный дешёвый, жёлтый заметный,
+      красный дорогой.
+    -->
+    <div class="page" id="page-video-adv">
+    <div class="scrollbox">
+
+        <div class="section">Обзор</div>
+        <div class="opt green" data-opt="fov" data-type="track" data-step="1" data-min="50" data-max="120" data-cond="ingame"
+             data-hint="video_settings_name_61" data-hint2="video_settings_desc_61">
+            <span class="lbl" data-loc="ui_mm_fov"/><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="hud_fov" data-type="track" data-step="0.01" data-min="0.1" data-max="0.99" data-cond="ingame"
+             data-hint="video_settings_name_62" data-hint2="video_settings_desc_62">
+            <span class="lbl" data-loc="ui_mm_hud_fov"/><span class="ctl"/>
+        </div>
+
+        <div class="section">Апскейлер и сглаживание</div>
+        <!-- One list for every upscaler (r_upscaler). The rows under it show only for
+             the upscaler that reads them; the r_ups_* flags come from the renderer. -->
+        <div class="opt yellow" data-opt="r_upscaler" data-type="list" data-preset="1"
+             data-values="st_opt_off|Выкл.;dlss4|DLSS 4|r_dlss_avail;dlss45|DLSS 4.5|r_dlss_avail;fsr1|FSR 1|r_fsr1_avail;fsr31|FSR 3.1|r_fsr_avail;fsr41|FSR 4.1|r_fsr4_avail"
+             data-tip="Апскейлер" data-tip2="Кто восстанавливает картинку из меньшего разрешения и сглаживает её. DLSS - только на NVIDIA RTX: 4 дешевле, 4.5 чище и тяжелее. FSR 3.1 работает на любой карте по движению и прошлым кадрам. FSR 1 самый дешёвый: растягивает один кадр и не сглаживает.">
+            <span class="lbl">Апскейлер</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_upscale_quality" data-type="list" data-need="r_ups_on"
+             data-values="native|Нативное (DLAA);quality|Качество;balanced|Баланс;performance|Производительность;ultra_perf|Ультра"
+             data-tip="Качество апскейла" data-tip2="Во сколько раз по каждой стороне сцена рисуется мельче экрана: 1, 1.5, 1.7, 2 и 3. Нативное - апскейла нет, только сглаживание апскейлера (у FSR 1 - только резкость).">
+            <span class="lbl">Качество</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_dlss_preset" data-type="list" data-need="r_ups_dlss"
+             data-values="0|Как решит драйвер;6|F - свёрточная (дешевле);10|J - трансформер;11|K - DLSS 4;13|M - DLSS 4.5"
+             data-tip="Модель DLSS" data-tip2="Какую нейросеть просить у драйвера. K (DLSS 4) дешевле, M (DLSS 4.5) чище и тяжелее.">
+            <span class="lbl">Модель DLSS</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_dlss_rr" data-type="list" data-need="r_rr_selectable"
+             data-values="2|Авто;0|Выкл."
+             data-tip="Шумоподавление DLSS (Ray Reconstruction)" data-tip2="Нейросеть DLSS чистит шум трассировки и заодно делает апскейл. Авто - включается вместе с лучами. С FSR всегда работает наш шумоподавитель.">
+            <span class="lbl">Шумоподавление DLSS</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_dlss_overridden" data-type="list" data-need="r_ups_override"
+             data-values="1|Модель выбирает драйвер"
+             data-tip="Драйвер подменяет модель DLSS" data-tip2="В приложении NVIDIA включена замена модели DLSS, поэтому выбор модели в игре не действует. Вернуть: настройки графики игры в приложении NVIDIA, DLSS Override - Off.">
+            <span class="lbl">Модель DLSS в драйвере</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_dlss_sharp" data-type="track" data-step="0.01" data-need="r_ups_dlss"
+             data-tip="Резкость после DLSS" data-tip2="Контрастно-адаптивная резкость поверх результата DLSS. 0 - выключена.">
+            <span class="lbl">Резкость после DLSS</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_fsr_sharp" data-type="track" data-step="0.05" data-need="r_ups_fsr3"
+             data-tip="Резкость после FSR 3.1" data-tip2="Контрастно-адаптивная резкость (RCAS) поверх результата. 0 - выключена.">
+            <span class="lbl">Резкость после FSR 3.1</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_fsr1_sharp" data-type="track" data-step="0.05" data-need="r_ups_fsr1"
+             data-tip="Резкость после FSR 1" data-tip2="Контрастно-адаптивная резкость (RCAS) поверх результата. 0 - выключена.">
+            <span class="lbl">Резкость после FSR 1</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_dlss_bias" data-type="track" data-step="0.05" data-need="r_ups_on"
+             data-tip="Смещение мипов при масштабировании" data-tip2="Насколько резче брать текстуры, когда сцена рисуется мельче экрана. 0 - не трогать, 1 - полное смещение.">
+            <span class="lbl">Детальность текстур при апскейле</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_render_scale" data-type="track" data-step="0.05"
+             data-tip="Масштаб рендера" data-tip2="Доля разрешения экрана, в которой рисуется сцена. Действует только без апскейлера или на его нативном качестве; интерфейс всегда в полном разрешении.">
+            <span class="lbl">Масштаб рендера</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_motion_vectors" data-type="check"
+             data-tip="Векторы движения" data-tip2="Экранный проход движения. Нужен DLSS, FSR 3.1 и временным фильтрам; выключать имеет смысл только для замеров.">
+            <span class="lbl">Векторы движения</span><span class="ctl"/>
+        </div>
+
+        <div class="section">Тени</div>
+        <!-- Мастер-выключатель солнечных теней, добавлен 18-09-2026 вместе с
+             кваром r_sun_shadows. Стоит ПЕРЕД VSM намеренно: тир r_shadows Off
+             гасит только VSM и передаёт солнце каскадному пути, у которого
+             выключателя не было вовсе - тени оставались на экране и стоили
+             1.85 мс. Эта строка гасит ВСЮ солнечную тень разом. -->
+        <div class="opt red" data-opt="r_sun_shadows" data-type="check"
+             data-tip="Солнечные тени" data-tip2="Общий выключатель теней от солнца: и виртуальных карт, и классических каскадов. Строка ниже про VSM выключает только карты, а каскады продолжают рисоваться - здесь снимается всё сразу. Запечённые тени в лайтмапах уровня этим не убираются: они нарисованы в текстурах.">
+            <span class="lbl">Солнечные тени (всё)</span><span class="ctl"/>
+        </div>
+        <!-- ⭐ГРУППОВАЯ СТРОКА. data-preset="1" значит: применить сразу и
+             перечитать всю страницу, иначе строки ниже покажут значения до
+             выбора. Команда r_shadows пишет двадцать шесть переменных разом;
+             её Status выводится ИЗ них, поэтому после ручной правки любого
+             ползунка ниже строка честно скажет "Своё". -->
+        <div class="opt" data-opt="r_shadows" data-type="list" data-preset="1"
+             data-values="Off|Выключены;Low|Низкие (ноутбук);Medium|Средние;High|Высокие;Ultra|Максимальные;Custom|Своё"
+             data-tip="Качество теней" data-tip2="Один выбор вместо восемнадцати строк ниже. Тени - самый дорогой блок кадра после экранных проходов, и единственный крупный, который НЕ дешевеет от масштаба рендера: у теневого атласа свой размер. Низкие - для ноутбука: жёсткий фильтр PCF, трава тени не отбрасывает, кроны отбрасывают оболочкой из статического кэша.">
+            <span class="lbl">Качество теней</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_vsm" data-type="check"
+             data-tip="Тени солнца" data-tip2="Виртуальные теневые карты: тени солнца и неба. Выключение убирает их полностью.">
+            <span class="lbl">Тени солнца (VSM)</span><span class="ctl"/>
+        </div>
+        <!-- ⭐Фильтр теней списком, а не сырым числом выборок. r_vsm_soft 0 -
+             это ДРУГОЙ алгоритм (легаси PCF 3x3), а не "ноль мягкости", и
+             ползунок 0..32 этого не сообщал. Цена фильтра платится в
+             World/VSMresolve - 3.59 мс из 75 на 780M. -->
+        <div class="opt red" data-opt="r_vsm_soft" data-type="list"
+             data-values="0|PCF 3x3 - жёсткие, самые дешёвые;4|PCSS - грубая полутень;8|PCSS - обычная;16|PCSS - мягкая;24|PCSS - очень мягкая"
+             data-tip="Фильтр теней" data-tip2="PCF - один жёсткий край, фиксированная цена. PCSS честно расширяет полутень по мере удаления от предмета, отбрасывающего тень, и стоит указанного числа выборок НА КАЖДЫЙ пиксель экрана.">
+            <span class="lbl">Фильтр теней</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_vsm_soft_range" data-type="track" data-step="1"
+             data-tip="Дальность полутени" data-tip2="Максимальное расстояние до перекрывающего объекта, на котором тень ещё размывается. Не действует на PCF.">
+            <span class="lbl">Дальность полутени, м</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_vsm_hzb" data-type="check"
+             data-tip="Отсечение теней по глубине" data-tip2="Отбрасывать заведомо невидимых отбрасывателей тени. Дешевле, но иногда даёт мигание при быстром движении солнца.">
+            <span class="lbl">Отсечение теней по Hi-Z</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_vsm_base" data-type="track" data-step="4"
+             data-tip="Детальность теней" data-tip2="Размер самого мелкого тексела теневой карты, метры. Меньше - резче тень и БОЛЬШЕ страниц надо нарисовать. 32 - дёшево, 16 - максимум.">
+            <span class="lbl">Детальность теней (тексел, м)</span><span class="ctl"/>
+        </div>
+
+        <div class="section">Тени: деревья и трава</div>
+        <div class="opt yellow" data-opt="r_vsm_tree_hull" data-type="list"
+             data-values="0|Полная крона;1|Оболочка у дальних;2|Оболочка везде"
+             data-tip="Тени крон" data-tip2="Чем дальше дерево, тем грубее модель, которой оно отбрасывает тень. Оболочка везде - самый дешёвый вариант.">
+            <span class="lbl">Тени крон деревьев</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_vsm_tree_hull_dist" data-type="track" data-step="2"
+             data-tip="Радиус полной кроны" data-tip2="Внутри этого радиуса крона отбрасывает тень своей настоящей сеткой; за ним - оболочкой.">
+            <span class="lbl">Радиус полной кроны, м</span><span class="ctl"/>
+        </div>
+        <!-- ⭐⭐ЭТО И ЕСТЬ "ПЕРЕВОД В СТАТИКУ". Дерево внутри радиуса качается
+             ветром, а качающееся нельзя закэшировать - его перерисовывают в
+             динамический атлас КАЖДЫЙ кадр. Замер на 780M: VSM/DynTrees = 4.20 мс
+             из 8.57 мс всего VSMrender. Радиус вниз = кроны уезжают в
+             статический кэш и перестают стоить. -->
+        <div class="opt red" data-opt="r_vsm_tree_wind" data-type="check"
+             data-tip="Качание теней деревьев" data-tip2="Ближние кроны качаются ветром и в тени. Качающаяся крона не кэшируется: её перерисовывают каждый кадр. Выключение переводит ВСЕ деревья в статический кэш теней.">
+            <span class="lbl">Качание теней деревьев</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_vsm_tree_wind_dist" data-type="track" data-step="4"
+             data-tip="Радиус качающихся теней" data-tip2="Внутри него кроны перерисовываются каждый кадр, за ним берутся из статического кэша. Самый прямой рычаг цены теней в лесу.">
+            <span class="lbl">Радиус качающихся теней, м</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_vsm_grass" data-type="check"
+             data-tip="Тени травы" data-tip2="Трава отбрасывает тень в карту солнца. На слабом железе выключается первой: травинок много, каждая - отдельный отбрасыватель.">
+            <span class="lbl">Тени травы</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_vsm_grass_dist" data-type="track" data-step="2"
+             data-tip="Дальность теней травы">
+            <span class="lbl">Дальность теней травы, м</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_sun_grass" data-type="check"
+             data-tip="Трава в тенях солнца">
+            <span class="lbl">Трава в тенях солнца</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_sun_grass_dist" data-type="track" data-step="1"
+             data-tip="Дальность травяных теней солнца">
+            <span class="lbl">Дальность травы в тенях, м</span><span class="ctl"/>
+        </div>
+
+        <div class="section">Тени: частота обновления и бюджет</div>
+        <!-- ⭐Каденс касается ТОЛЬКО динамического прохода и ТОЛЬКО пока камера
+             стоит: движущаяся камера всегда получает полную частоту, иначе тень
+             отстаёт от предмета и это видно как рывок. -->
+        <div class="opt yellow" data-opt="r_vsm_cadence" data-type="list"
+             data-values="1|Каждый кадр;2|Через кадр (~30 Гц);3|Каждый третий (~20 Гц);4|Каждый четвёртый"
+             data-tip="Частота обновления динамических теней" data-tip2="Как часто перерисовывается динамическая часть теней (персонажи, качающиеся кроны, трава). Действует только пока камера почти неподвижна; в движении частота всегда полная.">
+            <span class="lbl">Частота динамических теней</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_vsm_cadence_still" data-type="track" data-step="0.01"
+             data-tip="Порог неподвижности" data-tip2="Насколько мало камера должна сдвинуться за кадр, чтобы разрешить пропуск. Больше значение - чаще пропускаем, но выше риск заметить отставание тени.">
+            <span class="lbl">Порог неподвижности, м/кадр</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_vsm_throttle" data-type="check"
+             data-tip="Автобюджет теней" data-tip2="Если проход теней вылезает за бюджет, огрубить уровень детализации автоматически.">
+            <span class="lbl">Автобюджет теней</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_vsm_throttle_budget" data-type="track" data-step="0.5"
+             data-tip="Бюджет прохода теней, мс" data-tip2="Целевое время отрисовки теневого атласа. Автобюджет грубит детализацию, пока не уложится.">
+            <span class="lbl">Бюджет теней, мс</span><span class="ctl"/>
+        </div>
+        <!-- ⚠Потолок поднимают, а не опускают: на 780M автобюджет уже упирался
+             в 2.0 при 8.57 мс против бюджета 3.0, то есть был бесполезен. -->
+        <div class="opt yellow" data-opt="r_vsm_throttle_max" data-type="track" data-step="0.5"
+             data-tip="Предел огрубления" data-tip2="Насколько глубоко автобюджету разрешено грубить (уровней клипмапы). 2 - в шестнадцать раз меньше страниц; 4 - предел.">
+            <span class="lbl">Предел огрубления теней</span><span class="ctl"/>
+        </div>
+
+        <div class="section">Тени: персонажи и источники света</div>
+        <div class="opt red" data-opt="r_light_occ" data-type="check"
+             data-tip="Затенение от динамических источников" data-tip2="Фонарь, костры и прочие источники затеняются геометрией. Держит живой карту сверху вниз, поэтому цена платится даже без дождя и снега. Выключение заметно на слабом железе.">
+            <span class="lbl">Затенение динамического света</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_vsm_npc_dist" data-type="track" data-step="5"
+             data-tip="Дальность теней персонажей" data-tip2="За этим радиусом персонажи перестают попадать в теневую карту.">
+            <span class="lbl">Дальность теней персонажей, м</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_shadow_lod_dist" data-type="track" data-step="5"
+             data-tip="Упрощение отбрасывателей" data-tip2="Расстояние, за которым в тень идёт упрощённая геометрия.">
+            <span class="lbl">Упрощение теней с, м</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_spot_pool" data-type="track" data-step="1" data-int="1"
+             data-tip="Теней от прожекторов за кадр" data-tip2="Сколько источников-прожекторов получают собственную теневую карту в одном кадре.">
+            <span class="lbl">Теней от прожекторов за кадр</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_point_pool" data-type="track" data-step="1" data-int="1"
+             data-tip="Теней от точечных источников за кадр" data-tip2="Кубические теневые карты костров и ламп в одном кадре.">
+            <span class="lbl">Теней от ламп и костров за кадр</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_spot_grass" data-type="check"
+             data-tip="Трава в тенях прожекторов" data-tip2="Силуэты травы в луче фонаря и прожектора.">
+            <span class="lbl">Трава в тенях прожекторов</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_point_grass" data-type="check"
+             data-tip="Трава в тенях костров" data-tip2="Пятна света от костра сквозь траву.">
+            <span class="lbl">Трава в тенях костров</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_sun_night_freeze" data-type="check"
+             data-tip="Не считать тени ночью" data-tip2="Когда солнце ниже горизонта, обновление его теней останавливается - света всё равно нет.">
+            <span class="lbl">Не считать тени солнца ночью</span><span class="ctl"/>
+        </div>
+
+        <div class="section">Затенение и отражённый свет</div>
+        <div class="opt red" data-opt="r_ao_gi" data-type="track" data-step="0.05"
+             data-tip="Затенение в отражённом свете" data-tip2="Насколько сильно неровности затемняют приходящий вторичный свет. Ноль убирает этот вклад целиком.">
+            <span class="lbl">Затенение отражённого света</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_ibl_spec" data-type="track" data-step="0.1"
+             data-tip="Блики от окружения" data-tip2="Сила отражений неба и окружения на гладких поверхностях.">
+            <span class="lbl">Блики от окружения</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_ssao" data-type="check"
+             data-tip="Затенение в складках" data-tip2="Контактное затенение в углах, складках и под предметами. Режим выбирается ниже.">
+            <span class="lbl">Затенение в складках (AO)</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_rtao" data-type="list"
+             data-values="0|GTAO;1|RTAO;2|GTAO + RTAO"
+             data-tip="Метод затенения" data-tip2="RTAO учитывает и геометрию за краем экрана. Гибрид выбирает более тёмный результат. Пока трассировка недоступна, используется GTAO.">
+            <span class="lbl">Метод затенения</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_rtao_alpha" data-type="check"
+             data-tip="Прозрачность листвы" data-tip2="Проверяет прозрачность текстур листвы и решёток при трассировке. При отключении лучи пропускают эти поверхности.">
+            <span class="lbl">Альфа-тест RTAO</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_rtao_adaptive" data-type="check"
+             data-tip="Адаптивные лучи" data-tip2="Вблизи лучи короче для мелких деталей. Вдали лучей меньше для экономии времени кадра.">
+            <span class="lbl">Адаптивные лучи RTAO</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_rtao_multiscale" data-type="check"
+             data-tip="Несколько радиусов" data-tip2="Распределяет лучи между мелкими контактами, ближней геометрией и крупными препятствиями в пределах 5 м.">
+            <span class="lbl">Несколько радиусов RTAO</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_rtao_360" data-type="check"
+             data-tip="Объекты за камерой" data-tip2="Учитывает ближайшие скелетные модели за пределами кадра. Требуется динамическая геометрия в трассировке.">
+            <span class="lbl">RTAO вокруг камеры</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_rtao_grass" data-type="track" data-step="0.01"
+             data-tip="Затенение от травы" data-tip2="Сила контактного затенения у земли по плотности и высоте растительности. Ноль отключает эффект.">
+            <span class="lbl">Затенение от травы</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_rtao_bent" data-type="track" data-step="0.01"
+             data-tip="Направление рассеянного света" data-tip2="Отклоняет направление выборки окружающего света к открытой части полусферы. Ноль отключает эффект.">
+            <span class="lbl">Bent normals RTAO</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_rtao_rays" data-type="track" data-int="1" data-step="1"
+             data-tip="Бюджет лучей" data-tip2="Максимум лучей на пиксель карты RTAO. Больше лучей снижает шум и повышает нагрузку на видеокарту.">
+            <span class="lbl">Лучи RTAO на пиксель</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_rtao_temporal" data-type="track" data-step="0.01"
+             data-tip="Подавление шума RTAO" data-tip2="Вес предыдущих кадров. При нуле остаётся только пространственный фильтр.">
+            <span class="lbl">Временной фильтр RTAO</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r2_ssao" data-type="list"
+             data-hint="video_settings_name_37" data-hint2="video_settings_desc_37">
+            <span class="lbl" data-loc="ui_mm_ssao_quality"/><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_ssao_strength" data-type="track" data-step="0.05"
+             data-tip="Сила затенения">
+            <span class="lbl">Сила затенения</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_ssao_temporal" data-type="track" data-step="0.01"
+             data-tip="Накопление затенения по кадрам" data-tip2="Сглаживает шум AO между кадрами. Выше - чище и инертнее; 0 - выключено.">
+            <span class="lbl">Накопление GTAO по кадрам</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_ssao_bias" data-type="track" data-step="0.01"
+             data-tip="Порог по углу" data-tip2="Гасит затенение на поверхностях, видимых вскользь - от него полосы на ровном полу.">
+            <span class="lbl">Порог GTAO по углу</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_ssil" data-type="check"
+             data-tip="Отражённый свет" data-tip2="Один отскок света в экранном пространстве. Работает независимо от метода затенения и при отключённом AO.">
+            <span class="lbl">Отражённый свет (SSIL)</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_ssil_strength" data-type="track" data-step="0.05"
+             data-tip="Сила отражённого света">
+            <span class="lbl">Сила отражённого света</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_spec_occ" data-type="track" data-step="0.05"
+             data-tip="Затенение бликов" data-tip2="Гасит блики там, где до поверхности не доходит небо.">
+            <span class="lbl">Затенение бликов</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_ibl" data-type="check"
+             data-tip="Отражения окружения" data-tip2="Кубическая карта окружения для зеркальной составляющей.">
+            <span class="lbl">Отражения окружения (IBL)</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_sky_sh" data-type="check"
+             data-tip="Свет неба сферическими гармониками" data-tip2="Мягкий цветной свет от неба вместо плоского окружающего.">
+            <span class="lbl">Свет неба (SH)</span><span class="ctl"/>
+        </div>
+
+
+        <div class="section">Объём, погода, небо</div>
+        <div class="opt" data-opt="r_fog_dist" data-type="track" data-step="0.25"
+             data-tip="Дальность тумана" data-tip2="Множитель дальности дымки. ВНИМАНИЕ: ноль ВЫКЛЮЧАЕТ туман, а маленькие значения наоборот сгущают его у самого носа. Единица - как задумано погодой.">
+            <span class="lbl">Дальность тумана</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_sun_beam" data-type="track" data-step="0.05"
+             data-tip="Лучи солнца" data-tip2="Видимые лучи сквозь кроны и проёмы. Ноль убирает их полностью.">
+            <span class="lbl">Лучи солнца</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_vol" data-type="check"
+             data-tip="Объёмный свет и туман" data-tip2="Фроксельная среда: лучи солнца, туман, дым - со своим затенением.">
+            <span class="lbl">Объёмный свет и туман</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_vol_ta" data-type="check"
+             data-tip="Накопление объёма по кадрам" data-tip2="Убирает шум объёмного света ценой лёгкой инертности.">
+            <span class="lbl">Накопление объёма по кадрам</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_vol_upsample" data-type="check"
+             data-tip="Сглаживание объёма при сборке">
+            <span class="lbl">Сглаживание объёма</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_vol_mist" data-type="track" data-step="0.05"
+             data-tip="Приземный туман" data-tip2="Плотность слоя тумана у земли. 0 - выключен.">
+            <span class="lbl">Приземный туман</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_vol_smoke" data-type="track" data-step="0.25"
+             data-tip="Объёмный дым" data-tip2="Дым и пыль как среда, а не как спрайты. 0 - выключено.">
+            <span class="lbl">Объёмный дым</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_vol_smoke_shadow" data-type="track" data-step="0.25"
+             data-tip="Тени в дыму" data-tip2="Дым затеняет сам себя и то, что за ним.">
+            <span class="lbl">Тени в дыму</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_clouds" data-type="check"
+             data-tip="Объёмные облака">
+            <span class="lbl">Облака</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_clouds_steps" data-type="track" data-step="8" data-int="1"
+             data-tip="Шагов трассировки облаков" data-tip2="Больше шагов - плотнее и чище облака, дороже кадр.">
+            <span class="lbl">Качество облаков (шагов)</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_rain" data-type="check"
+             data-tip="Дождь">
+            <span class="lbl">Дождь</span><span class="ctl"/>
+        </div>
+
+        <div class="section">Растительность и геометрия</div>
+        <div class="opt red" data-opt="r__geometry_lod" data-type="track" data-step="0.05"
+             data-tip="Детализация геометрии" data-tip2="Насколько рано модели переходят на упрощённые версии. Меньше - грубее и дешевле, причём дешевеет не только видеокарта, но и процессор: меньше треугольников и вызовов отрисовки. На слабом процессоре это один из немногих действующих рычагов.">
+            <span class="lbl">Детализация геометрии</span><span class="ctl"/>
+        </div>
+        <div class="section">HD домов / HD buildings · * Перезагрузка уровня / Reload level</div>
+        <div class="opt yellow" data-opt="r_hd_quality" data-type="list" data-values="0|Выкл / Off;1|Средне / Medium;2|Высоко / High;3|Ультра / Ultra" data-tip="HD-геометрия / HD geometry" data-tip2="Средне — конструкция и мебель, высоко добавляет утварь, ультра — мелкий мусор. Medium includes furniture, High adds props, Ultra adds clutter. * Перезагрузите уровень / Reload level.">
+            <span class="lbl">HD-геометрия / HD geometry *</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_hd_interiors" data-type="check" data-tip="HD-интерьеры / HD interiors" data-tip2="Внутренние модели дома / Interior placements * Перезагрузите уровень / Reload level.">
+            <span class="lbl">HD-интерьеры / HD interiors *</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_hd_detail" data-type="list" data-values="1|Низкая / Low;2|Обычная / Normal;3|Высокая / High" data-tip="Детализация предметов / Object detail" data-tip2="Размер на экране для смены LOD / Screen size for LOD transitions">
+            <span class="lbl">Детализация предметов / Object detail</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_hd_range_pct" data-type="track" data-int="1" data-step="5" data-tip="Дальность HD, % / HD range, %" data-tip2="25–150 % от базового расстояния / 25–150% of base range * Перезагрузите уровень / Reload level.">
+            <span class="lbl">Дальность HD, % / HD range, % *</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_hd_budget_mb" data-type="track" data-int="1" data-step="10" data-tip="Память HD, МБ / HD budget, MB" data-tip2="Ограничение при загрузке групп / Group admission budget * Перезагрузите уровень / Reload level.">
+            <span class="lbl">Память HD, МБ / HD budget, MB *</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_hd_lods" data-type="check"
+             data-tip="HD-лоды" data-tip2="Включает HD-модели деревьев и объёмные детали зданий там, где они доступны. По мере удаления мелкие детали исчезают. Применяется без перезапуска.">
+            <span class="lbl">HD-лоды</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_tree_dist" data-type="track" data-step="10"
+             data-tip="Дальность деревьев" data-tip2="За этим расстоянием дерево рисуется билбордом вместо меша. 0 - рисовать меш всегда (заметно дороже).">
+            <span class="lbl">Дальность мешей деревьев, м</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_tree_hzb" data-type="check"
+             data-tip="Отсечение деревьев по глубине" data-tip2="Не рисовать деревья, полностью закрытые чем-то ближним.">
+            <span class="lbl">Отсечение деревьев по Hi-Z</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_tree_shade_dist" data-type="track" data-step="10"
+             data-tip="Полное освещение деревьев до, м" data-tip2="За этим расстоянием листва перестаёт получать отражённый свет, блики неба и динамические источники.">
+            <span class="lbl">Полный свет на деревьях до, м</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r__detail_density" data-type="track" data-step="0.01" data-invert="1" data-min="0.2"
+             data-hint="video_settings_name_4" data-hint2="video_settings_desc_4">
+            <span class="lbl" data-loc="ui_mm_detail_density"/><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r__detail_radius" data-type="track" data-step="4" data-int="1"
+             data-hint="video_settings_name_5" data-hint2="video_settings_desc_5">
+            <span class="lbl" data-loc="ui_mm_detail_distance"/><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r__detail_scale" data-type="track" data-step="0.01"
+             data-tip="Размер травинок">
+            <span class="lbl" data-loc="ui_mm_detail_scale"/><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_grass_aref" data-type="track" data-step="0.01"
+             data-tip="Плотность кромки травы" data-tip2="Порог прозрачности листвы. Выше - трава реже и дешевле.">
+            <span class="lbl">Порог прозрачности травы</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_wind_tree_bend" data-type="track" data-step="0.01"
+             data-tip="Раскачивание стволов" data-tip2="Насколько сильно ветер гнёт стволы. 0 - деревья неподвижны.">
+            <span class="lbl">Раскачивание деревьев</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_hzb_cull" data-type="check"
+             data-tip="Отсечение по глубине" data-tip2="Общее отсечение закрытой геометрии по иерархии глубины.">
+            <span class="lbl">Отсечение закрытого (Hi-Z)</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_vrs" data-type="list"
+             data-values="0|Выкл.;1|Умеренно;2|Агрессивно"
+             data-tip="Переменная частота затенения" data-tip2="Считать дальние области кадра грубее. Требуется поддержка VRS у видеокарты.">
+            <span class="lbl">Переменная частота затенения</span><span class="ctl"/>
+        </div>
+
+        <div class="section">Поверхности</div>
+        <div class="opt" data-opt="r_terrain_ao" data-type="track" data-step="0.05"
+             data-tip="Затенение земли" data-tip2="Мелкие затемнения в складках рельефа.">
+            <span class="lbl">Затенение земли</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_terrain_normal" data-type="track" data-step="0.1"
+             data-tip="Рельефность земли" data-tip2="Сила мелкого рельефа на поверхности земли.">
+            <span class="lbl">Рельефность земли</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_terrain_gloss" data-type="track" data-step="0.1"
+             data-tip="Блеск земли" data-tip2="Насколько земля бликует.">
+            <span class="lbl">Блеск земли</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_glass_refr" data-type="track" data-step="0.1"
+             data-tip="Преломление в стекле" data-tip2="Искажение картинки за стеклом. Ноль делает стекло простым прозрачным.">
+            <span class="lbl">Преломление в стекле</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_mud_deform" data-type="track" data-step="0.1"
+             data-tip="Следы в грязи" data-tip2="Отпечатки ног в мягком грунте. Держат живым отдельный проход вычислений круглый год, а не только зимой.">
+            <span class="lbl">Следы в грязи</span><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="r_snow_deform_tex" data-type="check"
+             data-tip="Чёткие отпечатки" data-tip2="Плотная карта продавливания для чётких следов в снегу и грязи. Выключение снимает проход целиком, следы становятся простыми наклейками.">
+            <span class="lbl">Чёткие отпечатки следов</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_pom" data-type="check"
+             data-tip="Рельеф по картам высот (POM)" data-tip2="Настоящая глубина у кирпича, плитки и досок вместо плоской нормали.">
+            <span class="lbl">Рельеф материалов (POM)</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_pom_steps" data-type="track" data-step="1" data-int="1"
+             data-tip="Шагов рельефа">
+            <span class="lbl">Качество рельефа (шагов)</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_pom_terrain" data-type="check"
+             data-tip="Рельеф на земле" data-tip2="POM на терейне. Дорого и пока экспериментально.">
+            <span class="lbl">Рельеф на земле</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_bump" data-type="track" data-step="0.05"
+             data-tip="Сила нормалей" data-tip2="Насколько выражен рельеф нормалей у статики. 0 - плоско.">
+            <span class="lbl">Сила карт нормалей</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_terrain_detail_dist" data-type="track" data-step="10"
+             data-tip="Детали земли до, м" data-tip2="Расстояние, на котором у земли ещё есть детальные нормали и затенение.">
+            <span class="lbl">Детали земли до, м</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_wet_dist" data-type="track" data-step="10"
+             data-tip="Дальность мокрых поверхностей">
+            <span class="lbl">Мокрые поверхности до, м</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_wet_refl" data-type="track" data-step="0.05"
+             data-tip="Отражения на мокром">
+            <span class="lbl">Отражения на мокром</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_puddle_level" data-type="track" data-step="0.05"
+             data-tip="Лужи" data-tip2="Насколько охотно вода собирается в лужи.">
+            <span class="lbl">Лужи</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_snow_deform" data-type="check"
+             data-tip="Следы на снегу">
+            <span class="lbl">Следы на снегу</span><span class="ctl"/>
+        </div>
+
+        <div class="section">Вода</div>
+        <div class="opt yellow" data-opt="r_wtr" data-type="check"
+             data-tip="Вода" data-tip2="Полная модель воды: волны, преломление, пена, каустика.">
+            <span class="lbl">Вода</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_rt_reflections" data-type="list"
+             data-values="0|Выкл.;1|Только вода;2|Только лужи;3|Вода и лужи"
+             data-tip="RTX-отражения" data-tip2="Выберите поверхности для трассировки лучей. Требуется поддержка Ray Query. В упрощённых режимах рендера используются обычные отражения.">
+            <span class="lbl">RTX-отражения</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_rt_reflection_quality" data-type="list"
+             data-values="1|Низкое;2|Среднее;3|Высокое;4|Ультра"
+             data-tip="Качество RTX-отражений" data-tip2="Низкое и среднее снижают число лучей на соседних пикселях. Высокое рассчитывает отражение для каждого пикселя. Ультра увеличивает дальность и детализацию.">
+            <span class="lbl">Качество RTX-отражений</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_wtr_tess" data-type="track" data-step="4"
+             data-tip="Детализация волн" data-tip2="Плотность сетки водной поверхности.">
+            <span class="lbl">Детализация волн</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_wtr_refl" data-type="track" data-step="0.05"
+             data-tip="Сила отражений в воде">
+            <span class="lbl">Сила отражений в воде</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_wtr_murk" data-type="track" data-step="0.05"
+             data-tip="Мутность воды" data-tip2="Чем выше значение, тем быстрее дно скрывается с глубиной. Дождь и взвесь на мелководье усиливают эффект.">
+            <span class="lbl">Мутность воды</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_wtr_caustic" data-type="track" data-step="0.05"
+             data-tip="Каустика" data-tip2="Световые сетки на дне и на берегу.">
+            <span class="lbl">Каустика</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_wtr_sim" data-type="check"
+             data-tip="Живая рябь" data-tip2="Расчёт кругов и всплесков от шагов, капель и брошенных предметов.">
+            <span class="lbl">Живая рябь</span><span class="ctl"/>
+        </div>
+
+        <div class="section">Изображение</div>
+        <div class="opt green" data-opt="r_expo" data-type="track" data-step="0.05"
+             data-tip="Экспозиция сцены" data-tip2="Общая яркость до тональной компрессии.">
+            <span class="lbl">Экспозиция сцены</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_expo_min" data-type="track" data-step="0.05"
+             data-tip="Нижняя граница адаптации">
+            <span class="lbl">Адаптация: минимум</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_expo_max" data-type="track" data-step="0.05"
+             data-tip="Верхняя граница адаптации">
+            <span class="lbl">Адаптация: максимум</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_dither" data-type="track" data-step="0.1"
+             data-tip="Сглаживание градиентов" data-tip2="Незаметный шум на выходе, разбивающий полосы на плавных переходах - небо, стены, туман. 0 - выключено.">
+            <span class="lbl">Сглаживание градиентов</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_linear_color" data-type="check" data-restart="1"
+             data-tip="Линейный цвет" data-tip2="Весь свет считается в линейном пространстве. Меняет картину целиком и включается только при следующем запуске игры.">
+            <span class="lbl">Линейный цвет (нужен перезапуск)</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="g_dof_reload" data-type="check"
+             data-hint="video_settings_name_41" data-hint2="video_settings_desc_41">
+            <span class="lbl" data-loc="ui_mm_r2_reload_dof"/><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="g_dof_zoom" data-type="check"
+             data-hint="video_settings_name_42" data-hint2="video_settings_desc_42">
+            <span class="lbl" data-loc="ui_mm_r2_zoom_dof"/><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="ssfx_wpn_dof_2" data-type="track" data-step="0.01">
+            <span class="lbl" data-loc="ui_mm_dof_zoom_param"/><span class="ctl"/>
+        </div>
+
+        <div class="section">Ресурсы и потоки</div>
+        <div class="opt green" data-opt="r_txstream" data-type="check"
+             data-tip="Потоковая подгрузка текстур" data-tip2="Держать в памяти только те мипы, которые видно. Выключение требует много видеопамяти.">
+            <span class="lbl">Потоковые текстуры</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_txstream_budget" data-type="track" data-step="256" data-int="1"
+             data-tip="Бюджет текстур, МБ" data-tip2="0 - определять по объёму видеопамяти автоматически.">
+            <span class="lbl">Бюджет текстур, МБ</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_gpu_particles" data-type="check"
+             data-tip="Частицы на видеокарте" data-tip2="Симуляция частиц вычислительными шейдерами вместо процессора.">
+            <span class="lbl">Частицы на видеокарте</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="ai_use_torch_dynamic_lights" data-type="check"
+             data-hint="video_settings_name_14" data-hint2="video_settings_desc_14">
+            <span class="lbl" data-loc="ui_mm_npc_torch"/><span class="ctl"/>
+        </div>
+    </div>
+    </div>
+
+    <!-- ------------------------------------------------------- ЗВУК ---- -->
+    <div class="page" id="page-sound">
+        <div class="opt" data-opt="snd_volume_eff" data-type="track" data-step="0.01">
+            <span class="lbl" data-loc="ui_mm_master_volume"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="snd_volume_music" data-type="track" data-step="0.01">
+            <span class="lbl" data-loc="ui_mm_music_volume"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="snd_device" data-type="list">
+            <span class="lbl" data-loc="ui_mm_snd_device"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="snd_efx" data-type="check">
+            <span class="lbl" data-loc="ui_mm_eax"/><span class="ctl"/>
+        </div>
+    </div>
+
+    <!-- --------------------------------------------------- ГЕЙМПЛЕЙ ---- -->
+    <div class="page" id="page-gameplay">
+        <div class="opt" data-opt="g_game_difficulty" data-type="list">
+            <span class="lbl" data-loc="ui_mm_difficulty"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="keypress_on_start" data-type="check">
+            <span class="lbl" data-loc="ui_mm_keypress_on_start"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="hud_crosshair" data-type="check">
+            <span class="lbl" data-loc="ui_mm_show_crosshair"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="cl_dynamiccrosshair" data-type="check">
+            <span class="lbl" data-loc="ui_mm_dyn_crosshair"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="g_lock_reload" data-type="check">
+            <span class="lbl" data-loc="ui_mm_lock_reload"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="hud_crosshair_dist" data-type="check">
+            <span class="lbl" data-loc="ui_mm_crosshair_distance"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="hud_info" data-type="check">
+            <span class="lbl" data-loc="ui_mm_tips"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="g_music_tracks" data-type="check">
+            <span class="lbl" data-loc="ui_mm_ambient"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="g_3d_scopes" data-type="check">
+            <span class="lbl" data-loc="ui_mm_3d_scopes"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="hud_crosshair_build" data-type="check">
+            <span class="lbl" data-loc="ui_mm_build_crosshair"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="g_3d_pda" data-type="check">
+            <span class="lbl" data-loc="ui_mm_3d_pda"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="wpn_aim_toggle" data-type="check">
+            <span class="lbl" data-loc="ui_mm_aim_toggle"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="g_mouse_wheel_switch_slot" data-type="check">
+            <span class="lbl" data-loc="ui_mm_switch_slot"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="g_font_scale_x" data-type="track" data-step="0.01" data-min="0.5" data-max="2">
+            <span class="lbl" data-loc="ui_mm_font_scale_x"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="g_font_scale_y" data-type="track" data-step="0.01" data-min="0.5" data-max="2">
+            <span class="lbl" data-loc="ui_mm_font_scale_y"/><span class="ctl"/>
+        </div>
+    </div>
+
+    <!-- -------------------------------------------------- УПРАВЛЕНИЕ ---- -->
+    <div class="page" id="page-controls">
+        <div class="opt" data-opt="mouse_invert" data-type="check">
+            <span class="lbl" data-loc="ui_mm_invert_mouse"/><span class="ctl"/>
+        </div>
+        <div class="opt" data-opt="mouse_sens" data-type="track" data-step="0.01">
+            <span class="lbl" data-loc="ui_mm_mouse_sense"/><span class="ctl"/>
+        </div>
+
+        <div class="section" data-loc="ui_mm_keyboard_setup"/>
+        <div class="scrollbox" id="keys"/>
+    </div>
+
+    <div id="optline"/>
+    <div class="dlg-btn" id="btn-adv"          data-pad="Y" data-act="opt-tab:video-adv"  data-loc="ui_mm_advanced"/>
+    <div class="dlg-btn" id="btn-simple"       data-pad="Y" data-act="opt-tab:video"      data-loc="ui_mm_simply"/>
+    <div class="dlg-btn" id="btn-keys-default" data-pad="Y" data-act="opt-keys-default"   data-loc="ui_mm_default"/>
+    <div class="dlg-btn" id="opt-accept"       data-pad="+" data-act="opt-accept"         data-loc="ui_mm_apply"/>
+    <div class="dlg-btn" id="opt-cancel"       data-pad="B" data-act="opt-cancel"         data-loc="ui_mm_cancel"/>
+
+    <div id="hint-frame"/>
+    <div id="hint-name"/>
+    <div id="hint-text"/>
+    </div>
+</div>
+
+<!-- ======================================================== СОХРАНЕНИЕ ==== -->
+<div class="screen" id="scr-save">
+    <!-- ⚠Своего фона у этих экранов нет: <background> в XML мода задан пустой
+         текстурой, а <back_movie> — тот же ролик во весь экран. Он и так
+         рисуется под документом. -->
+    <div class="dim"/>
+    <div class="form">
+        <div class="form-line top"/>
+        <div class="form-line bottom"/>
+        <div class="form-caption" data-loc="ui_mm_save_game"/>
+        <input type="text" id="save-name" maxlength="64"/>
+        <div class="save-list list-save" id="list-save"/>
+
+        <div class="form-btn btn-1" data-pad="A" data-act="save-do"  data-loc="ui_mm_save"/>
+        <div class="form-btn btn-2" data-pad="Y" data-act="save-del" data-loc="ui_mm_delete"/>
+        <div class="form-btn btn-3" data-pad="B" data-act="main"     data-loc="ui_mm_cancel"/>
+    </div>
+</div>
+
+<!-- ========================================================== ЗАГРУЗКА ==== -->
+<div class="screen" id="scr-load">
+    <!-- ⚠Своего фона у этих экранов нет: <background> в XML мода задан пустой
+         текстурой, а <back_movie> — тот же ролик во весь экран. Он и так
+         рисуется под документом. -->
+    <div class="dim"/>
+    <div class="form">
+        <div class="form-line top"/>
+        <div class="form-line bottom"/>
+        <div class="form-caption" data-loc="ui_mm_load_game"/>
+
+        <img id="save-shot"/>
+        <div id="save-caption"/>
+        <div id="save-info"/>
+
+        <div class="save-list list-load" id="list-load"/>
+
+        <div class="form-btn btn-1" data-pad="A" data-act="load-do"  data-loc="ui_mm_load_game"/>
+        <div class="form-btn btn-2" data-pad="Y" data-act="save-del" data-loc="ui_mm_delete"/>
+        <div class="form-btn btn-3" data-pad="B" data-act="main"     data-loc="ui_mm_cancel"/>
+    </div>
+</div>
+
+<!-- ======================================================= МЕССАДЖ-БОКС ===
+     ОДНА коробка на все 42 шаблона `message_box.xml` этой сборки. Они не сорок
+     два макета: у всех одна и та же рамка 510x206 в (200,250), знак 77x77 в
+     (35,55), текст 310x60 в (170,40) и кнопки 117x29 на y=154 — «да» на x=250,
+     «нет» И «ок» на x=370. Различаются подписью, числом кнопок и ЗНАКОМ
+     (`_sign_alarm` — вопрос, `_sign_red` — уже случившаяся ошибка). Всё три
+     ставит message_box() в ui_rml_menu.cpp. -->
+<div id="msgbox">
+    <div id="mb-panel">
+        <div id="mb-icon"/>
+        <div id="mb-text"/>
+        <div id="mb-line"/>
+        <div class="mb-btn" id="mb-yes" data-pad="A" data-act="mb-yes" data-loc="ui_st_btn_yes"/>
+        <div class="mb-btn" id="mb-no"  data-pad="B" data-act="mb-no"  data-loc="ui_st_btn_no"/>
+        <div class="mb-btn" id="mb-ok"  data-pad="A" data-act="mb-no"  data-loc="ui_st_btn_ok"/>
+    </div>
+</div>
+
+</div>
+</body>
+</rml>

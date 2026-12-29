@@ -70,7 +70,7 @@ namespace VK
     // DEPTH_ATTACHMENT for the whole frame, so both are LOADed and no layout
     // transition happens here. Sets the X-Ray D3D-style negative-height viewport +
     // full scissor. Was copy-pasted in the grass/tree/LOD overlay draws.
-    // depthStore = DONT_CARE for passes that test but don't write depth.
+    // Use NONE for test-only passes when later stages need the same depth.
     inline void BeginOverlayRendering(VkCommandBuffer cmd, const FrameContext& ctx,
                                       VkAttachmentStoreOp depthStore = VK_ATTACHMENT_STORE_OP_STORE)
     {

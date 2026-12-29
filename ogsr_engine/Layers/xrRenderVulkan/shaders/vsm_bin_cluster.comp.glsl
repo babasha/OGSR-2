@@ -46,6 +46,9 @@ layout(set = 0, binding = 4) buffer Indirect    { uint indirect[]; };           
 layout(set = 0, binding = 5) buffer ComboCount  { uint comboCount[]; };           // per buffer-combo: # commands
 layout(set = 0, binding = 6) buffer Stats       { uint stats[]; };                // [0]=draws [1]=instances [2]=maxPages [3]=lodCulled [4]=arena cursor [5]=arena drops
 layout(set = 0, binding = 7) readonly buffer SlotDirty { uint slotDirty[]; };
+
+#include "vsm_dirty.glsl"   // touchesDirty
+
 layout(set = 0, binding = 8) readonly buffer Bases     { uint comboBase[]; };     // per-combo cmd-region base
 // Stage B page streaming (see world_cull.comp): bit0 drawable, bit1 leaf.
 layout(set = 0, binding = 9)  readonly buffer SBits { uint streamBits[]; };
@@ -88,6 +91,7 @@ void main()
         if ((m.selfError > errB && !sleaf) || m.parentError <= errB) { lodDropped = true; continue; }
 
         VSM_PAGE_RANGE(L, lp, R, lo, hi, p0, p1);
+        if (!touchesDirty(L, p0, p1)) continue;
         for (int py = p0.y; py <= p1.y; ++py)
         for (int px = p0.x; px <= p1.x; ++px) {
             uint slot = pageTable[vsmPageIndex(L, ivec2(px, py))];
@@ -108,7 +112,7 @@ void main()
 
     // Most casters fit in four slots. Replay the range only on overflow.
     if (cnt <= 4u) {
-        for (uint i = 0u; i < inst; ++i) casterPages[base+i] = first[i];
+        for (uint i = 0u; i < inst; ++i) casterPages[base+i] = first[i] | (m.flags & 0xffffe000u);
     } else {
         // Pass 2: WRITE the same pages (identical tests — nothing raced between the
         // passes: pageTable/slotDirty are read-only for this whole dispatch).
@@ -118,12 +122,13 @@ void main()
             if ((m.selfError > errB && !sleaf) || m.parentError <= errB) continue;
 
             VSM_PAGE_RANGE(L, lp, R, lo, hi, p0, p1);
+            if (!touchesDirty(L, p0, p1)) continue;
             for (int py = p0.y; py <= p1.y; ++py)
             for (int px = p0.x; px <= p1.x; ++px) {
                 uint slot = pageTable[vsmPageIndex(L, ivec2(px, py))];
                 if (slot == VSM_UNMAPPED) continue;
                 if (slotDirty[slot] == 0u) continue;
-                if (w < inst) casterPages[base + w] = slot;
+                if (w < inst) casterPages[base + w] = slot | (m.flags & 0xffffe000u);
                 ++w;
             }
         }

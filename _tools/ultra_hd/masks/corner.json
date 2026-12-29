@@ -1,0 +1,90 @@
+{
+  "regions": [
+    {
+      "texture": "crete\\crete_walls_g",
+      "min": [
+        -172.3,
+        -20.02,
+        -131.9
+      ],
+      "max": [
+        -166.25,
+        -17.15,
+        -128.3
+      ],
+      "normal": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "texture": "crete\\crete_walls_g",
+      "min": [
+        -172.3,
+        -20.02,
+        -131.9
+      ],
+      "max": [
+        -166.25,
+        -17.15,
+        -128.3
+      ],
+      "normal": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "texture": "wood\\wood_walls11",
+      "min": [
+        -172.3,
+        -20.02,
+        -128.39
+      ],
+      "max": [
+        -166.25,
+        -19.85,
+        -128.3
+      ],
+      "normal": [
+        0,
+        0.4,
+        -0.9
+      ]
+    }
+  ],
+  "inserts": [
+    {
+      "origin": [
+        -167.632,
+        -18.823,
+        -128.31
+      ],
+      "normal": [
+        0,
+        0,
+        -1
+      ],
+      "right": [
+        1,
+        0,
+        0
+      ],
+      "ogf": "corner.ogf",
+      "generate": {
+        "shape": "spall",
+        "size": [
+          0.51,
+          1.16
+        ],
+        "seed": 821,
+        "wood": "wood\\wood_stolb_iov",
+        "back": "ston\\ston_beton_iov_dirt_01",
+        "plaster": "crete\\crete_stuccowall_iov",
+        "pitch": 0.098
+      }
+    }
+  ]
+}

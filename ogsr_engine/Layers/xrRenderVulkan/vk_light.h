@@ -20,6 +20,8 @@
 #include "HW_Vulkan.h"
 #include "../../xr_3da/Render.h"   // IRender_Light
 
+struct SkinEmitter;
+
 namespace VK {
 
 class vkLight final : public IRender_Light
@@ -30,17 +32,27 @@ public:
     bool    hud    = false;
     bool    shadow = false;       // game asked for a shadow-casting light (flashlight etc.)
     bool    volumetric = false;   // game asked for a visible beam (R4 lamp shafts) — stored for diagnostics/future
+    float   virtualRadius = 0.f;
+    float   emitterRadius = 0.f; // area-derived sources use linear intensity
+    bool    flame = false;
+    bool    particle = false;
+    Fvector particleOrigin{};
     bool    synthBeam  = false;   // OUR lightplanes-derived beam light (SynthCones): the fog
                                   // boost applies, but the FL cone path must NOT double-draw it
     bool    flashlight = false;   // handheld/worn torch (CTorch head-lamp / weapon light) vs a
                                   // fixture (hanging lamp / searchlight / campfire). Torches get
                                   // the restrained R4 fog treatment (no lamp beam boost) so a
                                   // head-lamp shone at the camera isn't a searchlight glare.
+    // A synth beam moves only while its carrier is drawn, so off screen it lags behind a
+    // turning fixture. Is its aim new, and did the last aim match a game spot (CollectFrame)?
+    bool    freshAim   = false;
+    bool    ownedBySpot = false;
     Fvector pos{ 0.f, 0.f, 0.f };
     Fvector dir{ 0.f, 0.f, 1.f };
     float   range  = 8.f;
     float   cone   = deg2rad(120.f);   // full apex angle (spot)
     Fcolor  color{};
+    Fvector emitterFace{0,0,0};
     shared_str texture;                // spot projection texture (flashlight cookie)
     u32     uid = 0;                   // stable identity for the render side (never reused, unlike the address)
     // Does the lamp reach the terrain (vk_light.cpp LampSectors)? Decided where the lamp
@@ -49,8 +61,15 @@ public:
     Fvector terrainAt{ flt_max, flt_max, flt_max };
     bool    reachesTerrain = true;
     u32     sectorBelow = u32(-1), sectorAbove = u32(-1);   // what the last test saw (r_light_debug)
+    u32     levelTube = 0; // 1-based, same as FrameLights::tube
+    u32     cubeFrame = u32(-2); // last selected point-shadow frame
+    // A lamp of another room without a shadow map: when it last reached a point
+    // on screen, and how much of it is shown (CollectFrame).
+    u32     reachedAt = 0;
+    float   shown = 0.f;
 
     vkLight();
+    void SetEmitter(const SkinEmitter& src, const Fmatrix& xf);
     ~vkLight() override;
 
     void  set_type(LT t)                    override { type = u32(t); }
@@ -70,7 +89,7 @@ public:
     void  set_cone(float angle)             override { cone = angle; }
     void  set_range(float r)                override { range = r; }
     float get_range() const                 override { return range; }
-    void  set_virtual_size(float)           override {}
+    void  set_virtual_size(float r)         override { virtualRadius = r; }
     void  set_texture(LPCSTR n)             override { texture = (n && n[0]) ? n : nullptr; }
     void  set_color(const Fcolor& c)        override { color = c; }
     void  set_color(float r, float g, float b) override { color.set(r, g, b, 1.f); }
@@ -95,9 +114,20 @@ constexpr u32 kMaxShadowPoints = 4;     // point shadow POOL: cubes in the point
 // GPU-side light record — must match the Lighting UBO `lights[]` entry layout.
 struct GpuLight {
     float pos[4];     // xyz = world position, w = range
-    float color[4];   // rgb = colour,         w = 1 spot / 0 point
-    float dir[4];     // xyz = spot direction, w = cos(cone/2)
+    float color[4];   // rgb = colour, w = 1+radius spot / 0 point / <0 reflector; tube: lampTubeReach (shadow_math.glsl)
+    float dir[4];     // xyz = spot direction, w = cos(cone/2); point: w = -radius; tube: half-axis, -tube radius
 };
+
+// A luminous tube of the level's geometry (see BuildTubes).
+// Its housing, if it has one: the side it opens to, the rim's depth below the tube
+// (0 = bare), the inner half width across and the gap past the tube's ends.
+struct Tube { Fvector centre, axis; float half, radius; Fvector open{0, 0, 0}; float depth = 0, wide = 0, gap = 0; };
+constexpr u32 kMaxLampTubes = 4;
+void        ClearPanels();
+void        BuildTubes();            // once per level, after its visuals are loaded
+float TubeReach(float colorW);   // of GpuLight.color[3]; 0 = not a tube lamp
+float TubeBare(float colorW);    // a tube lamp behind a reflector: its bulb over its beam
+const Tube& GetTube(u32 index);
 
 // Per-frame light set + the shadow-casting picks (budget: a POOL of up to
 // kMaxShadowSpots spots + 1 point cube). `gpu` holds up to kMaxClusterLights
@@ -105,6 +135,7 @@ struct GpuLight {
 // the first kMaxLights. All indices index this same array.
 struct FrameLights {
     GpuLight gpu[kMaxClusterLights];
+    float sourceColor[kMaxClusterLights][3];
     // CPU-side parallel flags (NOT uploaded — GpuLight layout is shared with the
     // UBO/cluster SSBO): 1 = the game flagged the light volumetric (R4 renders a
     // visible beam for these). The fog inject encodes it into ITS OWN light copy.
@@ -124,6 +155,7 @@ struct FrameLights {
     float    srcRange[kMaxClusterLights] = {}; // raw l->range (gpu[].pos[3] is the boosted / deadbanded one)
     float    srcCone[kMaxClusterLights] = {};  // l->cone, full apex angle
     u32      count    = 0;
+    u16      tube[kMaxClusterLights] = {};   // 1 + the tube this lamp shines from; 0 = a point
     // Spot shadow POOL: gpu[] indices of the shadow-flagged spots that get a
     // tile this frame, nearest-first (narrow beams keep their 4× advantage).
     u32      poolCount = 0;
@@ -142,6 +174,7 @@ struct FrameLights {
     Fvector  spotPos{};  Fvector spotDir{ 0.f, 0.f, 1.f }; float spotRange = 0.f; float spotCone = 0.f;
     Fvector  pointPos{}; float pointRange = 0.f;
     shared_str spotTexture;   // the cookie spot's texture (flashlight beam pattern)
+    shared_str srcTexture[kMaxClusterLights]; // the same for every spot (lamp rays)
 };
 
 // Collect the nearest active lights around `eye` and pick the shadowed ones.
@@ -153,6 +186,13 @@ const FrameLights& CollectFrame(const Fvector& eye);
 // while CollectFrame READS every registered light on the main thread (extract of the next frame). The registry mutex
 // already guards CollectFrame's scan; the writers take it around their field updates.
 std::mutex& RegistryMutex();
+
+// Where a self-luminous particle effect shines from: its particles weighted by the
+// light they give (area x brightness of the picture). A fire's own light burns there (CollectFrame),
+// not in the point its author set for it. weight 0 = gone.
+struct Glow { float weight = 0.f; Fvector mean{}, var{}; bool burns = false; };   // burns: a moving picture
+void RetireParticle(const void* owner);
+void SetGlow(const void* effect, const Glow& glow);
 
 // Opaque identity of a light for FrameLights::src / SpotShadow_TileOfLight (nullptr -> nullptr).
 inline const void* KeyOf(const vkLight* l) { return l ? reinterpret_cast<const void*>(uintptr_t(l->uid)) : nullptr; }

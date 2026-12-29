@@ -5,24 +5,15 @@
 // use only (per the X-Ray Engine license); redistribution in source or binary
 // form must keep this notice and credit the author in-game (credits or splash).
 
-// xrRenderVulkan — per-light volumetric cones (real directional light beams).
-//
-// Replaces the R4 `models\lightplanes` texture-sheet fakes: every spot light
-// the game flags volumetric (headlights, searchlights, pole lamps) gets an
-// analytic raymarched cone of in-scatter added over the HDR scene, built from
-// the light's real position/direction/cone/range/colour. Depth-sampled additive
-// fullscreen pass, right after Sky.
-//
-// cvars: r_light_cones (master, 2 = marched-cone debug), r_light_cone_density,
-// r_light_cone_len (beam length = range × this), r_light_cone_soft (penumbra),
-// + the r_light_cone_synth family for lightplanes-derived beams.
+// Registers real cluster lights from legacy fixture geometry. Only the lens itself is drawn here.
 #pragma once
 #include "vk_pass_context.h"
 
 class vkRender_Visual;
 
 namespace VK {
-    void Pass_LightCones(FrameContext& ctx);
+    void Pass_LampTubes(FrameContext& ctx);   // glowing tubes, after glass
+void Pass_LightCones(FrameContext& ctx);
     void LightCones_Destroy();
 
     // Frame registry of lightplanes carriers (car headlights, searchlights…)
@@ -34,6 +25,8 @@ namespace VK {
         void Submit(const vkRender_Visual* vis, const Fmatrix& xform);
         // Explicit OFF: the carrier is drawn but the beam's bone is hidden
         // (weapon torch switched off). View-culled carriers stay lit.
+        void Clear();
+        void Retire(const vkRender_Visual* vis);
         void Revoke(const vkRender_Visual* vis);
     }
 }

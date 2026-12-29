@@ -22,6 +22,7 @@
 #include "vk_scene_color.h"    // VK::SceneColor — HDR scene target
 #include "vk_pass_tonemap.h"   // VK::TonemapPass — HDR → swapchain composite
 #include "vk_hzb_readback.h"   // VK::HzbReadback::Destroy
+#include "vk_bad_value.h"      // VK::BadValue — GPU NaN / Inf / firefly detector
 #include "vk_pass_bloom.h"     // VK::BloomPass — bright-pass + blur for the composite
 #include "vk_pass_ssao.h"      // VK::SSAOPass — GTAO + folded-in SSIL (one-bounce SSGI in the horizon march)
 #include "vk_pass_rtgi.h"      // VK::RTGIPass — RT preview / future DDGI probe update
@@ -42,6 +43,8 @@
 #include "vk_vsm.h"            // VK::VSM::Destroy() — virtual shadow maps teardown
 #include "vk_instance_gpu.h"   // VK::InstanceGPU::Destroy() — instanced rigid casters teardown
 #include "vk_clustered.h"      // VK::Clustered::Destroy() — clustered forward teardown
+#include "vk_lamp_rays.h"
+#include "vk_surface_rays.h"
 #include "vk_async.h"          // VK::Async::Destroy() — async compute teardown
 #include "vk_volumetrics.h"    // VK::Vol::Init/Destroy() — froxel volumetrics
 #include "vk_pass_lightcones.h" // VK::LightCones_Destroy()
@@ -62,6 +65,7 @@
 #include "vk_shaders.h"  // g_ShaderManager (SPIRV module loader/cache)
 #include "vk_ModelPool.h"
 #include "CRender_Vulkan.h"
+#include "vk_TreeManager.h"
 #include "vk_stub.h"
 #if !defined(_WIN32) && !defined(__SWITCH__)
 #  include <SDL2/SDL.h>
@@ -230,6 +234,14 @@ static void vk_apply_window_mode(HWND hWnd, u32& dwWidth, u32& dwHeight, const c
 
     const bool wantFullscreen = psDeviceFlags.test(rsFullscreen) && !bDrawBorders;
 
+    // XROS_BACKGROUND (device.cpp): the same size, right of every monitor, behind
+    // everything and without the focus. The size still comes from the primary one.
+    extern bool BackgroundRun();
+    const bool background = BackgroundRun();
+    const HWND order = background ? HWND_BOTTOM : HWND_TOP;
+    const UINT show = SWP_FRAMECHANGED | SWP_SHOWWINDOW | (background ? SWP_NOACTIVATE : 0);
+    const LONG outside = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 64;
+
     if (wantFullscreen && haveMon) {
         const LONG mw = mi.rcMonitor.right  - mi.rcMonitor.left;
         const LONG mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
@@ -254,8 +266,8 @@ static void vk_apply_window_mode(HWND hWnd, u32& dwWidth, u32& dwHeight, const c
         // нужен WS_CAPTION) — они лишь возвращают окну системное меню и
         // нормальное сворачивание с кнопки в панели задач.
         SetWindowLongPtr(hWnd, GWL_STYLE, WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX);
-        SetWindowPos(hWnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
-                     mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        SetWindowPos(hWnd, order, background ? outside : mi.rcMonitor.left, mi.rcMonitor.top,
+                     mw, mh, show);
         Msg("[VK] DevRender::%s — borderless fullscreen %ux%u", whence, dwWidth, dwHeight);
         return;
     }
@@ -294,7 +306,7 @@ static void vk_apply_window_mode(HWND hWnd, u32& dwWidth, u32& dwHeight, const c
     }
 
     SetWindowLongPtr(hWnd, GWL_STYLE, style);
-    SetWindowPos(hWnd, HWND_TOP, x, y, fw, fh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    SetWindowPos(hWnd, order, background ? outside : x, y, fw, fh, show);
 
     // Trust the client rect, not the arithmetic: DPI scaling and the shell can
     // both disagree with AdjustWindowRect, and the swapchain will take the
@@ -373,6 +385,7 @@ void vkRenderDeviceRender::Create(HWND hWnd, u32& dwWidth, u32& dwHeight,
     VK::SnowMesh_Init();           // dense snow surface mesh (after EnvLight — shares its set layout)
     VK::TonemapPass::Init();       // HDR → swapchain composite (after SkyPass — shares the SPIRV loader)
     VK::BloomPass::Init();         // bright-pass + blur feeding the tonemap composite
+    VK::BadValue::Init();          // GPU NaN / Inf / firefly scanner (off unless r_bad_value > 0)
     VK::SSAOPass::Init();          // GTAO from the depth prepass (EnvLight binding 8) + folded-in SSIL (tonemap binding 5)
     VK::MotionVec::Init();         // screen-space motion vectors from the prepass depth (DLSS/FSR/PT foundation; needs Swapchain.m_Format)
     VK::Dlss::Init();              // NVIDIA DLSS (NGX) init + capability probe — logs SuperRes/FrameGen availability
@@ -408,12 +421,14 @@ void vkRenderDeviceRender::Create(HWND hWnd, u32& dwWidth, u32& dwHeight,
 void vkRenderDeviceRender::Destroy()
 {
     Msg("[VK] DevRender::Destroy");
+    if (RImplementation.Trees) RImplementation.Trees->FinishPermBuild();
     if (!m_bInitialized) return;
 
     // Teardown is logged step-by-step: log.cpp flushes every line, so if a future
     // change ever hangs/crashes here the last line pinpoints the failing step.
     // Low-noise (one block per exit); kept as a permanent guard.
     if (VulkanHW.m_Device != VK_NULL_HANDLE) {
+        VK::ParticlePass::FinishTextureUploads();
         Msg("[VK] DevRender::Destroy: vkDeviceWaitIdle ...");
         VkResult wi = vkDeviceWaitIdle(VulkanHW.m_Device);
         Msg("[VK] DevRender::Destroy: vkDeviceWaitIdle done (res=%d)", wi);
@@ -446,6 +461,8 @@ void vkRenderDeviceRender::Destroy()
     // RTGI descriptor sets point at.
     VK::RTGIPass::Destroy();            Msg("[VK] DevRender::Destroy: RTGIPass done");
     VK::GatherPass::Destroy();          Msg("[VK] DevRender::Destroy: GatherPass done");
+    VK::LampRays::Destroy();
+    VK::SurfaceRays::Destroy();
     // Before DDGI: the cache's shade set points at DDGI's atlases and its light SSBO.
     VK::WRC::Destroy();                 Msg("[VK] DevRender::Destroy: WRC done");
     VK::DDGI::Destroy();                Msg("[VK] DevRender::Destroy: DDGI done");
@@ -459,6 +476,7 @@ void vkRenderDeviceRender::Destroy()
     VK::GIProbe::Destroy();             Msg("[VK] DevRender::Destroy: GIProbe done");
     VK::TonemapPass::Destroy();         Msg("[VK] DevRender::Destroy: TonemapPass done");
     VK::HzbReadback::Destroy();         Msg("[VK] DevRender::Destroy: HzbReadback done");
+    VK::BadValue::Destroy();            Msg("[VK] DevRender::Destroy: BadValue done");
     VK::SceneColor::Destroy();          Msg("[VK] DevRender::Destroy: SceneColor done");
     VK::LightCones_Destroy();           Msg("[VK] DevRender::Destroy: LightCones done");
     VK::CapsuleShadows_Destroy();

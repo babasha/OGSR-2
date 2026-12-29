@@ -579,7 +579,6 @@ void ExecutePasses(FrameContext& ctx)
         if (!s_DepsValidated) ValidatePassDeps();
 
         LoadProf::Push("rt.profbegin");
-        Prof::FrameBegin(ctx.cmd, CommandManager.GetCurrentFrame());
         Prof::MaybeLog();   // emits [VK Perf] every ~5s or on a `vk_perf` MARK
         LoadProf::Pop();
 

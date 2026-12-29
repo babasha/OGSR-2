@@ -31,7 +31,11 @@ void Shutdown();
 
 bool Inited();       // the backend interface + upscaler context are live
 bool Available();    // usable on this device (see the feature notes in Init)
-bool Enabled();      // r_fsr != 0 && Available() && !Dlss::Upscaling()
+bool Enabled();      // r_fsr != 0 && Available() && !Dlss::Upscaling() && the context is built
+
+// The upscaler that keeps running after r_fsr was turned on, until the context is built.
+enum class Held : u8 { None, Dlss, Fsr1 };
+Held Holding();
 
 // ⚠MIRRORS Dlss::GetRenderExtent EXACTLY, including the "quality 0 → display
 // dims" rule: FFX_FSR3UPSCALER_QUALITY_MODE_NATIVEAA is 1.0x, i.e. our DLAA —
@@ -47,7 +51,7 @@ struct Img {
     VkFormat    format = VK_FORMAT_UNDEFINED;
 };
 
-// ⭐Call once per frame from CRender::Begin, next to the other frame-start resizes.
+// ⭐Call once per frame from CRender::Begin, before the render extent is chosen.
 // The ONLY place the context and the output target are built or torn down: doing it
 // from Evaluate meant destroying objects the frame command buffer already referenced.
 void OnFrameBegin(u32 displayW, u32 displayH);

@@ -58,8 +58,6 @@ namespace VulkanUI
     // Deferred command queue + vertex ring cursor: one per frame slot (see UISlot).
     RT::PerSlot<UISlot> g_UISlots;
 
-    FrameStats s_FrameStats;
-
     // Swapchain layout is managed centrally now (single-layout convention): the
     // image is in COLOR_ATTACHMENT for the whole frame, so the UI pass does no
     // layout transition — only an inter-pass ordering barrier on entry.

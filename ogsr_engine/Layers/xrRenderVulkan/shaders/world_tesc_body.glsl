@@ -30,6 +30,8 @@ layout(location = 7) out float tBakedHemi[];
 #else
 layout(location = 0) in vec2 vUV[];
 layout(location = 1) in vec2 vDetailUV[];
+layout(location=6) in vec4 vPatchShape[];
+layout(location=6) out vec4 tPatchShape[];
 layout(location = 2) in vec2 vLmapUV[];
 layout(location = 3) in vec3 vWorldPos[];
 layout(location = 4) in vec3 vNormal[];
@@ -87,6 +89,7 @@ void main()
 #else
     tUV[gl_InvocationID]       = vUV[gl_InvocationID];
     tDetailUV[gl_InvocationID] = vDetailUV[gl_InvocationID];
+    tPatchShape[gl_InvocationID]=vPatchShape[gl_InvocationID];
     tLmapUV[gl_InvocationID]   = vLmapUV[gl_InvocationID];
     tWorldPos[gl_InvocationID] = vWorldPos[gl_InvocationID];
     tNormal[gl_InvocationID]   = vNormal[gl_InvocationID];

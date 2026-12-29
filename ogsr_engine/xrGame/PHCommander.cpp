@@ -178,7 +178,12 @@ CPHCall* CPHCommander::add_call_unique(CPHCondition* condition, CPHReqComparerV*
     auto it = find_call(cmp_condition, cmp_action);
     if (it == m_calls.end())
         return add_call(condition, action);
-    return it->get();
+
+    // The duplicate pair was allocated by the caller for this registration.
+    CPHCall* existing = it->get();
+    xr_delete(action);
+    xr_delete(condition);
+    return existing;
 }
 
 void CPHCommander::remove_calls(CPHReqComparerV* cmp_object)

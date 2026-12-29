@@ -7,6 +7,7 @@
 
 #include "stdafx.h"
 #include "HW_Vulkan.h"
+namespace VK { bool reliefMeshEnabled = false, reliefMeshRequested = false; }
 #include "nvsdk_ngx_vk.h"  // NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements - per-FEATURE device extensions
 #include "vk_sl.h"          // VK::SL — Streamline init/probe (must precede vkCreateInstance)
 #include "vk_geometry.h"
@@ -285,6 +286,7 @@ bool CVulkanHW::CreateLogicalDevice()
             deviceFeatures.features.tessellationShader = VK_TRUE;
         else
             Msg("[Vulkan] tessellationShader not supported — world tessellation disabled");
+        m_bDualSourceBlend = deviceFeatures.features.dualSrcBlend = supportedBase.dualSrcBlend;
 
         // independentBlend: per-attachment blend state on an MRT pipeline. The water
         // mask pass needs it — its two targets share the MAX blend but differ in
@@ -319,12 +321,31 @@ bool CVulkanHW::CreateLogicalDevice()
     // Build final extension list: required + optional NGX extensions if available
     std::vector<const char*> enabledExtensions(g_DeviceExtensions, g_DeviceExtensions + g_DeviceExtensionCount);
 
+    VkPhysicalDeviceMeshShaderFeaturesEXT meshTrial{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    VK::reliefMeshEnabled=false;
     // Check which optional NGX extensions are supported
     {
         u32 extCount = 0;
         vkEnumerateDeviceExtensionProperties(m_PhysicalDevice, nullptr, &extCount, nullptr);
         std::vector<VkExtensionProperties> availableExts(extCount);
         vkEnumerateDeviceExtensionProperties(m_PhysicalDevice, nullptr, &extCount, availableExts.data());
+        char opt[2]{};
+        VK::reliefMeshRequested=GetEnvironmentVariableA("XROS_HD_MESH_TEST",opt,2)==1 && opt[0]=='1';
+        const bool simulateMissing=GetEnvironmentVariableA("XROS_HD_NO_MESH",opt,2)==1 && opt[0]=='1';
+        if (VK::reliefMeshRequested && !simulateMissing && features12.bufferDeviceAddress)
+            for (const auto& ext : availableExts)
+                if (!strcmp(ext.extensionName,VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
+                    VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    q.pNext=&meshTrial;
+                    vkGetPhysicalDeviceFeatures2(m_PhysicalDevice,&q);
+                    if (meshTrial.meshShader) {
+                        meshTrial={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+                        meshTrial.meshShader=VK_TRUE;
+                        enabledExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+                        VK::reliefMeshEnabled=true;
+                    }
+                    break;
+                }
 
         u32 ngxFound = 0;
         for (u32 i = 0; i < g_NgxDeviceExtensionCount; i++) {
@@ -647,6 +668,11 @@ bool CVulkanHW::CreateLogicalDevice()
     // Device create info
     VkDeviceCreateInfo createInfo = {};
     createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    if (VK::reliefMeshEnabled) {
+        meshTrial.pNext=features13.pNext;
+        features13.pNext=&meshTrial;
+        Msg("[HD relief] VK_EXT_mesh_shader enabled");
+    }
     createInfo.pNext = &deviceFeatures;
     createInfo.queueCreateInfoCount = static_cast<u32>(queueCreateInfos.size());
     createInfo.pQueueCreateInfos = queueCreateInfos.data();

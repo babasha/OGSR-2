@@ -55,6 +55,7 @@ public:
     explicit GfxPipelineBuilder(VkPipelineLayout layout);
 
     // ---- programmable stages (entry point is always "main") ----------------
+    GfxPipelineBuilder& Mesh(VkShaderModule m) { AddStage(VK_SHADER_STAGE_MESH_BIT_EXT,m); return *this; }
     GfxPipelineBuilder& Vert(VkShaderModule m, const VkSpecializationInfo* spec = nullptr);
     GfxPipelineBuilder& Frag(VkShaderModule m, const VkSpecializationInfo* spec = nullptr);
     GfxPipelineBuilder& Geom(VkShaderModule m);
@@ -104,6 +105,7 @@ public:
     // The pointed-to struct must outlive Build().
     GfxPipelineBuilder& RenderingNext(const void* p);
     GfxPipelineBuilder& CreateFlags(VkPipelineCreateFlags f);
+    GfxPipelineBuilder& FixedStats(VkPipelineCreateFlags f) { m_fixedStats = true; return CreateFlags(f); }
 
     // Creates the pipeline against the shared cache. `tagFmt` is printf-style
     // and names the pipeline in the failure log (no success log — call sites
@@ -149,6 +151,7 @@ private:
 
     const void*             m_renderingNext = nullptr;
     VkPipelineCreateFlags   m_flags = 0;
+    bool                    m_fixedStats = false;
 };
 
 // ============================================================================

@@ -68,4 +68,11 @@ VkImageView CreateImageView(VkImage image, VkFormat format,
                             u32 baseMip   = 0, u32 mipCount   = 1,
                             u32 baseLayer = 0, u32 layerCount = 1);
 
+// An image that owns its allocation and one view.
+struct ImageBuf { VkImage img = VK_NULL_HANDLE; VmaAllocation alloc = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
+
+// Destroy the view, then the image and its memory, and null the handles.
+// Safe on an empty or already destroyed one.
+void DestroyImageBuf(ImageBuf& b);
+
 } // namespace VK

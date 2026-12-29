@@ -12,6 +12,10 @@
 #ifndef WETNESS_GLSL
 #define WETNESS_GLSL
 
+// Any water this frame: the test that sets WS_WET (vk_env_light.cpp). A wet
+// variant draws a dry frame exactly like the lean one.
+#define WET_FRAME (L.rain_params.y > 0.0 || abs(L.shorewet.w) > 0.0)
+
 // SF_Concavity for the real-dip placement below. Included HERE, not by the callers:
 // world_lmap/world_vlit pull surface_field.glsl in AFTER this file, so relying on
 // their include would leave the symbol undeclared. env_common.glsl (rainVis) comes
@@ -168,6 +172,9 @@ void applyShoreFoam(inout vec3 albedo, vec3 wp, vec3 N)
     albedo = mix(albedo, vec3(0.82, 0.83, 0.80), f * 0.85);
 }
 
+// How much of the surface is under a film of water, 0 when dry. Set by applyWetness.
+float wetFilm = 0.0;
+
 // world_lmap / world_vlit: down-facing kill in wetK, pud from puddleCoverage.
 vec3 applyWetness(inout vec3 albedo, vec3 wp, vec3 N, float sunMask, vec3 bentN, float ao)
 {
@@ -175,6 +182,7 @@ vec3 applyWetness(inout vec3 albedo, vec3 wp, vec3 N, float sunMask, vec3 bentN,
     float shore = shoreWet(wp);
     if (wet < 0.005 && shore < 0.005) return vec3(0.0);
     wet *= rainVis(wp);
+    wetFilm = clamp(max(wet, shore), 0.0, 1.0);
     float upness = clamp(N.y, 0.0, 1.0);
     // Kill wetness on DOWN-facing surfaces (ceilings/overhang undersides).
     float wetK = wet * mix(0.35, 1.0, upness) * smoothstep(-0.15, 0.05, N.y);
@@ -200,12 +208,13 @@ vec3 applyWetness(inout vec3 albedo, vec3 wp, vec3 N, float sunMask, vec3 bentN,
 // world_terrain: pud arrives from the caller's per-pixel sssPuddle. Terrain's
 // wetK has NO down-facing smoothstep and pud is gated by upness here - matches
 // the pre-refactor terrain applyWetness exactly.
-vec3 applyWetnessTerrain(inout vec3 albedo, vec3 wp, vec3 N, float pudIn, float sunMask, vec3 bentN, float ao, float absorption, float roughness)
+vec3 applyWetnessTerrain(inout vec3 albedo, vec3 wp, vec3 N, float pudIn, float sunMask, vec3 bentN, float ao,
+                         float absorption, float roughness, float puddleRainVis)
 {
     float wet   = L.rain_params.y;
     float shore = shoreWet(wp);
     if (wet < 0.005 && shore < 0.005) return vec3(0.0);
-    wet *= rainVis(wp);
+    wet *= (puddleRainVis >= 0.0) ? puddleRainVis : rainVis(wp);
     float upness = clamp(N.y, 0.0, 1.0);
     float wetK = max(wet * mix(0.35, 1.0, upness), shore);
     // Same debug view as the lmap/vlit path — it was missing here, so TERRAIN

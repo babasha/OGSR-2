@@ -31,17 +31,20 @@
 #include "vk_vsm.h"             // VK::VSM::InvalidateCache (world-anchored page cache vs level change)
 #include "vk_terrain_cache.h"   // TerrainCache::OnLevelUnload (forget captured terrain)
 #include "vk_world_material.h"  // VK::WorldMaterialCache::SetLevelTag (per-level lightmap namespacing)
+#include "vk_scene_color.h"
 #include "vk_texture_stream.h"   // TextureStreamer::SetLoadNonTexReserve (geometry's share of VRAM)
 #include "HW_Vulkan.h"          // VulkanHW (vkDeviceWaitIdle in level_Unload)
 #include "vk_command_buffer.h"  // CommandManager.FlushUploadsAndWait (drain async uploads)
 #include "vk_render_queue.h"    // g_RenderQueue (holds raw visual pointers across frames)
 #include "vk_pass_world.h"
+#include "vk_pass_lightcones.h"
 #include "vk_hom.h"           // nfs10: VK::Hom::Load / Unload      // DynamicVisuals() / HudVisuals()
 #include "vk_parallel.h"        // VK::ParallelChunks (r_vis_warm)
 #include "vk_rt_scene.h"        // VK::RTScene::OnLevelUnload (the RT bubble points into the cform)
 #include "vk_rt_dyn.h"          // VK::RTDyn::OnLevelUnload (per-frame skeleton BLAS over the pre-skin pool)
 #include "vk_ddgi.h"            // VK::DDGI::OnLevelUnload (the probe field described that world)
 #include "vk_gi_froxel.h"       // VK::GiFroxel::OnLevelUnload (its froxel copy described it too)
+#include "vk_pass_water.h"
 #include "vk_pass_gather.h"     // VK::GatherPass::OnLevelUnload (its history described it too)
 #include "vk_wrc.h"             // VK::WRC::OnLevelUnload (its cells describe the level that is going away)
 #include "vk_clk.h"              // VK::ClkToMs — one calibrated rdtsc->ms for every load counter
@@ -122,6 +125,270 @@ namespace VK { namespace TexLoadProf { void Dump(); } }   // read/repack/create/
 // ============================================================================
 // Level Loading
 // ============================================================================
+#include "vk_light.h"
+#include "vk_Particles.h"
+#include "vk_hd_decor.h"
+#include "vk_hd_mask.h"
+#include "vk_hd_lod.h"
+#include <set>
+extern int ps_r_hd_budget_mb;
+extern int ps_r_hd_screen_lod;
+#include "vk_instance_gpu.h"
+extern int ps_r_hd_instances;
+extern int ps_r_gpu_world;
+extern int ps_r_hd_quality, ps_r_hd_interiors, ps_r_hd_range_pct;
+extern int ps_r_hd_static;
+#include <map>
+
+#include <atomic>
+#include <thread>
+extern bool DecorSkyBlocked(const Fvector& from, const Fvector& to, bool serial);
+extern float TraceDecorSky(const Fvector& point, bool serial);
+namespace VK::HDDecor
+{
+static Scene levelScene;
+
+const Scene& LevelScene() { return levelScene; }
+
+static bool ReadLevelMesh(const char* name, Bytes& bytes)
+{
+    string_path file;
+    if (!FS.exist(file, fsgame::game_meshes, name, ".ogf")) return false;
+    IReader* reader = FS.r_open(file);
+    if (!reader) return false;
+    const auto size = reader->length();
+    if (size && size <= MaxMesh)
+    {
+        bytes.resize(size);
+        reader->r(bytes.data(), size);
+    }
+    FS.r_close(reader);
+    return !bytes.empty();
+}
+
+#include "vk_hd_resident.inl"
+static void LoadLevel()
+{
+    levelScene = {};
+    houseMemory={};
+    TextureStreamer::Instance().ResetHD();
+    if (!ps_r_hd_static || !ps_r_hd_quality) return;
+    string_path file;
+    // The preview manifest contains the original HD rows plus roadside props.
+    const bool preview = strstr(Core.Params, "-street_preview") && FS.exist(file, fsgame::level, "level.street.hddecor");
+    if (!preview && !FS.exist(file, fsgame::level, "level.hddecor")) return;
+    IReader* reader = FS.r_open(file);
+    if (!reader)
+    {
+        Msg("! [hddecor] cannot open level.hddecor");
+        return;
+    }
+    if (reader->length() <= MaxManifest)
+    {
+        const auto warn = [](std::size_t line, const char* reason)
+        {
+            Msg("! [hddecor] level.hddecor:%u: %s", (u32)line, reason);
+        };
+        const auto text = reader->length() ?
+            std::string_view(static_cast<const char*>(reader->pointer()), reader->length()) : std::string_view{};
+        levelScene = Load(text, ReadLevelMesh, warn);
+        // Filter before admission and donor selection. Disabled rows never suppress legacy decor.
+        for (auto& item : levelScene.instances)
+        {
+            const bool exterior = item.lodGroup == "exterior";
+            const bool fine = item.category == Category::Clutter;
+            const bool prop = item.category == Category::Props;
+            if ((!exterior && !ps_r_hd_interiors) || (fine && ps_r_hd_quality < 3) ||
+                (prop && ps_r_hd_quality < 2))
+                item.mode = Placement::Disabled;
+        }
+        Msg("[hddecor] quality=%d interiors=%d range=%d%%",ps_r_hd_quality,ps_r_hd_interiors,ps_r_hd_range_pct);
+        PlanResidency();
+    }
+    else Msg("! [hddecor] level.hddecor too large");
+    FS.r_close(reader);
+    size_t triangles = 0;
+    for (const auto& mesh : levelScene.meshes)
+        for (const auto& part : mesh.parts) triangles += part.indices.size()/3;
+    Msg("[hddecor] CPU: %u meshes, %u instances, %u unique triangles, %u rejected",
+        (u32)levelScene.meshes.size(), (u32)levelScene.instances.size(), (u32)triangles, (u32)levelScene.rejected);
+}
+#include "vk_hd_placement.inl"
+
+// Called only after the old draw was accepted and Duplicate ruled out
+// a replacement. Keep its raster path and attach the same local model
+// to the existing HD ray scene. The placement owns no GPU resources.
+static void RegisterArchitecture(size_t firstLegacy, const char* name, const Fvector& p, Vec3 angles)
+{
+    auto& models = levelScene.meshes;
+    size_t index = firstLegacy;
+    while (index < models.size() && models[index].path != name) ++index;
+    Mesh decoded;
+    if (index == models.size())
+    {
+        Bytes bytes;
+        if (!ReadLevelMesh(name, bytes) || !DecodeArchitecture(name, bytes, decoded)) return;
+    }
+    const auto& model = index == models.size() ? decoded : models[index];
+    RTPlacement obj{index, index, {p.x,p.y,p.z}, angles, {}};
+    for (const auto& part : model.parts)
+    {
+        const u32 key = WorldMaterialCache::ResolveHD({}, part.texture, part.surface.id, name) | Density(part);
+        auto* mat = WorldMaterialCache::GetOrCreate(part.texture.c_str(), nullptr, -1.f, false, nullptr, true, key, true);
+        if (!mat || mat == WorldMaterialCache::GetDefault() || !mat->tex) return;
+        obj.materials.push_back(mat);
+    }
+    if (index == models.size()) models.push_back(std::move(decoded));
+    placements.push_back(std::move(obj));
+    Msg("[HD RT] legacy architecture %s model=%u", name, u32(index));
+}
+}
+
+extern int ps_r_hd_lods, ps_r_hd_rt_instances;
+
+bool VK_BulbCenter(IRenderVisual* visual, Fvector& centre); // vk_SkeletonCustom.cpp
+
+// Optional visual dressing. These instances never enter ALife, physics or saves.
+namespace {
+struct DecorProp
+{
+    IRenderVisual* visual;
+    Fmatrix world;
+    float hemi = -1.f;
+    float hdRange = 0.f; // optional hd=<metres> for visual-only architecture
+    vkCParticleEffect* flame = nullptr;
+};
+xr_vector<DecorProp> decorProps;
+xr_vector<VK::vkLight*> decorLights;
+
+void LoadLevelDecor()
+{
+    string_path file;
+    if (!FS.exist(file, fsgame::level, "level.decor")) return;
+    IReader* reader = FS.r_open(file);
+    if (!reader) return;
+    const size_t firstLegacy = VK::HDDecor::LevelScene().meshes.size();
+    while (!reader->eof())
+    {
+        xr_string line;
+        reader->r_string(line);
+        char mesh[128];
+        Fvector p;
+        float yaw, height, range, r, g, b;
+        // Optional local pitch and roll after '@'. Preserve the original
+        // five-field placement and ten-field point light formats.
+        float pitch = 0.f, roll = 0.f;
+        const char* rotation = strchr(line.c_str(), '@');
+        const int count = sscanf(line.c_str(), "%127s %f %f %f %f %f %f %f %f %f",
+            mesh, &p.x, &p.y, &p.z, &yaw, &height, &range, &r, &g, &b);
+        if (count < 1 || mesh[0] == ';') continue;
+        string_path path;
+        if ((count != 5 && count != 10) ||
+            (rotation && sscanf(rotation + 1, "%f %f", &pitch, &roll) != 2) ||
+            !FS.exist(path, fsgame::game_meshes, mesh, ".ogf"))
+        {
+            Msg("![decor] Skipping invalid row: %s", line.c_str());
+            continue;
+        }
+        if (VK::HDDecor::Duplicate(mesh,p,pitch,yaw,roll))
+        {
+            Msg("! [hddecor] suppressing duplicate legacy %s",mesh);
+            continue;
+        }
+        auto* visual = RImplementation.model_Create(mesh, nullptr);
+        if (!visual) continue;
+        Fmatrix world;
+        world.rotateY(deg2rad(yaw));
+        if (rotation)
+        {
+            Fmatrix tilt;
+            world.mulB_43(tilt.rotateX(deg2rad(pitch)));
+            world.mulB_43(tilt.rotateZ(deg2rad(roll)));
+        }
+        world.c.set(p);
+        decorProps.push_back({visual, world});
+        // Lights have separate lifetime and must never outlive their fixture.
+        if (count == 5) {
+            if (const char* hd = strstr(line.c_str(), " hd=")) {
+                float metres = 0.f;
+                if (sscanf(hd, " hd=%f", &metres) == 1 && metres > 0.f && metres <= 80.f)
+                {
+                    decorProps.back().hdRange = metres;
+                    if (ps_r_hd_lods && ps_r_hd_rt_instances)
+                        VK::HDDecor::RegisterArchitecture(firstLegacy, mesh, p, {pitch, yaw, roll});
+                }
+            }
+        }
+        if (count == 10 && range > 0)
+        {
+            if (_stricmp(mesh, "physics\\light\\oil_lamp") == 0)
+            {
+                auto*& flame = decorProps.back().flame;
+                flame = vkCreateParticleEffect("decor\\oil_wick");
+                if (flame)
+                {
+                    Fmatrix wick = world;
+                    wick.c.y += 0.15f;
+                    flame->m_GpuNoRoute = true;
+                    flame->UpdateParent(wick, Fvector{0.f, 0.f, 0.f}, TRUE);
+                    flame->Play();
+                }
+            }
+            auto* light = xr_new<VK::vkLight>();
+            // The glass of the model is the source. The height in the row places
+            // fixtures that have none.
+            Fvector bulb;
+            if (VK_BulbCenter(visual, bulb)) world.transform_tiny(p, bulb);
+            else p.y += height;
+            light->set_position(p);
+            light->set_range(range);
+            light->set_color(r, g, b);
+            light->set_shadow(true);
+            light->set_active(true);
+            decorLights.push_back(light);
+        }
+    }
+    FS.r_close(reader);
+    Msg("[decor] Loaded %u props and %u lights", (u32)decorProps.size(), (u32)decorLights.size());
+}
+
+void UnloadLevelDecor()
+{
+    for (auto*& light : decorLights) xr_delete(light);
+    decorLights.clear();
+    for (auto& prop : decorProps)
+    {
+        xr_delete(prop.flame);
+        RImplementation.model_Delete(prop.visual, TRUE);
+    }
+    decorProps.clear();
+}
+} // namespace
+
+void CollectLevelDecor(const CFrustum& frustum, float (*skyVisibility)(const Fvector&))
+{
+    for (auto& prop : decorProps)
+    {
+        if (prop.hdRange > 0.f && !ps_r_hd_lods) continue;
+        const float range = prop.hdRange > 0.f ? prop.hdRange * (.01f * ps_r_hd_range_pct) : 80.f;
+        const auto& sphere = prop.visual->getVisData().sphere;
+        Fvector center;
+        prop.world.transform_tiny(center, sphere.P);
+        if (center.distance_to_sqr(Device.vCameraPosition) < range * range &&
+            frustum.testSphere_dirty(center, sphere.R))
+        {
+            // Fixed transforms and static level collision keep this valid until unload.
+            if (prop.hemi < 0.f) prop.hemi = skyVisibility(center);
+            VK::DynamicVisuals().push_back({static_cast<vkRender_Visual*>(prop.visual), prop.world, prop.hemi});
+            if (prop.flame)
+            {
+                prop.flame->OnFrame(Device.dwTimeDelta);
+                VK::DynamicVisuals().push_back({prop.flame, Fidentity});
+            }
+        }
+    }
+}
+
 void CRender::level_Load(IReader* fs)
 {
     R_ASSERT(0 != g_pGameLevel);
@@ -231,6 +498,18 @@ void CRender::level_Load(IReader* fs)
     }
 
 
+    VK::HDDecor::LoadLevel();
+    using namespace VK::HDDecor;
+    Reset();
+    if (ps_r_hd_lods)
+        for (const auto& inst : levelScene.instances)
+            if (inst.mode == Placement::Replace)
+            {
+                needDonors = true;
+                needVertexLit |= inst.mask.empty() && inst.target.VertexLit();
+            }
+    const bool street = strstr(Core.Params, "-street_preview") && FS.exist("$level$", "level.street.mesh");
+    if (street) needDonors=true;
     // ----- Geometry buffers + LOD sliding-window items ----------------------
     g_pGamePersistent->LoadTitle("");
     if (!VK::g_BufferPool)
@@ -268,6 +547,8 @@ void CRender::level_Load(IReader* fs)
         Msg("[load step]   visuals chunk open: %.0f ms (%.1f MB blob)", openMs, float(chunk->length()) / (1024.f * 1024.f));
 
         LoadVisuals(chunk);
+        if (street && VK::g_BufferPool) InstallStreet(*this);
+        if (ps_r_hd_lods && VK::g_BufferPool) Install(*this);
         // Timed on its own: the visuals chunk is a decompressed blob, and freeing
         // one of those has been the hidden tail of a phase before (see the texture
         // close). If this shows up, it moves off the loader thread too.
@@ -318,6 +599,8 @@ void CRender::level_Load(IReader* fs)
     // guarantees the pools' initial data is on the GPU before the copy.
     CommandManager.FlushUploadsAndWait();
     _steps.end("upload drain #1");
+    VK::Lights::BuildTubes();   // before CompactPools moves the slices it reads
+    _steps.end("Lights::BuildTubes");
     VK::WorldGPU::CompactPools();
     _steps.end("WorldGPU::CompactPools");
 
@@ -378,6 +661,8 @@ void CRender::level_Load(IReader* fs)
 
     VK::Hom::Load();   // nfs10: $level$/level.hom (R1/R4 occlusion map)
     VK::Wallmarks::Prewarm();   // the first bullet hole / blood / rain otherwise builds its pipelines mid-fight
+    LoadLevelDecor();
+    VK::DDGI::BuildLevelOpenings();
     b_loaded = TRUE;
     Msg("[Vulkan] level_Load() complete: %u visuals", (u32)Visuals.size());
 }
@@ -400,12 +685,19 @@ void CRender::level_Unload()
 
     // The RT bubble was cut out of THIS level's cform, which ObjectSpace is about
     // to drop, and a collect job may still be walking it on a worker.
+    // Wait for in-flight GPU work — VMA can't free buffers the GPU is reading.
+    if (VulkanHW.m_Device != VK_NULL_HANDLE)
+        VK_DeviceWaitIdleLocked();
+
     VK::RTDyn::OnLevelUnload();
     VK::RTScene::OnLevelUnload();
     // The probe field measured that world; on the next level every value in it
     // would be a confident lie, so wipe rather than let hysteresis fade it out.
     VK::DDGI::OnLevelUnload();
     // ...and so did the gather's history, which is reprojected every frame.
+    VK::Lights::ClearPanels();
+    VK::SynthCones::Clear();
+    VK::Water_OnLevelUnload();
     VK::GatherPass::OnLevelUnload();
     // ...and every cell of the world radiance cache, which unlike a probe answers
     // with FULL confidence: a stale one would be authoritative radiance for a wall
@@ -424,11 +716,13 @@ void CRender::level_Unload()
     VK::g_RenderQueue.ClearWater();
     VK::ClearAllVisualLists();   // every frame slot (this runs behind RT_WaitIdle)
 
-    // Wait for in-flight GPU work — VMA can't free buffers the GPU is reading.
-    if (VulkanHW.m_Device != VK_NULL_HANDLE)
-        VK_DeviceWaitIdleLocked();
-
     // Visuals
+    if (!VK::HDDecor::levelScene.instances.empty())
+        Msg("[hddecor] unloading %u instances", (u32)VK::HDDecor::levelScene.instances.size());
+    VK::HDDecor::levelScene = {};
+    VK::HDDecor::Reset();
+
+    UnloadLevelDecor();
     for (IRenderVisual* iv : Visuals)
     {
         if (!iv) continue;
@@ -528,8 +822,14 @@ static volatile u32 s_visWarmSink = 0;
 static bool s_leadDistrusted = false;
 
 static void StageFromStream(VK::CVulkanBuffer* dst, CStreamReader* fs, size_t bytes,
-                            const u8* lead, u64 leadSize)
+                            const u8* lead, u64 leadSize, VK::HDDecor::Bytes* mirror)
 {
+    CTimer copy;
+    if (mirror) {
+        copy.Start();
+        mirror->resize(bytes);
+        VK::HDDecor::mirrorMs += copy.GetElapsed_ms_total();
+    }
     size_t done = 0;
     while (done < bytes)
     {
@@ -539,6 +839,11 @@ static void StageFromStream(VK::CVulkanBuffer* dst, CStreamReader* fs, size_t by
         {
             xr_vector<u8> scratch(bytes - done);
             fs->r(scratch.data(), scratch.size());
+            if (mirror) {
+            copy.Start();
+            memcpy(mirror->data()+done, scratch.data(), scratch.size());
+            VK::HDDecor::mirrorMs += copy.GetElapsed_ms_total();
+        }
             dst->Upload(scratch.data(), scratch.size(), done);
             return;
         }
@@ -562,6 +867,11 @@ static void StageFromStream(VK::CVulkanBuffer* dst, CStreamReader* fs, size_t by
             }
         }
 
+        if (mirror) {
+            copy.Start();
+            memcpy(mirror->data()+done, src, n);
+            VK::HDDecor::mirrorMs += copy.GetElapsed_ms_total();
+        }
         dst->Upload(src, n, done);
         fs->advance((std::ptrdiff_t)n);
         done += n;
@@ -647,7 +957,9 @@ void CRender::LoadBuffers(CStreamReader* base_fs, BOOL _alternative)
             _VB[i]->Create(vCount * vSize, vbUsage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
             gpuMs += tPart.GetElapsed_ms_total();
             tPart.Start();
-            StageFromStream(_VB[i], fs, size_t(vCount) * vSize, lead, leadSize);
+            StageFromStream(_VB[i], fs, size_t(vCount) * vSize, lead, leadSize,
+                !_alternative && VK::HDDecor::needDonors && vSize == 32 &&
+                    (tcOffset == 24 || (tcOffset == 28 && VK::HDDecor::needVertexLit)) ? &VK::HDDecor::mirrors[_VB[i]] : nullptr);
             readMs += tPart.GetElapsed_ms_total();
             tPart.Start();
 
@@ -685,7 +997,8 @@ void CRender::LoadBuffers(CStreamReader* base_fs, BOOL _alternative)
             _IB[i]->Create(iSize, ibUsage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
             gpuMs += tPart.GetElapsed_ms_total();
             tPart.Start();
-            StageFromStream(_IB[i], fs, iSize, lead, leadSize);
+            StageFromStream(_IB[i], fs, iSize, lead, leadSize,
+                !_alternative && VK::HDDecor::needDonors ? &VK::HDDecor::mirrors[_IB[i]] : nullptr);
             readMs += tPart.GetElapsed_ms_total();
             tPart.Start();
 

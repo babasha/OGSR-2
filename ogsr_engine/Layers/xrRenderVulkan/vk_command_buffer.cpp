@@ -319,8 +319,8 @@ bool CVulkanCommandManager::Submit(VkCommandBuffer cmd, VkSemaphore waitSemaphor
     const bool waitUpload = (uploadSem != VK_NULL_HANDLE && uploadVal > 0);
     if (waitUpload) {
         waitSems[nWait]   = uploadSem;
-        waitStages[nWait] = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
-                          | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        // Device-address consumers include compute skinning and BLAS builds.
+        waitStages[nWait] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         waitVals[nWait]   = uploadVal;
         nWait++;
     }
@@ -862,7 +862,8 @@ VkDeviceSize CVulkanCommandManager::StageBytes(const void* data, VkDeviceSize si
     // in play (4/8/16) divides 64, so the copy-region offsets stay legal.
     VkDeviceSize off = (m_StagingHead + 63) & ~VkDeviceSize(63);
 
-    if (off + size > m_StagingSize) {       // rewind to base (0, already aligned)
+    const bool wrapped = off + size > m_StagingSize;
+    if (wrapped) {
         off = 0;
         ++VK::UploadProf::s_wraps;
     }
@@ -882,14 +883,14 @@ VkDeviceSize CVulkanCommandManager::StageBytes(const void* data, VkDeviceSize si
         // lastSeg beyond it). Keying on firstSeg alone missed those: measured 533
         // segment entries against only 105 submits, i.e. four out of five entries
         // took the GPU nothing new to chew on.
-        if (firstSeg != m_SegCur || lastSeg != m_SegCur) {
+        if (wrapped || firstSeg != m_SegCur || lastSeg != m_SegCur) {
             FlushUploads();
             ++VK::UploadProf::s_segSubmits;
         }
 
         if (lastSeg != firstSeg) { ++VK::UploadProf::s_bigStagings; VK::UploadProf::s_bigBytes += (u64)size; }
         for (u32 sg = firstSeg; sg <= lastSeg; ++sg) {
-            if (sg == m_SegCur) continue;            // already ours on this pass round the ring
+            if (!wrapped && sg == m_SegCur) continue;   // only a forward append owns fresh bytes
             ++VK::UploadProf::s_segEnters;
             const u64 v = m_SegValue[sg];
             if (v) {

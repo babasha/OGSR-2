@@ -464,8 +464,12 @@ CPHCall* add_call(const luabind::object& lua_object, LPCSTR condition, LPCSTR ac
 
 void remove_call(const luabind::object& lua_object, LPCSTR condition, LPCSTR action)
 {
-    CPHScriptObjectCondition c(lua_object, condition);
-    CPHScriptObjectAction a(lua_object, action);
+    const luabind::object test = lua_object[condition];
+    const luabind::object run = lua_object[action];
+    if (test.type() != LUA_TFUNCTION || run.type() != LUA_TFUNCTION)
+        return;
+    CPHScriptObjectConditionN c(lua_object, object_cast<luabind::functor<bool>>(test));
+    CPHScriptObjectActionN a(lua_object, object_cast<luabind::functor<void>>(run));
     Level().ph_commander_scripts().remove_call(&c, &a);
 }
 

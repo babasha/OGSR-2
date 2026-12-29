@@ -1,0 +1,62 @@
+[
+  {
+    "key": "masonry",
+    "tile": "Brick",
+    "source": "ston/ston_bricks10",
+    "donor": "crete/crete_walls16",
+    "origin": [
+      -175.58341,
+      -19.63272,
+      -136.01
+    ],
+    "normal": [
+      0,
+      0,
+      -1
+    ],
+    "right": [
+      1,
+      0,
+      0
+    ],
+    "size": [
+      0.96,
+      0.6
+    ],
+    "uv": [
+      0.49,
+      0.57
+    ],
+    "roughness": 0.84
+  },
+  {
+    "key": "timber",
+    "tile": "FloorPlanks",
+    "source": "wood/wood_plank7",
+    "donor": "wood/wood_plank7",
+    "origin": [
+      -171.5734,
+      -20.0127,
+      -137.3572
+    ],
+    "normal": [
+      0,
+      1,
+      0
+    ],
+    "right": [
+      1,
+      0,
+      0
+    ],
+    "size": [
+      0.71,
+      0.73
+    ],
+    "uv": [
+      0.46,
+      0.51
+    ],
+    "roughness": 0.67
+  }
+]

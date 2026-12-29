@@ -29,7 +29,7 @@ layout(push_constant) uniform Push {
     uint  frame;
     uint  refreshN;      // round-robin period (refresh slot when slot%N == frame%N); 0 = disabled
     uint  sunMoving;     // 1 = sun rotated this frame → enable round-robin refresh
-    uint  forceDirty;    // 1 = mark every needed page dirty (cache OFF baseline: render all visible)
+    uint  forceDirty;    // bit 0 = cache off, bit 1 = LOD transition
     vec4  inval[4];      // invalidation circles, LIGHT-space: xy = center, z = radius (m), z<=0 = unused;
                          // [0].w = L0 page width (m) → pw(L) = [0].w * 2^L. Fed by tree near/far
                          // transitions (r_vsm_tree_wind): pages a crossing tree overlaps re-render
@@ -58,16 +58,22 @@ void main()
 
     int slot = vsmToroidalSlot(level, absPage);
     pageTable[vp]  = uint(slot);
-    pageList[slot] = uvec4(uint(level), uint(wpage.x), uint(wpage.y), 0u);     // this frame's window coords for the render
+    // The same world tile can return after missing an entire sun update.
+    // Its depth must be refreshed before the first lookup in that case.
+    uint lastRequest = pageList[slot].w;
+    pageList[slot] = uvec4(uint(level), uint(wpage.x), uint(wpage.y), pc.frame);     // this frame's window coords for the render
 
     uvec2 tile  = uvec2(uint(absPage.x), uint(absPage.y));
     bool  wrong = (physTile[slot] != tile);   // slot holds a different tile → scrolled in (new/evicted)
     // shadow-HZB (r_vsm_hzb): the slot's cached depth is a valid occluder for THIS page iff it already
     // held this world tile (!wrong). Scrolled-in slots hold a different tile → their depth must NOT be
     // used to cull. (Written before physTile is updated below; the reduce reads it for dirty slots.)
-    priorValid[slot] = wrong ? 0u : 1u;
+    priorValid[slot] = (wrong || ((pc.forceDirty & 2u) != 0u && pc.frame - lastRequest > 1u)) ? 0u : 1u;
+    // Keep nearby slots in the same binning cell on one phase. Offset
+    // adjacent rows and levels so their dense centres are not due together.
+    uint phase = uint((absPage.x >> 2) + 3 * (absPage.y >> 2) + 5 * level);
     bool  refresh = (pc.sunMoving != 0u) && (pc.refreshN != 0u) &&
-                    ((uint(slot) % pc.refreshN) == (pc.frame % pc.refreshN));
+                    ((phase % pc.refreshN) == (pc.frame % pc.refreshN));
     // GAZE refresh (r_vsm_gaze): while the sun moves, pages the player is actually
     // looking at re-render on a cadence ∝ their on-screen footprint (pageHits from
     // the mark). A page filling >= [3].w samples refreshes EVERY frame (its shadow
@@ -77,7 +83,7 @@ void main()
     // perspective shrinks their footprint, and their coarse-level texels quantize
     // the motion anyway. Budget-capped by a second dirtyList tail counter
     // (index MAX+1; the wrong-tile counter owns MAX).
-    if (!refresh && pc.sunMoving != 0u && pc.inval[2].w > 0.0) {
+    if (!refresh && ((phase ^ pc.frame) & 1u) == 0u && pc.sunMoving != 0u && pc.inval[2].w > 0.0) {
         uint h = pageHits[vp];
         if (h > 0u) {
             float pF = ceil(max(pc.inval[3].w, 1.0) / float(h));
@@ -117,14 +123,17 @@ void main()
     // guarded < VSM_MAX_PHYS_S so they never touch it; zeroed in the frame-start fill,
     // read back for the throttle/dirty telemetry). NOT drawClear[2]/[3] — those are the
     // live clear draw's firstVertex/firstInstance. Counted even with the budget off (diag).
-    if (wrong && !inval && pc.forceDirty == 0u) {
+    if (wrong && !inval && (pc.forceDirty & 1u) == 0u) {
         uint budget = uint(pc.inval[1].w + 0.5);
         uint n = atomicAdd(dirtyList[uint(VSM_MAX_PHYS_S)], 1u);
         if (budget != 0u && n >= budget) { pageTable[vp] = VSM_UNMAPPED; return; }
     }
-    if (wrong || refresh || inval || pc.forceDirty != 0u) {
+    bool returning = (pc.forceDirty & 2u) != 0u && pc.frame - lastRequest > 1u;
+    if (wrong || returning || refresh || inval || (pc.forceDirty & 1u) != 0u) {
         physTile[slot]  = tile;
         slotDirty[slot] = 1u;
+        // 32x32 virtual pages -> 8x4 cells. Use the window coordinates, not toroidal slots.
+        atomicOr(slotDirty[VSM_MAX_PHYS_S + level], 1u << ((wpage.y >> 3) * 8 + (wpage.x >> 2)));
         uint d = atomicAdd(drawClear[1], 1u);     // instanceCount of the clear draw = dirty count
         if (d < uint(VSM_MAX_PHYS_S)) dirtyList[d] = uint(slot);
     }

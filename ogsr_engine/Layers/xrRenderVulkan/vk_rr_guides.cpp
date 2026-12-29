@@ -9,11 +9,10 @@
 #include "stdafx.h"
 #include "vk_rr_guides.h"
 #include "vk_dlss.h"
-#include "vk_fsr.h"
+#include "vk_pass_skinned.h"
+#include "vk_pipeline_cache.h"
 #include "vk_rt_scene.h"
 
-extern u32 ps_r_dlss;
-extern int ps_r_fsr;
 extern int ps_r_rt_reflections;
 extern int ps_r_rtao;
 extern int ps_r_ssao_debug;
@@ -52,6 +51,7 @@ namespace {
     VkExtent2D s_extent   = { 0, 0 };
     u32        s_gen      = 0;
     bool       s_ready    = false;
+    bool       s_preparing = false;
 
     void DestroyTarget(Target& t)
     {
@@ -85,10 +85,9 @@ bool Requested()
 {
     if (!ps_r_dlss_rr || !VK::Dlss::RayReconAvailable() || VK::Dlss::NeuralRenderEnabled())
         return false;
-    // FSR and RR both own the final reconstruction slot. Honour an explicit
-    // FSR selection when DLSS is off. Never call Fsr::Enabled() here: it
-    // queries Dlss::Upscaling() in turn.
-    if (!ps_r_dlss && ps_r_fsr && VK::Fsr::Available()) return false;
+    // RR is part of the DLSS choice: with FSR (3.1 or 1) or no upscaler the
+    // engine's own denoisers run instead.
+    if (!VK::Dlss::Selected()) return false;
     if (ps_r_dlss_rr == 1) return true;
     // r_gi 0 leaves the probe producers warm. Only the lighting consumers
     // count. Do not follow transient TLAS readiness or per-frame visibility.
@@ -102,6 +101,7 @@ bool Wanted()
 }
 
 bool Ready()  { return s_ready; }
+bool Preparing() { return s_preparing; }
 
 VkExtent2D Extent()     { return s_extent; }
 u32        Generation() { return s_gen; }
@@ -126,6 +126,17 @@ void Destroy()
 
 void EnsureSize(VkExtent2D extent)
 {
+    // The targets appear and go together with the pipelines that draw into them. Those take
+    // seconds to compile, so until they are built the frame keeps its attachments: leaving,
+    // the next upscaler already runs and the guides are only written; entering, plain DLSS runs.
+    const bool wanted = Wanted();
+    s_preparing = false;
+    if (wanted != s_ready) {
+        const bool world   = PipelineCache::PrepareGuides(wanted);
+        const bool skinned = VK::Skinned_PrepareGuides(wanted);
+        s_preparing = !world || !skinned;
+        if (s_preparing && wanted) return;
+    }
     // ⚠IDLE BEFORE ANY DESTROY. These are colour ATTACHMENTS of command buffers that
     // may still be in flight — r_dlss_rr is toggled from the console mid-frame-loop,
     // so freeing them on the spot is a use-after-free the GPU discovers, not the
@@ -134,7 +145,7 @@ void EnsureSize(VkExtent2D extent)
     // which is why the resize path below never hit this.)
     // RR off → the targets are pure cost. Release them so toggling the feature off
     // gives the VRAM back (RGBA16F + 2x RGBA8 at 1440p is ~45 MB).
-    if (!Wanted()) {
+    if (!wanted && !s_preparing) {
         if (s_ready) {
             VK_DeviceWaitIdleLocked();
             VK::Dlss::ReleaseIdleRR();
@@ -180,9 +191,13 @@ void BeginFrame(VkCommandBuffer cmd)
     const VkImage      imgs[3] = { s_nrm.img, s_dif.img, s_spc.img };
     VkImageSubresourceRange rr = FullColor();
 
-    // UNDEFINED source: every texel is overwritten by the clear, so the previous
-    // frame's contents are worth nothing and discarding them skips a decompress.
-    ImageBarriers(cmd, 3, imgs, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    // Discard the contents, but wait for prior uses of the shared guide images.
+    for (VkImage img : imgs)
+        ImageBarrier(cmd, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_MEMORY_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     vkCmdClearColorImage(cmd, s_nrm.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cNrm, 1, &rr);
     vkCmdClearColorImage(cmd, s_dif.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cAlb, 1, &rr);
     vkCmdClearColorImage(cmd, s_spc.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cAlb, 1, &rr);
@@ -201,7 +216,12 @@ void Attach(RenderingBuilder& rb)
 
 void PipelineTargets(GfxPipelineBuilder& pb, bool write)
 {
-    if (!s_ready) return;
+    PipelineTargets(pb, write, s_ready);
+}
+
+void PipelineTargets(GfxPipelineBuilder& pb, bool write, bool enabled)
+{
+    if (!enabled) return;
     const VkColorComponentFlags mask = write
         ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)

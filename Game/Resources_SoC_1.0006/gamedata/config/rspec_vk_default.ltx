@@ -6,6 +6,7 @@
 r_render_scale 1.
 r_aa_mode dlss_quality
 r_dlss_preset 11
+r_dlss_rr_preset 4
 r_dlss_sharp 0.3
 
 ; *** SHADOWS. Was sixteen lines here; it is one now, and the one also
@@ -18,6 +19,7 @@ r_dlss_sharp 0.3
 ; hand would leave that row reading "Custom" right after a fresh pick.
 r_shadows High
 r_sun_grass_dist 30.
+r_sun_rays 0
 
 r_ssao 1
 r2_ssao st_opt_medium
@@ -44,6 +46,7 @@ r_sky_sh 1
 ; windows" - the whole interior chain (skyvis, sky_field, field clamps) only
 ; exists at 3. The cache is the cheap rung: 0.46 of the chain's 9.3 ms (780M).
 r_gi 3
+r_sample_lamps 0
 r_gather_sh 0
 r_rtao 0
 
@@ -52,13 +55,8 @@ r_rtao 0
 ; forest it is the VSM caster set, the cull walk and the HZB, and it is not.
 rs_vis_distance 4.
 
-r_light_cones 1
-r_light_cone_density 1.2
-r_flashlight_glow 2.
 
 r_vol 0
-r_vol_intensity 3.
-r_vol_ms 3
 r_vol_ta 1
 r_vol_upsample 1
 r_vol_mist 0.
@@ -99,8 +97,18 @@ r_dither 1.
 r_txstream 1
 r_gpu_particles 0
 
-; Skeleton LOD windows. Background-built windows for every non-HUD skinned leaf
+; Skeleton LOD windows (class B, measured: sonnet-switch REPORT.md). Background-built windows for every non-HUD skinned leaf
 ; (bodies 50/25/12 % at 1x/2x/4x r_skin_lod_bg metres, weapons 5 windows from r_skin_lod_wpn metres). Read at model load.
 ; Switch uses 6 / 0.5 for a 540p frame; 15 / 1.25 is the same angular distance at ~1350p. 0 = the OGF's own sliding windows.
 r_skin_lod_bg 15.
 r_skin_lod_wpn 1.25
+
+; Exposure as in the RT preset (Egor, 21 Dec 2026). The linear colour pipeline halves
+; the metered exposure (kLinearExposureScale) and r_expo 2 cancels that; without the
+; pair the same light reached the screen 2-3 stops darker indoors than in RT (I14).
+; r_linear_color is latched per process and takes effect on the next start.
+r_linear_color 1
+r_expo 2
+; Let the eye adapt further under a roof, and count a roof at any height.
+r_expo_indoor_max 3
+r_expo_indoor_dist 30

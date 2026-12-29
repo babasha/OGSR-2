@@ -11,6 +11,7 @@
 #include "../../xr_3da/vis_common.h"
 #include "../../Include/xrRender/RenderVisual.h"
 #include "vk_buffer.h"
+#include <atomic>
 
 // Flag: skip vertex loading in base class (skinned meshes create their own VB)
 #ifndef VLOAD_NOVERTICES
@@ -179,13 +180,28 @@ namespace VK {
 // one leaf: a merged PCA pointed SIDEWAYS across the hood) — the vertices are
 // clustered into connected components first and each fan gets its own beam.
 // ============================================================================
+// Weld position duplicates at texture seams like the level's fluorescent tubes.
+inline u64 vkEmitterPositionKey(const Fvector& p)
+{
+    return (u64(u32(iFloor(p.x * 1000.f)) & 0x1fffff) << 42) |
+        (u64(u32(iFloor(p.y * 1000.f)) & 0x1fffff) << 21) | u64(u32(iFloor(p.z * 1000.f)) & 0x1fffff);
+}
+struct SkinEmitter {
+    Fvector center, intensity;
+    float radius;
+    bool flame;
+    Fvector face{0,0,0};
+};
 struct vkSynthBeam
 {
     Fvector apex{};                          // narrow end = the lamp (model space)
     Fvector dir{};                           // unit axis toward the wide end
     float   len   = 0.f;                     // beam length (m)
     float   tanH  = 0.f;                     // tan(half angle) at the wide end
-    float   apexR = 0.08f;                   // lamp-face radius (fan width at the narrow end)
+    Fvector aperture{};
+    float   exitDistance = 0.f; // optical surface along axis, independent of light origin
+    bool    selfLit = false;
+    float   apexR = 0.08f;                   // lamp-face radius; negative = its upper bound, no glass found
 };
 
 struct vkSynthBeams
@@ -201,8 +217,19 @@ struct vkSynthBeams
 // Vulkan Mesh Data - replaces IRender_Mesh from DX11
 // Contains VkBuffer handles instead of D3D buffers
 // ============================================================================
+// Per rigid leaf, never shared by texture name. Matches the sidecar and SkinPush.
+struct SkinSurface
+{
+    u32 kind, profile; // 0 ordinary, 1 prop, 2 weathered, 3 height mapped
+    float u, v;        // texture origin
+    float x, y, z;     // bind position -> material space
+    float scaleU, scaleV, offsetU, offsetV; // optional footprint projection
+};
+static_assert(sizeof(SkinSurface) == 44);
+
 struct VK_Render_Mesh
 {
+    SkinSurface surface{};
     // Vertex buffer
     VK::CVulkanBuffer*  p_rm_Vertices = nullptr;
     u32                 vBase = 0;      // First vertex offset
@@ -249,9 +276,16 @@ struct VK_Render_Mesh
 // vkRender_Visual - Base visual class for Vulkan renderer
 // Equivalent to dxRender_Visual from DX11 renderer
 // ============================================================================
+class vkRender_Visual;
+void LocateApertures(const xr_vector<vkRender_Visual*>& children);
+
 class vkRender_Visual : public IRenderVisual
 {
 public:
+    // Owned clones only. Shared level links have no instance parent.
+    const vkRender_Visual* lightParent = nullptr;
+    std::atomic<bool> lightsRetired{false};
+
     // Type from OGF header
     u32                 Type = 0;
 
@@ -280,22 +314,31 @@ public:
     // hud\reddotsight*): rendered with (SRC_ALPHA, ONE) blend, no lighting,
     // no depth write, excluded from depth prepass + shadow casting.
     bool                m_bEmissiveAdd = false;
+    bool                m_bSelfLit = false;      // level static with a self-lit shader
 
     // OGF shader "glass" (model/lamp panes): routed to the blended wallmark
     // pipeline variant in LoadTexture (see the GLASS note there).
     bool                m_bModelGlass = false;
 
+    // Scope and sight lenses drawn solid (OGF shader *lens*). Polished whatever the
+    // gloss map says, so the skinned pass does not ask the map.
+    bool                m_bLens = false;
+
     // OGF shader "lightplanes" (fake light-beam planes: headlights, searchlights,
     // weapon torches). R4 (CBlender_deffer_model, oBlend + aref<16 → forward
     // model_def_lq): LIT colour, srcalpha/invsrcalpha blend, alpha = tex.a·fog².
     bool                m_bLitBlend = false;
+    Fvector bulbCenter{};
+    float bulbArea = 0.f;
 
     // Cones synthesized from the lightplanes fan geometry (see vkSynthBeams) —
     // the fans are never drawn; these REAL volumetric beams replace them.
+    std::shared_ptr<const xr_vector<SkinEmitter>> emitters;
     vkSynthBeams        m_SynthBeams;
 
     // Debug name
     shared_str          dbg_name;
+    u8                  m_nameTraits = 0;   // VK::NameTraits::Model bits of dbg_name
 
     // Debug ID (used by FHierrarhyVisual shared code)
     u32                 dbg_id = 0;
@@ -355,7 +398,7 @@ public:
     virtual void Spawn() {}
 
     // Called when instance is returned to pool
-    virtual void Depart() {}
+    virtual void Depart();
 
     // Set debug ID (used by shared FHierrarhyVisual)
     virtual void setID(u32 id) { dbg_id = id; }
@@ -382,6 +425,9 @@ public:
     VK_Render_Mesh      m_mesh;
 
 public:
+    struct EmitterVertex { Fvector P; float u, v; u32 matrix = 0; };
+    void MeasureEmission(const xr_vector<EmitterVertex>& vertices, const xr_vector<u16>& indices);
+
     vkFVisual();
     virtual ~vkFVisual();
 
@@ -478,6 +524,7 @@ public:
 class vkFTreeVisual_PM : public vkFTreeVisual
 {
 public:
+    bool hdWindows = false; // HDT1 inline SWI: stock, close, middle, distant
     u32  sw_count   = 0;
     u32* sw_offsets = nullptr;  // index offset into IB span per LOD
     u32* sw_counts  = nullptr;  // index count (num_tris * 3) per LOD
@@ -579,6 +626,7 @@ public:
 
     u16          RenderMode = RM_SINGLE;
     u16          BonesUsed  = 0;
+    u64          boneMask[2] = { ~0ull, ~0ull };   // the bones its vertices hang on; all ones = not known
     CKinematics* Parent     = nullptr;
     u16          child_idx  = 0;
     union { u32 RMS_boneid; u32 RMS_bonecount; };   // RM_SINGLE: bone id | skinning: max bone id+1
@@ -624,6 +672,7 @@ public:
 
     u16          RenderMode = RM_SINGLE;
     u16          BonesUsed  = 0;
+    u64          boneMask[2] = { ~0ull, ~0ull };   // the bones its vertices hang on; all ones = not known
     CKinematics* Parent     = nullptr;
     u16          child_idx  = 0;
     union { u32 RMS_boneid; u32 RMS_bonecount; };

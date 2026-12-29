@@ -52,6 +52,8 @@ void main()
     Meta m = metas[l];
     vec3  c = m.sphere.xyz;
     float r = m.sphere.w;
+    if ((m.flags & 4u)!=0u && ((m.flags>>3u)&1023u)!=0u &&
+        distance(c,pc.cameraPos.xyz)>float((m.flags>>3u)&1023u)+r) return;
 
     // ---- Frustum cull (6 planes vs sphere; same test as world_cull.comp) ----
     for (int i = 0; i < 6; ++i)

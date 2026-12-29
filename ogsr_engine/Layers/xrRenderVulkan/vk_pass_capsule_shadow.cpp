@@ -122,12 +122,17 @@ namespace {
 struct CapSlot { xr_vector<Cap> caps; Fvector toSun{}; float overall = 0.f; u32 tag = u32(-1); };
 static RT::PerSlot<CapSlot> s_capSlots;
 
+bool CapsuleShadows_Enabled()
+{
+    return ps_r_shadow_lite && ps_r_capsule_shadow > 0.001f;
+}
+
 void CapsuleShadows_Extract()
 {
     s_capSlots.cur().tag = u32(-1);
     Skinned_UploadBones();   // idempotent per frame: the character bounds below come from it
     if (!RImplementation.b_loaded) { s_track.clear(); return; }
-    if (!ps_r_shadow_lite || ps_r_capsule_shadow <= 0.001f) return;
+    if (!CapsuleShadows_Enabled()) return;
     if (DynamicVisuals().empty() || !g_pGamePersistent || !g_pGameLevel) return;
 
     // The sun: needs to be up, and to carry a real share of the light (overcast / dusk = no shadow to draw).

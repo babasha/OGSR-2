@@ -47,7 +47,7 @@ namespace VK { namespace WaterRipple {
 namespace {
 
 constexpr u32 kTexels    = 512;                 // 512² — 12.5 cm/texel over a 64 m tile
-constexpr u32 kMaxSplats = 64;                  // per frame; excess is dropped
+constexpr u32 kMaxSplats = 64;                  // per step; excess is dropped
 constexpr VkFormat kFmt  = VK_FORMAT_R16G16_SFLOAT;
 // Pool mask: the water SURFACE HEIGHT per texel, R32F. Half floats would quantize
 // to ~12 cm at the world heights this game uses, and the mask is compared against
@@ -184,7 +184,14 @@ bool  s_haveOrigin = false;
 s32   s_shiftX = 0, s_shiftZ = 0;
 u32   s_tileFrame = 0xFFFFFFFFu;   // frame the anchor was last advanced on
 
+std::mutex s_pendingMx;
 xr_vector<Splat4> s_pending;
+
+void ClearPending()
+{
+    std::lock_guard<std::mutex> lock(s_pendingMx);
+    s_pending.clear();
+}
 
 // ---- audit (r_wtr_audit) --------------------------------------------------
 // Staging copies of the mask and the field, read back a few frames later so the
@@ -655,31 +662,28 @@ void LidScroll(s32 dx, s32 dz)
     if (!dx && !dz) return;
     if (_abs(dx) >= s32(kTexels) || _abs(dz) >= s32(kTexels)) { LidReset(); return; }
 
-    static xr_vector<float> tmpL, tmpDep;
-    static xr_vector<u8>    tmpD;
-    tmpL.assign(size_t(kTexels) * kTexels, kNoLid);
-    tmpDep.assign(size_t(kTexels) * kTexels, kDepthMax);
-    tmpD.assign(size_t(kTexels) * kTexels, 0);
-
-    // new[c] = old[c + shift] — the very convention the field uses, so the grid
-    // and the heightfield stay in step through the scroll.
-    const s32 x0 = _max(0, -dx);
-    const s32 x1 = _min(s32(kTexels), s32(kTexels) - dx);
-    if (x0 < x1) {
-        for (s32 z = 0; z < s32(kTexels); ++z) {
+    // new[c] = old[c + shift]. Visit rows in the direction that keeps
+    // the next source intact. Only the exposed strip needs a fill.
+    const s32 n = s32(kTexels);
+    const s32 x0 = _max(0, -dx), x1 = _min(n, n - dx);
+    auto scroll = [&](auto& grid, auto empty) {
+        for (s32 row = 0; row < n; ++row) {
+            const s32 z = dz < 0 ? n - 1 - row : row;
             const s32 oz = z + dz;
-            if (oz < 0 || oz >= s32(kTexels)) continue;
-            const size_t di = size_t(z)  * kTexels + size_t(x0);
-            const size_t si = size_t(oz) * kTexels + size_t(x0 + dx);
-            const size_t n  = size_t(x1 - x0);
-            std::memcpy(&tmpL[di],   &s_lidCpu[si],   sizeof(float) * n);
-            std::memcpy(&tmpDep[di], &s_depthCpu[si], sizeof(float) * n);
-            std::memcpy(&tmpD[di],   &s_lidDone[si],  sizeof(u8)    * n);
+            auto* dst = grid.data() + size_t(z) * kTexels;
+            if (oz < 0 || oz >= n) {
+                std::fill_n(dst, n, empty);
+                continue;
+            }
+            const auto* src = grid.data() + size_t(oz) * kTexels + (x0 + dx);
+            std::memmove(dst + x0, src, size_t(x1 - x0) * sizeof(*dst));
+            std::fill(dst, dst + x0, empty);
+            std::fill(dst + x1, dst + n, empty);
         }
-    }
-    s_lidCpu.swap(tmpL);
-    s_depthCpu.swap(tmpDep);
-    s_lidDone.swap(tmpD);
+    };
+    scroll(s_lidCpu, kNoLid);
+    scroll(s_depthCpu, kDepthMax);
+    scroll(s_lidDone, u8(0));
     s_lidDirty = true;
 }
 
@@ -964,6 +968,9 @@ void FetchTick(VkCommandBuffer cmd)
                    && ps_r_wtr_fetch_local != 0;
     fp.enable = live ? 1 : 0;
 
+    // The mask just sampled last frame's fetch in its fragment shader.
+    MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0);
     const u32 groups = (kFetchTexels + 7) / 8;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_fetchPipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_fetchLayout, 0, 1, &s_fetchSet, 0, nullptr);
@@ -988,9 +995,9 @@ void LidExtract()
 
 void Splat(float worldX, float worldZ, float radius, float strength, float srcY)
 {
+    std::lock_guard<std::mutex> lock(s_pendingMx);
     if (s_pending.size() >= kMaxSplats) return;
     s_pending.push_back({ worldX, worldZ, radius, strength, srcY, 0.f, 0.f, 0.f });
-    ++s_splatsSeen;
 }
 
 void RequestAudit() { s_auWant = true; }
@@ -1069,7 +1076,10 @@ void EnsureFetchInitialized(VkCommandBuffer cmd)
     VkImageSubresourceRange rng{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     ImageBarrier(cmd, s_fetch, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdClearColorImage(cmd, s_fetch, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zeroF, 1, &rng);
-    ImageBarrier(cmd, s_fetch, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    ImageBarrier(cmd, s_fetch, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     s_fetchReady = true;
 }
 u32         FetchTexels()  { return kFetchTexels; }
@@ -1080,8 +1090,8 @@ void SetMaskValid(bool v)  { s_maskValid = v; }
 
 void Dispatch(VkCommandBuffer cmd)
 {
-    if (!ps_r_wtr_sim || cmd == VK_NULL_HANDLE) { s_pending.clear(); return; }
-    if (!Init())                                { s_pending.clear(); return; }
+    if (!ps_r_wtr_sim || cmd == VK_NULL_HANDLE) { ClearPending(); return; }
+    if (!Init())                                { ClearPending(); return; }
 
     PrepareTile();                       // no-op if Pass_Water already did it
     const float mpt = MetresPerTexel();
@@ -1120,11 +1130,8 @@ void Dispatch(VkCommandBuffer cmd)
             vkCmdClearColorImage(cmd, s_wet[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dry, 1, &rng);
             ImageBarrier(cmd, s_wet[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
         }
-        // The live-surface map has ONE author (the mask pass), which does not run
-        // with pools off — so without this the step would hold a descriptor on an
-        // UNDEFINED image. Cleared from UNDEFINED, which is legal whether or not
-        // the mask pass has already written it this frame.
-        if (s_surf != VK_NULL_HANDLE) {
+        // Seed the fallback only if the mask pass has not supplied real heights.
+        if (s_surf != VK_NULL_HANDLE && !s_surfValid) {
             VkClearColorValue none{};
             none.float32[0] = kDry; none.float32[1] = kDry; none.float32[2] = kDry;
             ImageBarrier(cmd, s_surf, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1136,13 +1143,7 @@ void Dispatch(VkCommandBuffer cmd)
         // behaviour. So a frame before the measuring pass has ever run, or a
         // build where its .spv is missing, draws exactly what it drew before
         // instead of sampling an undefined image.
-        if (s_fetch != VK_NULL_HANDLE) {
-            VkClearColorValue zeroF{};
-            ImageBarrier(cmd, s_fetch, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            vkCmdClearColorImage(cmd, s_fetch, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zeroF, 1, &rng);
-            ImageBarrier(cmd, s_fetch, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-            s_fetchReady = true;   // only NOW may a draw declare this image GENERAL
-        }
+        EnsureFetchInitialized(cmd);
     }
 
     // The lid: which of this water is under a floor and therefore carries no
@@ -1154,13 +1155,24 @@ void Dispatch(VkCommandBuffer cmd)
     // water is drawn on frames that owe no sim step.
     FetchTick(cmd);
 
-    // Upload this frame's splats.
-    const u32 n = std::min<u32>((u32)s_pending.size(), kMaxSplats);
-    if (void* dst = s_splatBuf.Map()) {
-        if (n) std::memcpy(dst, s_pending.data(), sizeof(Splat4) * n);
-        s_splatBuf.Unmap();
+    // Keep impulses until a step can consume them.
+    const u32 steps = s_steps;
+    if (!steps) return;
+
+    u32 n = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_pendingMx);
+        if (!s_pending.empty()) {
+            if (void* dst = s_splatBuf.Map()) {
+                n = (u32)s_pending.size();
+                std::memcpy(dst, s_pending.data(), sizeof(Splat4) * n);
+                s_splatBuf.Flush();
+                s_splatBuf.Unmap();
+                s_pending.clear();
+                s_splatsSeen += n;
+            }
+        }
     }
-    s_pending.clear();
 
     RipplePush pc{};
     pc.shift[0] = shiftX; pc.shift[1] = shiftZ;
@@ -1206,12 +1218,6 @@ void Dispatch(VkCommandBuffer cmd)
     // waves. r_wtr_disp at 0 means the surface is not displaced at all.
     pc.wetSimH  = std::max(ps_r_wtr_sim_height, 0.f) * std::max(ps_r_wtr_disp, 0.f);
 
-    // How many fixed steps this frame earned — decided in PrepareTile, together
-    // with the anchor, because the two cannot be allowed to disagree: a step is
-    // what carries the scroll, so a frame with no step must not have moved the
-    // tile. Reading it here instead of recomputing it is the point.
-    const u32 steps = s_steps;
-    if (steps == 0) { s_pending.clear(); return; }   // nothing to do this frame
 
     // Ping-pong: descriptor set `d` reads image[d^1] and writes image[d], so
     // each step just flips which set is bound. Only the FIRST step carries the
@@ -1319,25 +1325,25 @@ void Destroy()
     if (s_pipe)      { vkDestroyPipeline(VulkanHW.m_Device, s_pipe, nullptr); s_pipe = VK_NULL_HANDLE; }
     if (s_layout)    { vkDestroyPipelineLayout(VulkanHW.m_Device, s_layout, nullptr); s_layout = VK_NULL_HANDLE; }
     if (s_maskView)  { vkDestroyImageView(VulkanHW.m_Device, s_maskView, nullptr); s_maskView = VK_NULL_HANDLE; }
-    if (s_mask)      { vmaDestroyImage(VulkanHW.m_Allocator, s_mask, s_maskAlloc); s_mask = VK_NULL_HANDLE; }
+    if (s_mask)      { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_mask, s_maskAlloc); s_mask = VK_NULL_HANDLE; }
     // The lid was never released here — it is a full 512² R32F image, and it was
     // outliving the device alongside the audit staging.
     if (s_lidView)   { vkDestroyImageView(VulkanHW.m_Device, s_lidView, nullptr); s_lidView = VK_NULL_HANDLE; }
-    if (s_lid)       { vmaDestroyImage(VulkanHW.m_Allocator, s_lid, s_lidAlloc); s_lid = VK_NULL_HANDLE; s_lidAlloc = nullptr; }
+    if (s_lid)       { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_lid, s_lidAlloc); s_lid = VK_NULL_HANDLE; s_lidAlloc = nullptr; }
     if (s_depthView) { vkDestroyImageView(VulkanHW.m_Device, s_depthView, nullptr); s_depthView = VK_NULL_HANDLE; }
-    if (s_depth)     { vmaDestroyImage(VulkanHW.m_Allocator, s_depth, s_depthAlloc); s_depth = VK_NULL_HANDLE; s_depthAlloc = nullptr; }
+    if (s_depth)     { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_depth, s_depthAlloc); s_depth = VK_NULL_HANDLE; s_depthAlloc = nullptr; }
     for (u32 i = 0; i < 2; ++i) {
         if (s_wetView[i]) { vkDestroyImageView(VulkanHW.m_Device, s_wetView[i], nullptr); s_wetView[i] = VK_NULL_HANDLE; }
-        if (s_wet[i])     { vmaDestroyImage(VulkanHW.m_Allocator, s_wet[i], s_wetAlloc[i]); s_wet[i] = VK_NULL_HANDLE; s_wetAlloc[i] = nullptr; }
+        if (s_wet[i])     { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_wet[i], s_wetAlloc[i]); s_wet[i] = VK_NULL_HANDLE; s_wetAlloc[i] = nullptr; }
     }
     if (s_surfView) { vkDestroyImageView(VulkanHW.m_Device, s_surfView, nullptr); s_surfView = VK_NULL_HANDLE; }
-    if (s_surf)     { vmaDestroyImage(VulkanHW.m_Allocator, s_surf, s_surfAlloc); s_surf = VK_NULL_HANDLE; s_surfAlloc = nullptr; }
+    if (s_surf)     { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_surf, s_surfAlloc); s_surf = VK_NULL_HANDLE; s_surfAlloc = nullptr; }
     if (s_fetchPipe)      { vkDestroyPipeline(VulkanHW.m_Device, s_fetchPipe, nullptr); s_fetchPipe = VK_NULL_HANDLE; }
     if (s_fetchLayout)    { vkDestroyPipelineLayout(VulkanHW.m_Device, s_fetchLayout, nullptr); s_fetchLayout = VK_NULL_HANDLE; }
     if (s_fetchPool)      { vkDestroyDescriptorPool(VulkanHW.m_Device, s_fetchPool, nullptr); s_fetchPool = VK_NULL_HANDLE; }
     if (s_fetchSetLayout) { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_fetchSetLayout, nullptr); s_fetchSetLayout = VK_NULL_HANDLE; }
     if (s_fetchView) { vkDestroyImageView(VulkanHW.m_Device, s_fetchView, nullptr); s_fetchView = VK_NULL_HANDLE; }
-    if (s_fetch)     { vmaDestroyImage(VulkanHW.m_Allocator, s_fetch, s_fetchAlloc); s_fetch = VK_NULL_HANDLE; s_fetchAlloc = nullptr; }
+    if (s_fetch)     { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_fetch, s_fetchAlloc); s_fetch = VK_NULL_HANDLE; s_fetchAlloc = nullptr; }
     s_fetchSet = VK_NULL_HANDLE;
     s_maskValid = false;
     if (s_pool)      { vkDestroyDescriptorPool(VulkanHW.m_Device, s_pool, nullptr); s_pool = VK_NULL_HANDLE; }
@@ -1347,14 +1353,14 @@ void Destroy()
     s_splatBuf.Destroy();
     for (u32 i = 0; i < 2; ++i) {
         if (s_view[i]) { vkDestroyImageView(VulkanHW.m_Device, s_view[i], nullptr); s_view[i] = VK_NULL_HANDLE; }
-        if (s_img[i])  { vmaDestroyImage(VulkanHW.m_Allocator, s_img[i], s_alloc[i]); s_img[i] = VK_NULL_HANDLE; s_alloc[i] = VK_NULL_HANDLE; }
+        if (s_img[i])  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_img[i], s_alloc[i]); s_img[i] = VK_NULL_HANDLE; s_alloc[i] = VK_NULL_HANDLE; }
     }
     s_auMask.Destroy(); s_auField.Destroy(); s_auLid.Destroy(); s_auWet.Destroy(); s_auSurf.Destroy();
     s_lidRb.Destroy();
     for (u32 i = 0; i < kLidRings; ++i) s_lidUp[i].Destroy();
     s_lidCpu.clear(); s_depthCpu.clear(); s_lidDone.clear();
     s_lidLevel = nullptr; s_lidUpFirst = true; s_lidDirty = false; s_lidRbState = 0; s_lidConsumePending = false;
-    s_pending.clear();
+    ClearPending();
     s_inited = s_failed = false; s_first = true; s_fetchReady = false; s_haveOrigin = false; s_cur = 0;
     s_accum = 0.f; s_steps = 0; s_tileFrame = 0xFFFFFFFFu; s_shiftX = s_shiftZ = 0;
 }

@@ -39,13 +39,14 @@
 //
 //  THE SHAPE OF A FRAME
 //  --------------------
-//    Update() at the top of the frame:  evict a slice -> shade the cells asked
-//    for LAST frame -> reset the queue.
+//    Update() evicts a slice, snapshots pending requests, shades them using
+//    the previous radiance and publishes the batch. Secondary rays seed the
+//    next queue before probe and gather rays append to it.
 //    Then, during the frame, every consumer's ray both READS a cell and marks it
 //    wanted (shaders/wrc_common.glsl, one call: wrcQuery).
 //
 //  ⚠ SO THE CACHE IS ALWAYS ONE STEP BEHIND, BY DESIGN. A cell asked for now is
-//  shaded at the top of the next frame and read from the one after. Nothing ever
+//  shaded at the top of the next frame and visible after publication. Nothing ever
 //  waits on it: an unshaded cell answers "no confidence" and its caller uses the
 //  probe field exactly as before. The worst case of this whole module is the
 //  behaviour that preceded it.
@@ -64,6 +65,9 @@ namespace VK { namespace WRC {
 // than re-derived here: a second derivation of "the sun the probes integrate"
 // would be a second place for it to be wrong.
 struct ShadeInputs {
+    // Same directional light and sky used for this frame's probe trace.
+    Fvector sunDir{}, sunRGB{}, skyRGB{};
+    bool levelGuiding = false;
     VkAccelerationStructureKHR tlas       = VK_NULL_HANDLE;
     VkBuffer        verts      = VK_NULL_HANDLE;   // the RT soup, current slot
     VkBuffer        mats       = VK_NULL_HANDLE;
@@ -80,7 +84,9 @@ struct ShadeInputs {
 };
 
 // Idempotent. A failure leaves the cache off and is never fatal to the frame.
+// False while the pipelines are still being built in the background.
 bool Init();
+bool Building();
 void Destroy();
 
 // r_wrc is up (or its debug view is). This is the ONE definition the other gates
@@ -109,6 +115,7 @@ void OnLevelUnload();
 // that reason, and the constants block's weight (0) is what turns the query off.
 // Any of them may be VK_NULL_HANDLE before the first Update; a caller that gets
 // one must treat it as "not this frame" rather than binding null.
+float LightingResponse();    // current frame, normalized for gather history
 VkBuffer ConstsBuffer();     // current frame slot; call after Update
 VkBuffer CellsBuffer();
 VkBuffer ListBuffer();

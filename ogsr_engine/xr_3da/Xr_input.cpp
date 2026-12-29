@@ -34,6 +34,8 @@ static HWND input_coop_hwnd()
     return Device.m_hWnd;
 }
 
+extern bool BackgroundRun(); // device.cpp, XROS_BACKGROUND
+
 CInput::CInput(bool bExclusive, int deviceForInit)
 {
     is_exclusive_mode = bExclusive;
@@ -134,6 +136,8 @@ void CInput::SetAllAcquire(BOOL bAcquire) const
 
 void CInput::exclusive_mode(const bool exclusive)
 {
+    if (BackgroundRun())
+        return;
     is_exclusive_mode = exclusive;
 
     pKeyboard->Unacquire();
@@ -164,9 +168,9 @@ void CInput::KeyUpdate()
         if (hr != S_OK)
             return;
         hr = pKeyboard->GetDeviceData(sizeof(DIDEVICEOBJECTDATA), &od[0], &dwElements, 0);
-        if (hr != S_OK)
-            return;
     }
+    if (FAILED(hr))
+        return;
     u32 i = 0;
     for (i = 0; i < dwElements; i++)
     {
@@ -218,6 +222,8 @@ bool CInput::get_dik_name(int dik, LPSTR dest_str, int dest_sz) const
 
 BOOL CInput::iGetAsyncKeyState(int dik, bool hold) const
 {
+    if (BackgroundRun())
+        return FALSE; // the keys below are read system-wide: the user's own typing
     // KRodin: да-да, я знаю, что этот код ужасен.
     switch (dik)
     {
@@ -228,7 +234,7 @@ BOOL CInput::iGetAsyncKeyState(int dik, bool hold) const
     case DIK_RCONTROL: return GetAsyncKeyState(VK_RCONTROL) & 0x8000;
     case DIK_DELETE: return GetAsyncKeyState(VK_DELETE) & 0x8000;
     default: {
-        if (dik < COUNT_KB_BUTTONS)
+        if (dik >= 0 && dik < COUNT_KB_BUTTONS)
         {
             return KBState[dik];
         }
@@ -247,7 +253,7 @@ BOOL CInput::iGetAsyncKeyState(int dik, bool hold) const
 BOOL CInput::iGetAsyncBtnState(int btn, bool hold) const
 {
     if (mouseState[btn] && hold)
-        return Device.dwTimeGlobal - mouseTime[btn] >= MOUSE_HOLD_TIME;
+        return Device.TimerAsync_MMT() - mouseTime[btn] >= MOUSE_HOLD_TIME;
     return mouseState[btn];
 }
 
@@ -274,20 +280,21 @@ void CInput::MouseUpdate()
         if (hr != S_OK)
             return;
         hr = pMouse->GetDeviceData(sizeof(DIDEVICEOBJECTDATA), &od[0], &dwElements, 0);
-        if (hr != S_OK)
-            return;
-    };
+    }
+    if (FAILED(hr))
+        return;
     BOOL mouse_prev[COUNT_MOUSE_BUTTONS];
 
     for (int i = 0; i < COUNT_MOUSE_BUTTONS; i++)
         mouse_prev[i] = mouseState[i];
 
+    const u32 now = Device.TimerAsync_MMT();
     auto processMouseButton = [&](int i, bool state) {
         if (state)
         {
+            if (!mouseState[i])
+                mouseTime[i] = now;
             mouseState[i] = TRUE;
-            if (mouseTime[i] == 0)
-                mouseTime[i] = dwCurTime;
             cbStack.back()->IR_OnMousePress(i);
         }
         else
@@ -369,10 +376,8 @@ void CInput::MouseUpdate()
     }
     //-Giperion
 
-    const u32 dwCurTime = Device.dwTimeGlobal;
-
     auto isButtonOnHold = [&](int i) {
-        if (mouseState[i] && mouse_prev[i] && dwCurTime - mouseTime[i] >= MOUSE_HOLD_TIME)
+        if (mouseState[i] && mouse_prev[i] && now - mouseTime[i] >= MOUSE_HOLD_TIME)
             cbStack.back()->IR_OnMouseHold(i);
     };
 
@@ -390,9 +395,9 @@ void CInput::MouseUpdate()
     }
     else
     {
-        if (timeStamp[1] && ((dwCurTime - timeStamp[1]) >= mouse_property.mouse_dt))
+        if (timeStamp[1] && ((now - timeStamp[1]) >= mouse_property.mouse_dt))
             cbStack.back()->IR_OnMouseStop(DIMOFS_Y, timeStamp[1] = 0);
-        if (timeStamp[0] && ((dwCurTime - timeStamp[0]) >= mouse_property.mouse_dt))
+        if (timeStamp[0] && ((now - timeStamp[0]) >= mouse_property.mouse_dt))
             cbStack.back()->IR_OnMouseStop(DIMOFS_X, timeStamp[0] = 0);
     }
 
@@ -565,6 +570,8 @@ void CInput::clip_cursor(bool clip)
     // which needs it for its menus, panels and the viewport gizmos.
     {
         extern bool g_ed_embedded;
+        if (BackgroundRun())
+            return;
         if (g_ed_embedded)
             clip = false;
     }

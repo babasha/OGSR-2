@@ -242,7 +242,7 @@ void CVulkanTexture::Create(u32 width, u32 height, VkFormat format, u32 mipLevel
 
 // Создание текстуры из данных
 void CVulkanTexture::CreateFromData(const void* data, u32 width, u32 height, VkFormat format,
-                                    VkDeviceSize dataSize)
+                                    VkDeviceSize dataSize, u32 mipLevels)
 {
     if (!data) {
         Msg("![Vulkan] CreateFromData: data is null");
@@ -261,7 +261,7 @@ void CVulkanTexture::CreateFromData(const void* data, u32 width, u32 height, VkF
     }
 
     // Создаём текстуру
-    Create(width, height, format, 1);
+    Create(width, height, format, mipLevels);
     if (m_Image == VK_NULL_HANDLE) {
         return;
     }
@@ -362,6 +362,13 @@ void CVulkanTexture::TransitionLayout(VkCommandBuffer cmd, VkImageLayout oldLayo
         barrier.srcAccessMask = 0;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         sourceStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        destinationStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    }
+    else if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        // A previous UI draw may still sample the video image on this queue.
+        barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        sourceStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         destinationStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
     else if (oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -1045,7 +1052,7 @@ std::unordered_set<std::string>             s_produced;     // every key ever pa
 
 u64                                         s_parked = 0;   // bytes currently held
 u64                                         s_budget = 0;
-bool                                        s_running = false;
+std::atomic<bool>                           s_running{false};
 
 xr_vector<shared_str>  s_names;
 xr_vector<TexJob>      s_direct;
@@ -1281,8 +1288,10 @@ bool DoJob(const TexJob& job)
         if (cap) {
             std::unique_lock<std::mutex> lk(s_matMx);
             s_matCv.wait(lk, [cap] { return !s_running || s_matBusy < cap; });
+            if (!s_running) return false;
             ++s_matBusy;
         }
+        if (!cap && !s_running) return false;
         s_load(job);
         if (cap) {
             { std::lock_guard<std::mutex> lk(s_matMx); --s_matBusy; }
@@ -1460,14 +1469,20 @@ void Stop()
 {
     CTimer _tJoin; _tJoin.Start();
     JoinTeardown();   // a previous level's, if any — never two in flight
-    CloseDrain();   // deferred closes belong to THIS level, not the next one
-    if (!s_running && s_pool.empty()) return;
+    if (!s_running && s_pool.empty()) {
+        CloseDrain();
+        return;
+    }
     {
-        std::lock_guard<std::mutex> lk(s_mx);
+        // Stop changes both wait predicates. Hold both locks to avoid lost wakeups.
+        std::lock_guard<std::mutex> park(s_mx);
+        std::lock_guard<std::mutex> build(s_matMx);
         s_running = false;
     }
     s_cvSpace.notify_all();
+    s_matCv.notify_all();
     for (auto& th : s_pool) if (th.joinable()) th.join();
+    CloseDrain();   // No worker can enqueue another reader after the join.
     s_pool.clear();
     s_wallMs = s_wall.GetElapsed_ms_total();
     // How long the walk had to WAIT here: if the workers are still busy when the

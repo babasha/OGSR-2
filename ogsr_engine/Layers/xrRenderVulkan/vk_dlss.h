@@ -18,6 +18,7 @@ bool SuperResAvailable();  // DLSS Super Resolution usable on this GPU/driver
 bool FrameGenAvailable();  // DLSS-G / Multi-Frame Generation usable on this GPU/driver
 
 // ----- Super Resolution (increment 2) ---------------------------------------
+bool        Selected();    // the settings ask for DLSS, or it runs on until FSR is built
 bool        Enabled();     // SR or RR, including native RR with SR off
 
 // Render<display upscale (increment 2c). Fills the recommended RENDER resolution
@@ -132,7 +133,9 @@ bool FeatureBlocked();
 
 bool RayReconAvailable();   // NGX reports the RR feature usable on this GPU/driver
 bool RayReconEnabled();     // requested, supported and guides ready
+bool RayReconRunning();     // ...and its feature exists (false while plain SR stands in)
 void ReleaseIdleRR();       // render thread, after waiting for guide users
+void ReleaseIdle();         // render thread, DLSS off: give the features' VRAM back
 
 // Same contract as EnsureFeature (dims + input generation → rebuild), plus the
 // guide generation: NGX caches internal state against the input images, and the

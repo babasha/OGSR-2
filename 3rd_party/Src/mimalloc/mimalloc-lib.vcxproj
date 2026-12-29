@@ -163,6 +163,10 @@
     <ClInclude Include="mimalloc\include\mimalloc\types.h" />
     <ClInclude Include="mimalloc\src\bitmap.h" />
   </ItemGroup>
+  <Target Name="CheckGuardedUsableSize" BeforeTargets="ClCompile" Condition="'$(Configuration)'=='Release'">
+    <Error Condition="$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)\mimalloc\src\free.c').Contains('MI_UNUSED(is_guarded); MI_UNUSED(block);'))"
+           Text="Unpatched mimalloc counts the guard page as usable memory. Apply patches/0001-guarded-usable-size-without-padding.patch with git apply --ignore-space-change in the mimalloc checkout." />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

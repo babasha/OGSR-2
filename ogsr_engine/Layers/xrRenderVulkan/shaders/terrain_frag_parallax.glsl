@@ -30,6 +30,7 @@
     float pomShadow, pomAO, detH;
     vec2 pUVs[4];
     vec4 pomHits;
+    streetSample(vWorldPos,geomN);
     terrainPOM4(vDetailUV, mask, geomN, vWorldPos, pUVs, pomHits, pomShadow, pomAO, detH, true);
 #ifdef ZOFF
     // SSFX depth offset (r_pom_zoff): sink the fragment depth into the POM cracks.
@@ -50,8 +51,14 @@
 
     // PUDDLE REFRACTION (SSFX N_refra): where a puddle covers this pixel, bend the
     // bottom (base+detail) UV by the water-surface ripple. Gate tight (near + raining).
+    float puddleRainVis = -1.0;
     if (L.pom_params7.x > 0.5 && L.rain_params.y > 0.01 && L.rain_params.z >= 0.0) {
         float rf = (1.0 - smoothstep(8.0, 18.0, distance(L.eye_pos.xyz, vWorldPos))) * smoothstep(0.2, 0.6, pud) * clamp(L.rain_params.x, 0.0, 1.0);
+        if (rf > 0.01) {
+            // Reuse this visibility for the wet film below.
+            puddleRainVis = rainVis(vWorldPos);
+            rf *= puddleRainVis;
+        }
         if (rf > 0.01) {
             vec2 ro = rainRipples(vWorldPos.xz, L.sky_params.w * 0.7) * (0.0012 * rf);
             pUV += ro;

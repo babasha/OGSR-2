@@ -35,11 +35,15 @@
 #pragma once
 #include "HW_Vulkan.h"
 
-namespace VK { namespace RTDyn {
+namespace VK { struct PreSkinRtLeaf; namespace RTDyn {
+void BeginSunFrame(bool enabled);
+VkAccelerationStructureKHR BuildSun(VkCommandBuffer cmd, xr_vector<PreSkinRtLeaf>& leaves, VkDeviceAddress trees, u32 tris);
 
 // r_rt_dyn on, RTAO on, pre-skinning on, ray query supported. Read by the
 // PreSkin pass to decide whether every leaf has to go through the pool.
 bool Wanted();
+// The GI rays need the doors and other large props whether or not anything above is on.
+bool WantedByGI();
 // Immutable mesh indices may be uploaded at a recycled GPU address.
 void InvalidateIndexCache();
 
@@ -48,9 +52,18 @@ void InvalidateIndexCache();
 // dynamic leaves records nothing and Ready() stays false, so consumers fall
 // back to the static TLAS.
 void Update(VkCommandBuffer cmd);
+constexpr u32 MaxGILeaves = 128;
+struct GILeaf { VkDeviceAddress vertices, indices; u32 texture, index32, halfOffset, pad; };
+void UpdateGI(VkCommandBuffer cmd, GILeaf* rows);
+VkAccelerationStructureKHR GITLAS();
 
 bool                       Ready();        // this frame's combined TLAS exists
 VkAccelerationStructureKHR TLAS();         // static instances + dynamic, or VK_NULL_HANDLE
+// With SurfaceRays::Active(): what a ray needs to colour a dynamic hit, two uvec4 per geometry
+// (GILeaf). The player's own body is an instance of its own - mask 8, custom index 0xFFFFFE,
+// rows from kSelfRow on - so no other ray meets it.
+constexpr u32 kSelfRow = 992, kRows = 1024;
+VkBuffer                   Rows();        // null when this frame's TLAS() was built without them: do not trace it
 u32                        TriCount();     // dynamic triangles this frame
 u32                        Generation();   // bumps on every build (descriptor rebind trigger)
 

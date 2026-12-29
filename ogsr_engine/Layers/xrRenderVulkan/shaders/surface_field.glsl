@@ -68,7 +68,13 @@ float SF_Valid(vec3 wp, vec3 N) {
 float SF_Curvature(vec3 wp) {
     float e = SF_Eps();
     float maxD = e * 1.5;   // reject deltas steeper than ~tan 56deg (walls/cliffs/canopy rims)
-    float h   = SF_HeightAt(wp);
+    // A missing neighbour has no height. Do not treat it as the near plane.
+    vec2 uv;
+    if (!SF_MapUV(wp, uv)) return 0.0;
+    vec2 dx = abs(L.rain_vp[0].xy) * (0.5 * e);
+    vec2 dz = abs(L.rain_vp[2].xy) * (0.5 * e);
+    if (any(lessThan(min(uv, 1.0 - uv), max(dx, dz)))) return 0.0;
+    float h = -textureLod(uRainMap, uv, 0.0).r * SF_ZRANGE;
     float dx1 = clamp(SF_HeightAt(wp + vec3( e, 0.0, 0.0)) - h, -maxD, maxD);
     float dx0 = clamp(SF_HeightAt(wp + vec3(-e, 0.0, 0.0)) - h, -maxD, maxD);
     float dz1 = clamp(SF_HeightAt(wp + vec3(0.0, 0.0,  e)) - h, -maxD, maxD);

@@ -1,0 +1,27 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OGSR · Сравнение</title>
+<style>*{box-sizing:border-box}body{margin:3vh auto;width:min(95vw,139vh,1720px);background:#111311;color:#e9e6dc;font:16px system-ui}header,nav,footer{display:flex;gap:12px;align-items:center;flex-wrap:wrap}header{justify-content:space-between}h2{font-weight:550;margin:.4em 0}main{position:relative;aspect-ratio:16/9;margin:1em 0;overflow:hidden}img,input{position:absolute;width:100%;height:100%;inset:0;margin:0}input{opacity:0;cursor:ew-resize}main:focus-within{outline:1px solid #efcb86}i{position:absolute;height:100%;left:50%;width:2px;background:#ffdb94}i:before{content:'↔';position:absolute;top:50%;transform:translate(-50%,-50%);background:#ffdb94;color:#111;border-radius:50%;padding:10px}button{font:inherit;border:1px solid #615d50;color:inherit;background:none;padding:.4em .8em;border-radius:6px;cursor:pointer}button[aria-pressed=true]{background:#edca8a;color:#151711}a{color:#efcb86}b{position:absolute;top:12px;left:12px;background:#111b;padding:5px 10px;font-size:14px}b+b{left:auto;right:12px}p,footer{font-size:14px;color:#bcb7aa}
+main{aspect-ratio:var(--ratio)}input{touch-action:none} img{object-fit:contain}</style>
+<header><h2>OGSR · Сравнение</h2><nav></nav></header>
+<main><img id="old" alt="До"><img id="next" alt="После" style="clip-path:inset(0 0 0 50%)"><b>До</b><b>После</b>
+<i id="divider"></i><input id="slide" type="range" aria-label="Граница сравнения"></main>
+<footer><a id="before">Кадр до</a><a id="after">Кадр после</a></footer>
+<script>
+const get=id=>document.getElementById(id);
+for(const name of __CAMERAS__){
+ const b=document.createElement('button');
+ b.textContent=name;
+ b.onclick=()=>{
+  get('before').href=get('old').src=name+'-before.png';
+  get('after').href=get('next').src=name+'-after.png';
+  document.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));
+ };
+ document.querySelector('nav').append(b);
+}
+get('old').onload=()=>document.documentElement.style.setProperty('--ratio',get('old').naturalWidth+'/'+get('old').naturalHeight);
+document.querySelector('button').click();
+get('slide').oninput=e=>{
+ const v=e.target.value+'%';
+ get('divider').style.left=v;
+ get('next').style.clipPath='inset(0 0 0 '+v+')';
+};
+</script></html>

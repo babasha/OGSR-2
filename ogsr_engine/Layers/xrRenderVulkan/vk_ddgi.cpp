@@ -10,9 +10,15 @@
 #include "vk_env_snapshot.h"
 #include "vk_render_view.h"
 #include "vk_ddgi.h"
+#include "vk_ddgi_bricks.h"
+#include "vk_ddgi_indoor.h"
+#include "vk_pass_tonemap.h"
+#include "vk_rt_dyn.h"
 #include "vk_rt_scene.h"
 #include "vk_rt_world.h"        // set 1 = the RT diffuse array (rt_shade.glsl samples it)
 #include "vk_pass_gather.h"     // GatherPass::Wanted — the gather reads this field as its cache
+#include "vk_lamp_rays.h"
+#include "vk_pipeline_cache.h"
 #include "vk_wrc.h"             // the world radiance cache: a probe ray asks it BEFORE it shades anything
 #include "vk_buffer.h"
 #include "vk_image.h"
@@ -24,6 +30,7 @@
 #include "vk_color_space.h"
 #include "vk_env_light.h"
 #include "vk_light.h"       // Lights::CollectFrame — the world-space list the probes shade with
+#include "vk_ddgi_light_events.h"
 #include "vk_ibl.h"          // the sky the probes integrate: SH9 irradiance + the prefiltered radiance probe
 #include "vk_profiler.h"
 #include "vk_gfx_pipeline.h"    // GfxPipelineBuilder — the two debug views draw geometry
@@ -35,15 +42,19 @@
 #include "HW_Vulkan.h"
 
 #include "../../xr_3da/device.h"
+#include "../../xrCDB/xrCDB.h"
+#include "../../xr_3da/IGame_Level.h"
 #include "../../xr_3da/IGame_Persistent.h"
 #include "../../xr_3da/Environment.h"
 
 #include <cmath>
 
+extern int ps_r_gi_balance;
+extern int ps_r_gi_debug, ps_r_gi_patch;
 extern int   ps_r_ddgi;
 extern int   ps_r_ddgi_dim_xz;
 extern int   ps_r_ddgi_dim_y;
-extern int   ps_r_ddgi_rays;
+extern int   ps_r_ddgi_rays, ps_r_ddgi_adaptive_rays, ps_r_ddgi_guiding;
 extern float ps_r_ddgi_spacing;
 extern float ps_r_ddgi_hysteresis;
 extern float ps_r_ddgi_norm_bias;
@@ -53,6 +64,8 @@ extern float ps_r_ddgi_probe_dist;
 extern float ps_r_ddgi_energy;
 extern float ps_r_ddgi_clamp;
 extern int   ps_r_ddgi_cascades;
+extern int   ps_r_ddgi_adaptive, ps_r_ddgi_virtual, ps_r_ddgi_events;
+extern int   ps_r_ddgi_dark_stability;
 extern int   ps_r_ddgi_lights;
 extern float ps_r_ddgi_bounce;
 extern float ps_r_rt_albedo;   // r_rt_albedo — GI-only reflectance scale, shipped in casc.w x256
@@ -73,6 +86,8 @@ extern int   ps_r_gi_probe;       // the GI pixel debugger holds the relocation 
 extern float ps_r_ddgi_edge_clamp; // cap on the coarse cascade in the cross-fade (0 = off)
 extern int   ps_r_ddgi_crush_tri;   // trilinear weight after the crush (RTXGI order)
 extern int   ps_r_ddgi_fixed_rays;  // unrotated relocation/classification rays per probe
+extern int   ps_r_ddgi_budget, ps_r_ddgi_sched_stats;
+extern int   ps_r_gi_sequence, ps_r_gi_reference, ps_r_sky_sh_debug;
 extern int   ps_r_ddgi_sched;       // 0 = round-robin, 1 = cascade 0 every other frame
 extern float ps_r_gather_clamp;    // the GATHER's own per-ray ceiling (0 = inherit ps_r_ddgi_clamp)
 extern int   ps_r_gather_scache_blur; // 1 = prefilter the screen cache's hit (5 taps)
@@ -132,13 +147,17 @@ struct Consts {
     // r_ddgi_skip_buried. Tail append, same contract as `indoor`.
     s32   fix[4];
     // PROBE CLASSIFICATION — x = on, y = refresh period (updates), z = this
-    // cascade's update counter (staggers the refreshes), w reserved.
+    // cascade's update counter (staggers the refreshes), w = signed (budget + 1), 0 for direct.
     s32   classify[4];
+    BrickPool::Tag bricks[kMaxCascades - 1][BrickPool::capacity];
+    RTDyn::GILeaf rigid[RTDyn::MaxGILeaves];
+    float lightStep[4]; // xyz centre, w radius, zero outside the response window
 };
-static_assert(sizeof(Consts) == 32 * kMaxCascades + 240, "must match DDGIConstsBlock");
+static_assert(sizeof(Consts) == 32 * kMaxCascades + 240 + 5 * 128 * 16 + 128 * 32 + 16, "must match DDGIConstsBlock");
 
 bool s_inited = false;
 bool s_failed = false;
+std::atomic<bool> s_building{false};    // the background job owns the pipelines and s_failed
 
 // ---- resources -------------------------------------------------------------
 VkImage       s_irrImg = VK_NULL_HANDLE, s_depImg = VK_NULL_HANDLE;
@@ -146,6 +165,19 @@ VmaAllocation s_irrAll = nullptr,        s_depAll = nullptr;
 VkImageView   s_irrView = VK_NULL_HANDLE, s_depView = VK_NULL_HANDLE;
 VkSampler     s_sampler = VK_NULL_HANDLE;
 CVulkanBuffer s_rays;
+// Dispatch arguments | compact local probe IDs | one demand bit per global probe.
+CVulkanBuffer s_work;
+CVulkanBuffer s_queueStats[kFramesInFlight];
+bool s_pendingStats[kFramesInFlight]{};
+int s_rayHistoryMode = 0;
+bool s_sampleGuiding[kFramesInFlight]{};
+int s_sampleBudget[kFramesInFlight]{};
+VK::ComputeProgram s_schedule, s_markDemand;
+VkDescriptorSet s_workSets[kFramesInFlight]{}, s_demandSets[kFramesInFlight]{};
+VkSampler s_depthPoint = VK_NULL_HANDLE;
+u64 s_markFrame = ~0ull;
+int s_markMode = 0;
+constexpr u32 kArgsBytes = 3 * sizeof(VkDispatchIndirectCommand);
 // One uint per ray of the cascade being updated: bit 0 = the ray stopped on SOLID
 // geometry, bit 1 = it hit that geometry from behind. Its own channel rather than
 // the sign of the distance (the DDGI convention) because this world has a THIRD
@@ -158,7 +190,13 @@ CVulkanBuffer s_shDummy;   // zeroed stand-in for the sky SH9 SSBO until vk_ibl 
 // its own set, and pulling in light_ubo.glsl would drag the whole 5 KB Lighting
 // block (and its ENV_SET indirection) into a shader that wants 48 bytes per light.
 CVulkanBuffer s_lights[kFramesInFlight];
-constexpr u32 kMaxRtLights = 64;
+constexpr u32 kMaxRtLights = 256;
+constexpr u32 kMaskWords = kMaxRtLights / 32;
+struct LightBuffer {
+    Lights::GpuLight lights[kMaxRtLights];
+    u32 masks[kMaxCascades - 1][BrickPool::capacity][kMaskWords];
+};
+static_assert(sizeof(Lights::GpuLight) == 48 && Lights::kMaxClusterLights == kMaxRtLights);
 // Neutral 1x1x6 stand-in for the prefiltered sky cube. vk_ibl's probe does not
 // exist until the first prefilter lands, and a statically-used descriptor that was
 // never written is undefined behaviour even for a shader that never samples it.
@@ -189,6 +227,34 @@ u32 s_cascades = 0;      // nested windows, each 2x the spacing and reach of the
 u32 s_perCascade = 0;    // probes in ONE cascade = the per-frame work unit
 u32 s_gen = 0;
 bool s_needClear = true;
+bool s_extraLevel = false;
+bool s_parentReady = false;
+float s_firstSpacing = 0.f;
+BrickPool s_bricks[kMaxCascades - 1];
+int s_paged = 0;
+LightEvents s_lightEvents;
+bool s_trackLights = false;
+IndoorLevel s_indoor;
+bool s_localLevel = false;
+IndoorLevel s_local;
+struct Opening { Fvector center; float width; Fvector normal; float samples; };
+struct Openings { Opening slots[4]; };
+static_assert(sizeof(Openings) == 128);
+xr_vector<u32> s_levelWords;
+size_t s_levelCapacity = 0;
+bool s_uploadOpenings = false;
+struct SurfaceSample {
+    Fvector point{};
+    u32 frame = ~0u;
+    bool valid = false, edge = false;
+    Openings openings{};
+    Fvector eye{}, direction{}, up{};
+    const void* model = nullptr;
+    u32 sampled = ~0u;
+};
+RT::PerSlot<SurfaceSample> s_surface;
+Fvector s_anchor{}, s_candidate{};
+float s_hold = 0.f;
 
 // Per cascade, because they are measured at different times: base[c] is where that
 // cascade's atlas content lives, and it only moves on the frame that cascade updates.
@@ -197,6 +263,10 @@ s32  s_prevBase[kMaxCascades][3] = {};
 bool s_haveBase[kMaxCascades]    = {};
 u32  s_cascThisFrame = 0;
 u64  s_updateTick    = 0;
+Fvector s_lastCam    = {};
+bool s_lastCamValid  = false;
+bool s_away          = false;   // cut to a place the ray world does not hold yet
+u32  s_unmeasured    = 0;       // levels still standing at the place before the cut, one bit each
 // Updates each cascade has had since the field was (re)built. Staggers the
 // refreshes of classified-inactive probes (Consts::classify.z).
 u32  s_cascUpdates[kMaxCascades] = {};
@@ -292,8 +362,12 @@ void DestroyAtlases()
 {
     if (s_irrView) { vkDestroyImageView(VulkanHW.m_Device, s_irrView, nullptr); s_irrView = VK_NULL_HANDLE; }
     if (s_depView) { vkDestroyImageView(VulkanHW.m_Device, s_depView, nullptr); s_depView = VK_NULL_HANDLE; }
-    if (s_irrImg)  { vmaDestroyImage(VulkanHW.m_Allocator, s_irrImg, s_irrAll); s_irrImg = VK_NULL_HANDLE; s_irrAll = nullptr; }
-    if (s_depImg)  { vmaDestroyImage(VulkanHW.m_Allocator, s_depImg, s_depAll); s_depImg = VK_NULL_HANDLE; s_depAll = nullptr; }
+    if (s_irrImg)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_irrImg, s_irrAll); s_irrImg = VK_NULL_HANDLE; s_irrAll = nullptr; }
+    if (s_depImg)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_depImg, s_depAll); s_depImg = VK_NULL_HANDLE; s_depAll = nullptr; }
+    for (auto& pending : s_pendingStats) pending = false;
+    s_work.Destroy();
+    s_markFrame = ~0ull;
+    s_markMode = 0;
     s_rays.Destroy();
     s_relocHints.Destroy();
     s_probeCount = 0;
@@ -306,17 +380,34 @@ bool EnsureResources()
     const u32 dimXZ = u32(_max(4, _min(64, ps_r_ddgi_dim_xz)));
     const u32 dimY  = u32(_max(2, _min(32, ps_r_ddgi_dim_y)));
     const u32 rays  = u32(_max(8, _min(64, ps_r_ddgi_rays)));
-    const u32 casc  = u32(_max(1, _min(int(kMaxCascades), ps_r_ddgi_cascades)));
+    const u32 ordinary = u32(_max(1, _min(int(kMaxCascades), ps_r_ddgi_cascades)));
+    // The UBO holds six windows. Never steal the outermost level for refinement.
+    const bool extra = ps_r_ddgi_adaptive != 0 && ordinary < kMaxCascades;
+    static bool warned = false;
+    const bool full = ps_r_ddgi_adaptive != 0 && !extra;
+    if (full && !warned)
+        Msg("[VK DDGI] adaptive skipped: all %u cascade slots occupied", ordinary);
+    warned = full;
+    const bool local = ps_r_ddgi_adaptive == 3 && ordinary + 2 <= kMaxCascades &&
+                       dimXZ >= 8 && dimY >= 4;
+    static bool limited = false;
+    const bool fallback = ps_r_ddgi_adaptive == 3 && extra && !local;
+    if (fallback && !limited)
+        Msg("[VK DDGI] local detail needs two free levels and at least 8x4x8 probes; using indoor only");
+    limited = fallback;
+    const u32 casc = ordinary + (extra ? 1u : 0u) + (local ? 1u : 0u);
     const u32 fixedR = u32(_max(0, _min(32, ps_r_ddgi_fixed_rays)));
 
-    if (s_probeCount != 0 && dimXZ == s_dimXZ && dimY == s_dimY && rays == s_rayCount &&
-        casc == s_cascades && fixedR == s_fixedRays) return true;
+    if (s_levelCapacity >= s_levelWords.size() && s_probeCount != 0 && dimXZ == s_dimXZ && dimY == s_dimY && rays == s_rayCount &&
+        casc == s_cascades && fixedR == s_fixedRays && extra == s_extraLevel && local == s_localLevel) return true;
 
     // The old atlases may still be referenced by frames in flight. This only runs
     // on a console change, so a full idle is the honest way to make it safe.
     VK_DeviceWaitIdleLocked();
     DestroyAtlases();
 
+    s_extraLevel = extra;
+    s_localLevel = local;
     s_dimXZ = dimXZ; s_dimY = dimY; s_rayCount = rays; s_cascades = casc;
     s_fixedRays = fixedR; s_rayStride = rays + fixedR;
     s_perCascade = dimXZ * dimY * dimXZ;
@@ -356,6 +447,19 @@ bool EnsureResources()
     s_irrView = CreateImageView(s_irrImg, VK_FORMAT_R16G16B16A16_SFLOAT);
     s_depView = CreateImageView(s_depImg, s_depFormat);
 
+    // Queue, last frame's visibility bits, then one persistent error score
+    // per global probe. BeginMark clears only the visibility bits.
+    s_rayHistoryMode = 0;
+    s_levelCapacity = s_levelWords.size();
+    s_uploadOpenings = true;
+    s_work.Create(kArgsBytes + sizeof(u32) * (s_perCascade + (s_probeCount + 31) / 32 + s_probeCount + s_levelCapacity),
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+    if (!s_work.IsValid()) {
+        DestroyAtlases();
+        return false;
+    }
+
     // Sized for ONE cascade: that is all a frame ever traces.
     s_rays.Create(VkDeviceSize(s_perCascade) * s_rayStride * sizeof(float) * 4,
                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
@@ -381,12 +485,14 @@ bool EnsureResources()
     for (auto& b : s_boundReloc) b = BoundReloc{};
     s_relocPrints = 0; s_relocSamples = 0;
 
-    const float reachOuter = ps_r_ddgi_spacing * float(1u << (casc - 1)) * float(dimXZ);
+    const float first = ps_r_ddgi_spacing * (local ? 0.25f : extra ? 0.5f : 1.f);
+    const float reachOuter = first * float(1u << (casc - 1)) * float(dimXZ);
+    if (extra) Msg("[VK DDGI] reserved %u detail levels: finest %.2f m, %u ordinary levels unchanged", casc - ordinary, first, ordinary);
     Msg("[VK DDGI] %u cascades x %ux%ux%u = %u probes (%u per cascade, ONE updated per frame) | "
         "spacing %.2f..%.2f m, reach %.0f m, %u rays (+%u fixed) | irradiance %ux%u (+%u row%s of relocation "
         "offsets from y=%u), distance %ux%u, rays %.1f MB",
         casc, dimXZ, dimY, dimXZ, s_probeCount, s_perCascade,
-        ps_r_ddgi_spacing, ps_r_ddgi_spacing * float(1u << (casc - 1)), reachOuter, rays, fixedR,
+        first, first * float(1u << (casc - 1)), reachOuter, rays, fixedR,
         irrExt.width, irrExt.height, s_offsRows, (s_offsRows == 1) ? "" : "s", s_offsRow0,
         depExt.width, depExt.height,
         float(s_rays.GetSize()) / (1024.f * 1024.f));
@@ -419,11 +525,11 @@ void SunSky(Fvector& toSun, Fvector3& sunColor, Fvector3& skyColor)
             skyColor.set(E->hemi_color.x, E->hemi_color.y, E->hemi_color.z);
         }
     }
-    ColorSpace::Linearize(sunColor);
     ColorSpace::Linearize(skyColor);
 
     toSun = EnvLight::SunDirVisual();     // env sun_dir travels DOWNWARD
     toSun.mul(-1.f);
+    sunColor = EnvLight::SunRadiance(toSun, sunColor);
     if (toSun.magnitude() > 1e-4f) toSun.normalize(); else toSun.set(0.f, 1.f, 0.f);
 }
 
@@ -440,7 +546,7 @@ void SkyInputs(VkBuffer& shBuffer, VkImageView& skyCube, VkSampler& cubeSampler)
     cubeSampler = cubeLive ? IBL::GetSampler()  : s_cubeSampler;
 }
 
-bool Init()
+static bool CreateResources()
 {
     if (s_inited) return !s_failed;
     s_inited = true;
@@ -509,13 +615,19 @@ bool Init()
         Msg("![VK DDGI] no RT diffuse array (descriptor indexing?) — probe volume disabled");
         s_failed = true; return false;
     }
-    s_tracePipeLayout = VK::MakePipelineLayout({ s_traceLayout, texLayout });
-    s_blendPipeLayout = VK::MakePipelineLayout({ s_blendLayout });
-    s_relocPipeLayout = VK::MakePipelineLayout({ s_relocLayout }, sizeof(RelocPush));
+    if (!s_schedule.Sets(
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER },
+            kFramesInFlight, s_workSets, VK_SHADER_STAGE_COMPUTE_BIT, "DDGI.Schedule") || !s_schedule.Layout(sizeof(Openings)) ||
+        !s_markDemand.Sets(
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER },
+            kFramesInFlight, s_demandSets, VK_SHADER_STAGE_COMPUTE_BIT, "DDGI.Mark") || !s_markDemand.Layout(sizeof(Fmatrix))) {
+        s_failed = true; return false;
+    }
+    s_tracePipeLayout = VK::MakePipelineLayout({ s_traceLayout, texLayout, s_schedule.setLayout });
+    s_blendPipeLayout = VK::MakePipelineLayout({ s_blendLayout, s_schedule.setLayout });
+    s_relocPipeLayout = VK::MakePipelineLayout({ s_relocLayout, s_schedule.setLayout }, sizeof(RelocPush));
     if (!s_tracePipeLayout || !s_blendPipeLayout || !s_relocPipeLayout) { s_failed = true; return false; }
 
-    s_tracePipe    = VK::CreateComputePipeline("ddgi_trace.comp.spv",     s_tracePipeLayout, "DDGItrace");
-    s_blendIrrPipe = VK::CreateComputePipeline("ddgi_blend_irr.comp.spv", s_blendPipeLayout, "DDGIblendIrr");
     {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(VulkanHW.m_PhysicalDevice, VK_FORMAT_R32G32_SFLOAT, &fp);
@@ -524,13 +636,6 @@ bool Init()
         const bool fp32 = (fp.optimalTilingFeatures & need) == need;
         s_depFormat = fp32 ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R16G16_SFLOAT;
         if (!fp32) Msg("~[VK DDGI] RG32F cannot be storage-written + linearly filtered here — distance moments fall back to RG16F");
-        s_blendDepPipe = VK::CreateComputePipeline(fp32 ? "ddgi_blend_dep.comp.spv" : "ddgi_blend_dep_fp16.comp.spv",
-                                                   s_blendPipeLayout, "DDGIblendDep");
-    }
-    s_relocPipe    = VK::CreateComputePipeline("ddgi_relocate.comp.spv",  s_relocPipeLayout, "DDGIreloc");
-    if (!s_tracePipe || !s_blendIrrPipe || !s_blendDepPipe || !s_relocPipe) {
-        Msg("![VK DDGI] compute pipeline create failed — volume off");
-        s_failed = true; return false;
     }
 
     for (u32 i = 0; i < kFramesInFlight; ++i) {
@@ -539,9 +644,12 @@ bool Init()
         if (!s_consts[i].IsValid()) { Msg("![VK DDGI] consts UBO alloc failed"); s_failed = true; return false; }
         // Per slot, because it is rewritten every frame while earlier frames are
         // still reading theirs.
-        s_lights[i].Create(kMaxRtLights * sizeof(Lights::GpuLight), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        s_lights[i].Create(sizeof(LightBuffer), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                            VMA_MEMORY_USAGE_AUTO_PREFER_HOST, false);
         if (!s_lights[i].IsValid()) { Msg("![VK DDGI] light SSBO alloc failed"); s_failed = true; return false; }
+        s_queueStats[i].Create(12 * sizeof(u32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               VMA_MEMORY_USAGE_AUTO_PREFER_HOST, false);
+        if (!s_queueStats[i].IsValid()) { s_failed = true; return false; }
         // Six counters, zeroed by the CPU on the frame it reads them back.
         s_relocStats[i].Create(16 * sizeof(u32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                VMA_MEMORY_USAGE_AUTO_PREFER_HOST, false);
@@ -587,6 +695,10 @@ bool Init()
     // is needed here — and must not be added, or the border stops being the seam.
     VkSamplerCreateInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+    if (vkCreateSampler(VulkanHW.m_Device, &si, nullptr, &s_depthPoint) != VK_SUCCESS) {
+        s_failed = true; return false;
+    }
     si.magFilter = si.minFilter = VK_FILTER_LINEAR;
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -595,17 +707,44 @@ bool Init()
         s_failed = true; return false;
     }
 
-    Msg("[VK DDGI] init OK");
     return true;
 }
+
+// The pipelines come from the background: a cold driver cache takes seconds over them.
+bool Init()
+{
+    if (s_building.load() || !CreateResources()) return false;
+    if (s_relocPipe) return true;       // the job's last one; missing after StopBuilds() dropped the job
+
+    const char* blendDep = s_depFormat == VK_FORMAT_R32G32_SFLOAT ? "ddgi_blend_dep.comp.spv" : "ddgi_blend_dep_fp16.comp.spv";
+    PipelineCache::RequestBuild(s_building, [blendDep] {
+        const bool queue = s_schedule.Compute("ddgi_schedule.comp.spv", "DDGI.Schedule") &&
+                           s_markDemand.Compute("ddgi_mark.comp.spv", "DDGI.Mark");
+        s_tracePipe    = VK::CreateComputePipeline("ddgi_trace.comp.spv",     s_tracePipeLayout, "DDGItrace");
+        s_blendIrrPipe = VK::CreateComputePipeline("ddgi_blend_irr.comp.spv", s_blendPipeLayout, "DDGIblendIrr");
+        s_blendDepPipe = VK::CreateComputePipeline(blendDep,                  s_blendPipeLayout, "DDGIblendDep");
+        s_relocPipe    = VK::CreateComputePipeline("ddgi_relocate.comp.spv",  s_relocPipeLayout, "DDGIreloc");
+        s_failed = !queue || !s_tracePipe || !s_blendIrrPipe || !s_blendDepPipe || !s_relocPipe;
+        Msg(s_failed ? "![VK DDGI] compute pipeline create failed — volume off" : "[VK DDGI] init OK");
+    });
+    return !s_building.load() && !s_failed;
+}
+
+bool Building() { return s_building.load(); }
 
 void Destroy()
 {
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
+    if (s_building.load()) PipelineCache::StopBuilds();
     DestroyAtlases();
     for (auto& c : s_consts) c.Destroy();
     for (auto& b : s_lights) b.Destroy();
+    for (auto& b : s_queueStats) b.Destroy();
     for (auto& b : s_relocStats) b.Destroy();
+    s_schedule.Destroy();
+    s_markDemand.Destroy();
+    if (s_depthPoint) vkDestroySampler(VulkanHW.m_Device, s_depthPoint, nullptr);
+    s_depthPoint = VK_NULL_HANDLE;
     s_shDummy.Destroy();
     if (s_skyFallback)  { s_skyFallback->Destroy(); xr_delete(s_skyFallback); }
     if (s_cubeSampler)  { vkDestroySampler(VulkanHW.m_Device, s_cubeSampler, nullptr); s_cubeSampler = VK_NULL_HANDLE; }
@@ -643,10 +782,155 @@ void Destroy()
     s_inited = false; s_failed = false;
 }
 
+// World-space cache. Only the level loader reads collision triangles. No
+// camera, frustum or probe window is involved in building the index.
+void BuildLevelOpenings()
+{
+    s_levelWords.clear();
+    s_uploadOpenings = true;
+    if (!g_pGameLevel) return;
+    auto* model = g_pGameLevel->ObjectSpace.GetStaticModel();
+    if (!model || !model->get_tris() || !model->get_verts()) return;
+    CTimer timer;
+    timer.Start();
+    const auto* vertices = model->get_verts();
+    const auto* triangles = model->get_tris();
+    CDB::COLLIDER query;
+    auto blocked = [&](const Fvector& p, const Fvector& n) {
+        Fvector from;
+        from.mad(p, n, -0.55f);
+        query.r_clear();
+        query.ray_query(CDB::OPT_ONLYFIRST, model, from, n, 1.1f);
+        return query.r_count() != 0;
+    };
+
+    // For a vertical wall edge, out points away from the triangle along
+    // the wall. Two facing edges at matching heights can bound an aperture.
+    struct Edge { Fvector mid, out; float height; };
+    std::unordered_multimap<u64, Edge> edges;
+    const auto key = [](int x, int z) { return (u64(u32(x)) << 32) | u32(z); };
+    xr_vector<Opening> openings;
+    std::unordered_multimap<u64, u32> seen;
+    for (size_t i = 0; i < model->get_tris_count(); ++i) {
+        const auto& t = triangles[i];
+        for (int k = 0; k < 3; ++k) {
+            const auto& a = vertices[t.verts[k]];
+            const auto& b = vertices[t.verts[(k+1)%3]];
+            const float h = std::abs(a.y-b.y);
+            if (h < 0.78f || h > 3.4f || std::abs(a.x-b.x) + std::abs(a.z-b.z) > 0.04f) continue;
+            Edge e;
+            e.mid.add(a,b).mul(0.5f);
+            e.height = h;
+            e.out.sub(e.mid, vertices[t.verts[(k+2)%3]]);
+            e.out.y = 0.f;
+            if (e.out.square_magnitude() < 0.0025f) continue;
+            e.out.normalize_safe();
+            const int x = int(std::floor(e.mid.x/3.f)), z = int(std::floor(e.mid.z/3.f));
+            edges.emplace(key(x,z),e);
+        }
+    }
+    // Match only after all edges have been indexed. Otherwise the first
+    // plausible pair can span a pier between two different windows.
+    // Equivalent keys are contiguous. The map stays immutable during pairing.
+    decltype(edges.equal_range(u64{})) neighbours[9];
+    bool haveCell = false;
+    u64 cell = 0;
+    for (const auto& item : edges) {
+        const auto& e = item.second;
+        const float h = e.height;
+        if (!haveCell || cell != item.first) {
+            cell = item.first;
+            haveCell = true;
+            const int x = int(std::floor(e.mid.x/3.f)), z = int(std::floor(e.mid.z/3.f));
+            int n = 0;
+            for (int dx=-1; dx<=1; ++dx) for (int dz=-1; dz<=1; ++dz)
+                neighbours[n++] = edges.equal_range(key(x+dx,z+dz));
+        }
+        Edge other{};
+        float width = 3.f;
+        for (const auto& range : neighbours) {
+            for (auto it=range.first; it!=range.second; ++it) {
+                const auto& f = it->second;
+                if (std::abs(e.mid.y-f.mid.y) > 0.12f || std::abs(h-f.height) > 0.2f ||
+                    e.out.dotproduct(f.out) > -0.99f) continue;
+                Fvector d;
+                d.sub(f.mid,e.mid);
+                float w = d.dotproduct(e.out);
+                if (w < 0.48f || w >= width || std::abs(d.x*e.out.z - d.z*e.out.x) > 0.06f) continue;
+                other = f;
+                width = w;
+            }
+        }
+        if (width >= 3.f) continue;
+        Fvector center, normal;
+        center.add(e.mid,other.mid).mul(0.5f);
+        normal.set(e.out.z,0.f,-e.out.x);
+        // Merge trim, duplicate triangles and both faces of a thin wall.
+        const int cx = int(std::floor(center.x)), cz = int(std::floor(center.z));
+        bool duplicate = false;
+        for (int dx=-1; dx<=1; ++dx) for (int dz=-1; dz<=1; ++dz) {
+            auto range = seen.equal_range(key(cx+dx,cz+dz));
+            for (auto it=range.first; it!=range.second; ++it) {
+                const auto& p = openings[it->second];
+                if (std::abs(p.normal.dotproduct(normal)) > 0.97f &&
+                    p.center.distance_to_sqr(center) < 0.55f*0.55f) duplicate = true;
+            }
+        }
+        if (duplicate) continue;
+        // Require material just outside both jambs and clearance on
+        // several paths. An isolated central mullion must not seal a window.
+        Fvector p;
+        p.mad(center,e.out,width*0.5f + 0.09f);
+        if (!blocked(p,normal)) continue;
+        p.mad(center,e.out,-width*0.5f - 0.09f);
+        if (!blocked(p,normal)) continue;
+        int clear = 0;
+        for (int u : {-1,1}) for (int v : {-1,0,1}) {
+            p.mad(center,e.out,width*0.23f*u);
+            p.y += 0.23f*h*v;
+            if (!blocked(p,normal)) ++clear;
+        }
+        if (clear < 4) continue;
+        seen.emplace(key(cx,cz),u32(openings.size()));
+        // The scheduler only distinguishes <2 from reliable openings.
+        // Tag measured heights above the old 4..6 clear-sample counts.
+        openings.push_back({center,width,normal,8.f + 0.5f * (h + other.height)});
+    }
+
+    // Each opening is inserted in every 8 m XZ cell touched by its influence.
+    // Hash collisions only add candidates; the shader checks actual distance.
+    if (!openings.empty()) {
+        xr_vector<xr_vector<u32>> bins(4096);
+        for (u32 i=0; i<openings.size(); ++i) {
+            const auto& p = openings[i].center;
+            const int x = int(std::floor(p.x/8.f)), z = int(std::floor(p.z/8.f));
+            for (int dx=-1; dx<=1; ++dx) for (int dz=-1; dz<=1; ++dz)
+                bins[(u32(x+dx)*73856093u ^ u32(z+dz)*19349663u) & 4095u].push_back(i);
+        }
+        s_levelWords.resize(4097);
+        const u32 start = 4097u + u32(openings.size()) * 9u;
+        for (u32 i=0; i<4096; ++i) {
+            s_levelWords[i] = u32(s_levelWords.size());
+            for (u32 id : bins[i]) s_levelWords.push_back(start + 8u*id);
+        }
+        s_levelWords[4096] = start;
+        s_levelWords.resize(start + 8u*openings.size());
+        memcpy(s_levelWords.data()+start,openings.data(),sizeof(Opening)*openings.size());
+    }
+    Msg("[VK DDGI] level openings=%u edges=%u table=%u KB build=%u ms",
+        u32(openings.size()),u32(edges.size()),u32(s_levelWords.size()/256),u32(timer.GetElapsed_ms_total()));
+}
+
 void OnLevelUnload()
 {
+    s_levelWords.clear();
+    s_uploadOpenings = false;
+    s_markFrame = ~0ull;
+    s_markMode = 0;
     s_needClear = true;
     for (auto& h : s_haveBase) h = false;
+    s_lastCamValid = s_away = false;
+    s_unmeasured = 0;
 }
 
 // ⭐ONE KNOB IS ENOUGH. r_ddgi_light is the CONSUMER and r_ddgi the PRODUCER, and
@@ -671,9 +955,11 @@ static bool Wanted() { return ps_r_ddgi != 0 || ps_r_ddgi_light > 0.f || VK::Gat
 
 bool Enabled()
 {
-    return Wanted() && s_inited && !s_failed && s_probeCount != 0 && RTScene::Ready();
+    return Wanted() && s_inited && !s_building.load() && !s_failed && s_probeCount != 0 && RTScene::Ready();
 }
 
+VkBuffer    ReferenceLights() { return s_lights[s_slot].GetHandle(); }
+VkBuffer    OpeningBuffer()  { return !s_uploadOpenings && !s_levelWords.empty() ? s_work.GetHandle() : VK_NULL_HANDLE; }
 VkBuffer    ConstsBuffer()   { return s_consts[s_slot].GetHandle(); }
 VkImageView IrradianceView() { return s_irrView; }
 VkImageView DistanceView()   { return s_depView; }
@@ -794,7 +1080,7 @@ void DrawDebug(VK::FrameContext& ctx)
 
     // X-ray draws with no depth attachment, so it needs its own rendering scope.
     if (xray) RenderingBuilder(ctx.extent).Color(ctx.colorView).BeginFlipped(ctx.cmd);
-    else      VK::BeginOverlayRendering(ctx.cmd, ctx, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+    else      VK::BeginOverlayRendering(ctx.cmd, ctx, VK_ATTACHMENT_STORE_OP_NONE);
 
     vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_dbgPipeLayout, 0, 1,
                             &s_dbgSets[s_slot], 0, nullptr);
@@ -819,46 +1105,355 @@ void DrawDebug(VK::FrameContext& ctx)
     VK::Prof::ZoneEnd(ctx.cmd, zone);
 }
 
-void Update(VkCommandBuffer cmd)
+// Estimate openings using static collision geometry. This is an importance
+// proposal only. The actual visibility test is still the full RT scene.
+static void FindOpenings(SurfaceSample& sample, CDB::MODEL* model)
 {
-    // The probes trace the bubble, so it has to exist first. RTScene guards itself
-    // against being stepped twice in a frame, so whoever calls first wins and the
-    // SSAO/RTAO call later this frame becomes a no-op.
-    RTScene::Update(cmd, RV().vCameraPosition);
+    const auto& view = RV();
+    const auto& eye = view.vCameraPosition;
+    constexpr int columns = 41;
+    constexpr float range = 12.f;
+    struct Hit { Fvector point{}, normal{}; bool wall = false; };
+    CDB::COLLIDER query;
+    int count = 0;
+    for (int row : {0, 1, -1, 2, -2, 3, -3, 4, -4}) {
+        Hit hits[columns]{};
+        for (int x = 0; x < columns; ++x) {
+            Fvector dir = view.vCameraDirection;
+            dir.mad(view.vCameraRight, (x - columns/2) * 0.048f);
+            dir.mad(view.vCameraTop, row * 0.115f);
+            dir.normalize_safe();
+            query.r_clear();
+            query.ray_query(CDB::OPT_ONLYNEAREST, model, eye, dir, range);
+            auto& h = hits[x];
+            h.point.mad(eye, dir, range);
+            if (!query.r_count()) continue;
+            const auto& hit = *query.r_begin();
+            h.point.mad(eye, dir, hit.range);
+            Fvector a, b;
+            a.sub(hit.verts[1], hit.verts[0]);
+            b.sub(hit.verts[2], hit.verts[0]);
+            h.normal.crossproduct(a, b);
+            h.normal.normalize_safe();
+            if (h.normal.dotproduct(dir) > 0.f) h.normal.mul(-1.f);
+            h.wall = hit.range > 0.35f && hit.range < 9.f &&
+                std::abs(h.normal.y) < 0.25f && h.normal.dotproduct(dir) < -0.35f;
+        }
+        for (int x = 0; x + 2 < columns; ++x) {
+            const auto& left = hits[x];
+            if (!left.wall) continue;
+            // Require a run of rays reaching behind the plane, then a
+            // matching jamb. A single depth edge can just be a corner.
+            const float plane = left.normal.dotproduct(left.point);
+            // An oblique view can hit the reveal or trim between the wall
+            // and the actual gap. Look past those samples on either side.
+            const auto behind = [&](int j) {
+                return plane - left.normal.dotproduct(hits[j].point) > 0.45f;
+            };
+            int first = x+1;
+            while (first < columns && first-x <= 4 && !behind(first)) ++first;
+            if (first >= columns || first-x > 4) continue;
+            int end = first+1;
+            while (end < columns && behind(end)) ++end;
+            int right = end;
+            while (right < columns && right-end <= 4) {
+                const auto& h = hits[right];
+                if (h.wall && left.normal.dotproduct(h.normal) > 0.94f &&
+                    std::abs(plane - left.normal.dotproduct(h.point)) < 0.22f) break;
+                ++right;
+            }
+            if (right >= columns || right-end > 4) continue;
+            // Intersect the angular boundaries of the clear run with the
+            // wall, so a thick jamb cannot pull the target into solid wood.
+            const auto project = [&](float col) {
+                Fvector d = view.vCameraDirection;
+                d.mad(view.vCameraRight, (col - columns/2) * 0.048f);
+                d.mad(view.vCameraTop, row * 0.115f);
+                Fvector p;
+                p.mad(eye, d, (plane - left.normal.dotproduct(eye)) /
+                    _min(-0.01f, left.normal.dotproduct(d)));
+                return p;
+            };
+            const auto a = project(first - 0.5f), b = project(end - 0.5f);
+            const float width = a.distance_to(b);
+            if (width < 0.26f || width > 3.6f) continue;
+            Fvector center;
+            center.add(a, b).mul(0.5f);
+            x = end - 1;
+            int i = 0;
+            for (; i < count; ++i) {
+                const auto& p = sample.openings.slots[i];
+                Fvector delta;
+                delta.sub(center, p.center);
+                if (p.normal.dotproduct(left.normal) < 0.96f ||
+                    std::abs(delta.dotproduct(p.normal)) > 0.16f) continue;
+                delta.y = 0.f;
+                if (delta.magnitude() < 0.45f * (p.width + width)) break;
+            }
+            if (i == 4) continue;
+            auto& p = sample.openings.slots[i];
+            if (i == count) {
+                ++count;
+                p = {center, width, left.normal, 1.f};
+            } else {
+                ++p.samples;
+                p.center.lerp(p.center, center, 1.f / p.samples);
+                p.width += (width - p.width) / p.samples;
+            }
+        }
+    }
+}
 
-    // The debug preview declares the atlases and the constants UBO in its shader,
-    // so they must EXIST and hold sane values even with the volume itself off —
-    // a statically-used descriptor that was never written is a validation error,
-    // and a zeroed spacing would divide by zero inside the lookup. So resources
-    // and constants are maintained for either gate; only the dispatches below are
-    // the volume's own.
-    if (!Wanted() && ps_r_rtgi_debug == 0) return;
-    if (!Init()) return;
-    if (!EnsureResources()) { s_failed = true; return; }
+// Static geometry is accessed only in PREPARE. The recorder consumes the
+// matching frame slot; no depth readback and no live CDB queries on workers.
+void ExtractSurface()
+{
+    auto& sample = s_surface.cur();
+    sample.frame = RV().frameIndex;
+    sample.valid = false;
+    const bool patch = ps_r_ddgi_adaptive == 3 && ps_r_ddgi_cascades <= 4;
+    const bool portals = ps_r_ddgi_guiding == 2 && ps_r_ddgi_sched >= 2;
+    if (!portals) sample.model = nullptr;
+    if ((!patch && !portals) || !Wanted() || !g_pGameLevel) {
+        sample.model = nullptr;
+        return;
+    }
+    auto* model = g_pGameLevel->ObjectSpace.GetStaticModel();
+    if (!model) { sample.model = nullptr; return; }
+    if (portals && (sample.model != model || sample.frame - sample.sampled >= 30u ||
+        sample.eye.distance_to_sqr(RV().vCameraPosition) > 0.01f ||
+        sample.direction.distance_to_sqr(RV().vCameraDirection) > 0.0004f ||
+        sample.up.distance_to_sqr(RV().vCameraTop) > 0.0004f)) {
+        sample.eye = RV().vCameraPosition;
+        sample.direction = RV().vCameraDirection;
+        sample.up = RV().vCameraTop;
+        sample.model = model;
+        sample.sampled = sample.frame;
+        sample.openings = {};
+        FindOpenings(sample, model);
+    }
+    if (!patch) return;
 
-    // One step per frame: this is called from its own pass, but a second caller
-    // would otherwise double-blend and halve the effective hysteresis.
-    if (RV().frameIndex == s_frame) return;
-    s_frame = RV().frameIndex;
-    s_slot  = CommandManager.GetCurrentFrame() % kFramesInFlight;
+    // A nearby upright face next to a depth break is a good window/door jamb
+    // candidate. Prefer the near side of the break, never the distant exterior.
+    constexpr int cols = 9, rows = 3;
+    const float reach = _min(8.f, ps_r_ddgi_spacing * float(ps_r_ddgi_dim_xz) * 0.35f);
+    struct Hit { Fvector dir; float depth; bool upright; };
+    Hit hits[rows][cols]{};
+    CDB::COLLIDER query;
+    const Fvector& eye = RV().vCameraPosition;
+    for (int y = 0; y < rows; ++y) {
+        for (int x = 0; x < cols; ++x) {
+            auto& h = hits[y][x];
+            h.dir.set(RV().vCameraDirection);
+            h.dir.mad(RV().vCameraRight, (x - 4) * 0.21f);
+            h.dir.mad(RV().vCameraTop, (y - 1) * 0.24f);
+            h.dir.normalize_safe();
+            h.depth = reach + 1.f;
+            query.r_clear();
+            query.ray_query(CDB::OPT_ONLYNEAREST, model, eye, h.dir, reach);
+            if (!query.r_count()) continue;
+            const auto& hit = *query.r_begin();
+            h.depth = hit.range;
+            Fvector a, b, normal;
+            a.sub(hit.verts[1], hit.verts[0]);
+            b.sub(hit.verts[2], hit.verts[0]);
+            normal.crossproduct(a, b);
+            const float len2 = normal.square_magnitude();
+            h.upright = len2 > 1e-10f && normal.y * normal.y < 0.16f * len2;
+        }
+    }
+    float best = -1e6f;
+    for (int y = 0; y < rows; ++y) {
+        for (int x = 0; x < cols; ++x) {
+            const auto& h = hits[y][x];
+            if (!h.upright || h.depth < 0.25f) continue;
+            const float gap = _max(0.8f, 0.35f * h.depth);
+            const bool edge = (x && hits[y][x-1].depth > h.depth + gap) ||
+                (x+1 < cols && hits[y][x+1].depth > h.depth + gap) ||
+                (y && hits[y-1][x].depth > h.depth + gap) ||
+                (y+1 < rows && hits[y+1][x].depth > h.depth + gap);
+            float score = (edge ? 2.f : 0.f) - h.depth * 0.22f -
+                          float(abs(x-4)) * 0.24f - float(abs(y-1)) * 0.18f;
+            if (score <= best) continue;
+            best = score;
+            sample.valid = true;
+            sample.edge = edge;
+            sample.point.mad(eye, h.dir, h.depth - 0.20f);
+        }
+    }
+}
 
-    const int zone = VK::Prof::ZoneBegin(cmd, "DDGI");
+// World runs after Update. Consume only a consecutive frame's feedback.
+bool NeedsMark()
+{
+    return s_markMode >= 2 && s_frame == RV().frameIndex && s_markFrame != s_frame;
+}
+
+VkDescriptorSetLayout SharedMarkLayout()
+{
+    return NeedsMark() && s_markMode == 3 ? s_schedule.setLayout : VK_NULL_HANDLE;
+}
+
+static void BeforeTransfer(VkCommandBuffer cmd)
+{
+    VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+        VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+}
+
+static void AfterTransfer(VkCommandBuffer cmd)
+{
+    VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+}
+
+VkDescriptorSet BeginMark(VkCommandBuffer cmd)
+{
+    BeforeTransfer(cmd);
+    vkCmdFillBuffer(cmd, s_work.GetHandle(), kArgsBytes + sizeof(u32) * s_perCascade,
+                    sizeof(u32) * ((s_probeCount + 31) / 32), 0);
+    AfterTransfer(cmd);
+    s_markFrame = s_frame;
+    return s_workSets[s_slot];
+}
+
+void MarkDepth(VkCommandBuffer cmd, VkImageView depth, VkExtent2D size, const Fmatrix& viewProj)
+{
+    if (!NeedsMark() || !depth || !size.width || !size.height) return;
+    const int zone = VK::Prof::ZoneBegin(cmd, "World/DDGImark");
+    BeginMark(cmd);
+    VK::DescriptorWriter(s_demandSets[s_slot])
+        .UniformBuffer(0, s_consts[s_slot].GetHandle()).StorageBuffer(1, s_work.GetHandle())
+        .ImageSampler(2, depth, s_depthPoint).Flush();
+    Fmatrix inv;
+    inv.invert_44(viewProj);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_markDemand.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_markDemand.layout, 0, 1,
+                            &s_demandSets[s_slot], 0, nullptr);
+    vkCmdPushConstants(cmd, s_markDemand.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(inv), &inv);
+    vkCmdDispatch(cmd, (size.width + 31) / 32, (size.height + 31) / 32, 1);
+    VK::Prof::ZoneEnd(cmd, zone);
+}
+
+bool TracksGeometry() { return s_paged && Wanted(); }
+
+void GeometryChanged(const Fvector& center, float radius)
+{
+    if (TracksGeometry())
+        for (auto& pool : s_bricks)
+            pool.invalidate(center.x, center.y, center.z, radius);
+}
+
+namespace {
+struct ProbeFrame
+{
+    float scale, spacing0;
+    u32 detailCount;
+    bool relocOn;
+    bool compact;
+    int budget;
+    bool shLive, cubeLive, sampleQueue;
+    VkDescriptorSet texSet;
+    VkBuffer constsBuf;
+};
+}
+
+static const Fvector& PlaceProbeCascades(float spacing0, u32 indoor, u32 detailCount)
+{
+    const int paged = s_cascades > detailCount + 1 &&
+        !(s_dimXZ % 4) && !(s_dimY % 4) && s_perCascade <= BrickPool::capacity * 64 ? ps_r_ddgi_virtual : 0;
+    if (paged != s_paged) {
+        s_paged = paged;
+        s_needClear = true;
+    }
+    if (s_needClear) {
+        for (auto& pool : s_bricks) pool = {};
+        s_lightEvents = {};
+        s_trackLights = false;
+        if (ps_r_ddgi_virtual)
+            Msg("[VK DDGI] virtual %s: c=%u blocks=%u grid=%ux%ux%u",
+                paged == 2 ? "multi" : paged ? "on" : "unsupported", detailCount, s_perCascade / 64, s_dimXZ, s_dimY, s_dimXZ);
+        s_indoor = {};
+        s_local = {};
+        s_hold = 0.f;
+        s_parentReady = false;
+        s_updateTick = 0;
+        for (auto& h : s_haveBase) h = false;
+        if (s_unmeasured) s_unmeasured = (1u << s_cascades) - 1u;   // the number of levels may have changed
+    }
+    if (s_extraLevel) {
+        const float roof = VK::Tonemap_EnclosureSample();
+        const auto& hit = s_surface.cur();
+        const bool found = s_localLevel && hit.frame == s_frame && hit.valid;
+        if (s_localLevel) {
+            // Keep the world anchor through small view changes. Large changes
+            // have to persist before a new patch can displace a converged one.
+            if (found) {
+                if (!s_local.active()) {
+                    s_anchor = hit.point;
+                    s_candidate = hit.point;
+                    s_hold = 0.f;
+                } else if (hit.point.distance_to_sqr(s_anchor) > spacing0 * spacing0 * 9.f) {
+                    if (hit.point.distance_to_sqr(s_candidate) > spacing0 * spacing0 * 4.f) {
+                        s_candidate = hit.point;
+                        s_hold = 0.f;
+                    }
+                    s_hold += _min(0.1f, RV().fTimeDeltaReal);
+                    if (s_hold >= 0.18f) {
+                        s_anchor = s_candidate;
+                        s_hold = 0.f;
+                    }
+                } else s_hold = 0.f;
+            } else s_hold = 0.f;
+            const bool was = s_local.requested;
+            s_local.advance(false, found ? 1.f : 0.f, RV().fTimeDeltaReal);
+            if (!s_local.measured) s_haveBase[0] = false;
+            if (was != s_local.requested && ps_r_ddgi_sched_stats)
+                Msg("[VK DDGI] surface %s: edge=%d anchor=(%.2f %.2f %.2f) step=%.2f m",
+                    s_local.requested ? "enter" : "leave", int(found && hit.edge),
+                    s_anchor.x, s_anchor.y, s_anchor.z, spacing0);
+        }
+        const bool wasRequested = s_indoor.requested;
+        s_indoor.advance(ps_r_ddgi_adaptive == 2 || s_local.active(), roof, RV().fTimeDeltaReal);
+        if (!s_indoor.measured) s_haveBase[indoor] = false;
+        if (wasRequested != s_indoor.requested && ps_r_ddgi_sched_stats)
+            Msg("[VK DDGI] indoor detail %s: roof=%.2f spacing=%.2f m",
+                s_indoor.requested ? "enter" : "leave", roof, spacing0 * float(1u << indoor));
+    }
 
     // ---- which cascade updates this frame ---------------------------------
     // ONE per frame, round-robin. Tracing and blending every probe every frame is
     // what made this volume cost 0.65 ms where idTech 8 spends 0.08 for six
     // cascades; the fix there and here is the same — amortise.
     //
-    // r_ddgi_sched 1: cascade 0 on every other frame, the rest round-robin over the
-    // frames between. Cascade 0 is where the player stands and most of what they
+    // Ordinary levels (excluding detail): in near-first mode the nearest level
+    // gets every other ordinary turn, the rest round-robin over the
+    // turns between. The nearest level covers the player and most of what they
     // see; it also scrolls most often. With 4 cascades: 0 every 2 frames (was 4),
     // 1..3 every 6 (was 4). Two cascades or fewer: plain round-robin either way.
     {
-        const u64 t = s_updateTick++;
-        if (ps_r_ddgi_sched != 0 && s_cascades > 2)
-            s_cascThisFrame = (t & 1u) ? u32(1u + (t >> 1) % (s_cascades - 1)) : 0u;
-        else
-            s_cascThisFrame = u32(t % s_cascades);
+        const u32 offset = detailCount;
+        const u32 count = s_cascades - offset;
+        // One in four visits for the patch; the other three keep the original
+        // indoor/ordinary schedule. Never expose a child before its parent.
+        s_unmeasured &= ~((1u << offset) - 1u);   // the detail levels follow their own surface
+        if (s_away) {
+            s_cascThisFrame = _min(s_cascThisFrame, s_cascades - 1u);
+        } else if (s_unmeasured) {
+            // Widest first: a level takes its bounce from the one around it.
+            s_cascThisFrame = s_cascades - 1u;
+            while (!(s_unmeasured >> s_cascThisFrame & 1u)) --s_cascThisFrame;
+        } else if (s_localLevel && s_local.takeTurn(3, false, s_indoor.measured && s_indoor.weight >= 1.f)) {
+            s_cascThisFrame = 0;
+        } else if (s_extraLevel && s_indoor.takeTurn(count, ps_r_ddgi_sched != 0, s_parentReady)) {
+            s_cascThisFrame = indoor;
+        } else {
+            const u64 t = s_updateTick++;
+            const u32 level = ps_r_ddgi_sched != 0 && count > 2
+                ? ((t & 1u) ? u32(1u + (t >> 1) % (count - 1)) : 0u)
+                : u32(t % count);
+            s_cascThisFrame = offset + level;
+        }
     }
 
     // ---- window placement -------------------------------------------------
@@ -871,16 +1466,28 @@ void Update(VkCommandBuffer cmd)
     // re-measure it would re-point every one of its slots at a neighbour's position
     // — precisely the smear the toroidal addressing exists to prevent, just spread
     // over several frames instead of happening all at once.
-    const float spacing0 = _max(0.25f, ps_r_ddgi_spacing);
     const Fvector& cam = RV().vCameraPosition;
-    {
+    if (!s_away) {
         const u32   k  = s_cascThisFrame;
         const float sp = spacing0 * float(1u << k);
-        const s32 base[3] = {
-            s32(std::floor(cam.x / sp)) - s32(s_dimXZ / 2),
-            s32(std::floor(cam.y / sp)) - s32(s_dimY  / 2),
-            s32(std::floor(cam.z / sp)) - s32(s_dimXZ / 2),
-        };
+        s32 base[3];
+        const float camera[3] = { cam.x, cam.y, cam.z };
+        const float target[3] = { s_anchor.x, s_anchor.y, s_anchor.z };
+        for (int axis = 0; axis < 3; ++axis) {
+            const s32 dim = s32(axis == 1 ? s_dimY : s_dimXZ);
+            float pos = camera[axis];
+            if (s_localLevel && s_local.active() && k <= indoor) {
+                // Centre the patch on the wall. Move its parent only partway so
+                // the viewer remains covered. Clamp to the parent's real lattice.
+                pos = k == 0 ? target[axis] : (pos + target[axis]) * 0.5f;
+            }
+            base[axis] = s32(std::floor(pos / sp)) - dim / 2;
+            if (s_localLevel && k <= indoor && s_haveBase[k+1]) {
+                const s32 parent = 2 * s_base[k+1][axis];
+                const s32 margin = _min(2, (dim - 1) / 2);
+                base[axis] = _max(parent + margin, _min(parent + dim - 1 - margin, base[axis]));
+            }
+        }
         if (!s_haveBase[k]) {
             // First update (or after a wipe): declare the whole window new so every
             // probe takes its measurement whole instead of blending into garbage.
@@ -902,37 +1509,93 @@ void Update(VkCommandBuffer cmd)
     for (u32 k = 0; k < s_cascades; ++k)
         if (!s_haveBase[k])
             for (u32 i = 0; i < 3; ++i) { s_base[k][i] = kNoWindow; s_prevBase[k][i] = kNoWindow; }
+    return cam;
+}
 
-    // ---- probe relocation: the gate, and why toggling it wipes the field ----
-    // ⚠⚠ THE ATLAS AND THE OFFSETS ARE ONE MEASUREMENT. Every tile was integrated
-    // from wherever its probe stood, so switching relocation off does not restore
-    // the old picture — it leaves the atlas describing displaced probes while every
-    // reader places them back on the lattice, which is a state the renderer was
-    // never in. The honest answer to a toggle is to wipe and re-measure: it costs
-    // one cascade round (r_ddgi_cascades frames) and it makes an A/B mean something.
-    // Same class of trap as "A/B by the gate" in the gather notes — closed on the
-    // way in rather than diagnosed from a screenshot later.
-    const bool relocOn = (ps_r_ddgi_reloc != 0) && s_offsRows > 0;
-    if (s_relocWas != (relocOn ? 1 : 0)) {
-        if (s_relocWas >= 0) {
-            s_needClear = true;
-            for (auto& h : s_haveBase) h = false;
-            // Under r_ddgi_sched 1 the outer cascades come round every 2(n-1) frames.
-            const u32 roundFrames = (ps_r_ddgi_sched != 0 && s_cascades > 2) ? 2u * (s_cascades - 1u) : s_cascades;
-            Msg("[VK DDGI] probe relocation %s — field wiped, %u frames to re-measure every cascade",
-                relocOn ? "ON" : "off", roundFrames);
+static void UpdateProbeLights(Consts& c, ProbeFrame& frame, const Fvector& cam, u32 indoor,
+    const Fvector3& sunC, const Fvector3& skyC)
+{
+    // Compare exactly the prefix used for shading, before place() consumes
+    // pending changes. A zero cap must still retire last frame's lights.
+    const u32 wantLights = u32(_max(0, _min(int(kMaxRtLights), ps_r_ddgi_lights)));
+    const auto* frameLights = wantLights ? &Lights::CollectFrame(cam) : nullptr;
+    const u32 lightCount = frameLights ? _min(frameLights->count, wantLights) : 0;
+    const bool invalidate = s_paged && ps_r_ddgi_events;
+    const bool track = invalidate || ps_r_ddgi_dark_stability;
+    // Count visits separately: the scheduler interleaves levels and can pause one.
+    constexpr u32 settleVisits = 96;
+    // Enough to drop the old light; the shader then averages the new one.
+    constexpr u32 stepVisits = 8;
+    struct Window {
+        u32 remaining[kMaxCascades]{};
+        void open(u32 visits) { for (auto& n : remaining) n = visits; }
+        bool visit(u32 level) {
+            if (!remaining[level]) return false;
+            --remaining[level];
+            return true;
         }
-        s_relocWas = relocOn ? 1 : 0;
-        s_relocPrints = 0; s_relocSamples = 0;
-        s_relocSeen = s_relocBuried = s_relocMoved = s_relocOffMM = 0;
-        s_relocBackHits = s_relocHits = 0;
+    };
+    // An emitter entering or leaving the list opens a fast-blend window in its
+    // sphere, every time: a torch switched off inside the window of its own
+    // switch-on needs a full window too. Motion alone never opens one.
+    static float stepSphere[4]{};
+    static Window stepUntil;
+    const bool reset = track != s_trackLights || s_needClear;
+    if (reset) {
+        stepUntil = {};
+        s_trackLights = track;
+        s_lightEvents = {};
+        for (auto& pool : s_bricks)
+            for (auto& reason : pool.pending) reason &= 1;
     }
-
-    // ---- constants --------------------------------------------------------
-    Fvector  toSun; Fvector3 sunC, skyC;
-    SunSky(toSun, sunC, skyC);
-
-    Consts c{};
+    if (track) {
+        float nearest = FLT_MAX;
+        s_lightEvents.update(frameLights, lightCount, [&](const Lights::GpuLight& light, bool edge) {
+            if (invalidate)
+                for (auto& pool : s_bricks)
+                    pool.invalidateLight(light.pos, light.color, light.dir);
+            if (!edge || reset || !ps_r_ddgi_dark_stability) return;
+            const float* p = light.pos;
+            const float x = p[0]-cam.x, y = p[1]-cam.y, z = p[2]-cam.z;
+            const float d2 = x*x + y*y + z*z;
+            if (d2 >= p[3]*p[3] || d2 >= nearest) return;
+            nearest = d2;
+            memcpy(stepSphere, p, sizeof(stepSphere));
+            stepUntil.open(stepVisits);
+        });
+        if (stepUntil.visit(s_cascThisFrame) && ps_r_ddgi_dark_stability)
+            memcpy(c.lightStep, stepSphere, sizeof(stepSphere));
+    }
+    // The outer dense cascade is the fallback for holes and volume fade.
+    // Only move a pool on its own trace turn, just like a dense window. A page is new only once:
+    // moved without being traced, it would pass the old place's light for its own.
+    const u32 endPaged = s_paged == 2 ? s_cascades - 1 : frame.detailCount + (s_paged == 1);
+    for (u32 k = frame.detailCount; k < endPaged; ++k) {
+        auto& pool = s_bricks[k];
+        if (s_cascThisFrame == k && !s_away) {
+            const auto& dir = RV().vCameraDirection;
+            pool.place(s_dimXZ, s_dimY, frame.spacing0 * float(1u << k),
+                cam.x, cam.y, cam.z, dir.x, dir.z, ps_r_ddgi_events == 2);
+            if (ps_r_ddgi_sched_stats && pool.visits % 60 == 0)
+                Msg("[VK DDGI] bricks c%u visits=%u replaced=%u changes=%u refreshed=%u",
+                    k, pool.visits, pool.replaced, pool.events, pool.refreshed);
+            if (track && ps_r_ddgi_sched_stats && pool.visits % 60 == 0) {
+                int quiet = 0;
+                for (int i = 0; i < pool.count(); ++i)
+                    if (pool.tags[i].flags & 256) ++quiet;
+                Msg("[VK DDGI] events c%u added=%u changed=%u removed=%u lightRefresh=%u quiet=%d/%d",
+                    k, s_lightEvents.added, s_lightEvents.changed, s_lightEvents.removed,
+                    pool.lightRefresh, quiet, pool.count());
+            }
+        }
+        if (pool.width) {
+            c.prevBase[1][3] |= 1 << k;
+            memcpy(c.bricks[k], pool.tags, sizeof(pool.tags));
+        }
+    }
+    frame.compact = ps_r_ddgi_sched >= 2 && !s_needClear && s_markFrame != ~0ull &&
+                         s_markFrame + 1 == s_frame && ps_r_ddgi_show_rays <= 0;
+    frame.budget = _max(0, _min(int(s_perCascade), ps_r_ddgi_budget));
     for (u32 k = 0; k < kMaxCascades; ++k) {
         const u32 kk = _min(k, s_cascades - 1);   // unused slots mirror the last live one
         for (u32 i = 0; i < 3; ++i) {
@@ -940,6 +1603,30 @@ void Update(VkCommandBuffer cmd)
             c.prevBase[k][i] = s_prevBase[kk][i];
         }
     }
+    // Suppress the child during its first trace (feedback still sees the parent).
+    // Start fading it in only after both atlas blends have actually run.
+    if (s_extraLevel)
+        c.base[indoor][3] = 1024 - s32(s_indoor.weight * 1024.f + 0.5f);
+    if (s_localLevel)
+        c.base[0][3] = 1024 - s32(s_local.weight * 1024.f + 0.5f);
+    // prevBase.xyz remains the old lattice origin. Only the irradiance blend
+    // reads this padding word, so the constants layout stays unchanged.
+    // A real daylight step invalidates the old sampling uncertainty. Keep
+    // ordinary dark stabilization while budgeted probes catch up.
+    static float previousSun = 0.f, previousSky = 0.f;
+    static Window daylightStepUntil;
+    const auto daylightStep = [](float now, float old) {
+        return fabsf(now - old) > 0.25f * _max(0.001f, _max(now, old));
+    };
+    const float sunSum = sunC.x + sunC.y + sunC.z;
+    const float skySum = skyC.x + skyC.y + skyC.z;
+    if (s_needClear)
+        daylightStepUntil = {};
+    else if (daylightStep(sunSum, previousSun) || daylightStep(skySum, previousSky))
+        daylightStepUntil.open(settleVisits);
+    previousSun = sunSum;
+    previousSky = skySum;
+    c.prevBase[0][3] = ps_r_ddgi_dark_stability ? (daylightStepUntil.visit(s_cascThisFrame) ? 1 : 2) : 0;
     c.dims[0] = s32(s_dimXZ); c.dims[1] = s32(s_dimY); c.dims[2] = s32(s_dimXZ);
     c.dims[3] = s32(s_rayStride);   // the run length per probe: [fixed | rotated]
     c.layout_[0] = s32(s_ppr);
@@ -948,7 +1635,7 @@ void Update(VkCommandBuffer cmd)
     c.casc[1]    = s32(s_perCascade);
     // w was the reserved slot; it now carries the GI albedo boost x256 (r_rt_albedo).
     // Integer because widening the block would move every field after it.
-    c.casc[3]    = s32(_max(0.25f, _min(3.f, ps_r_rt_albedo)) * 256.f + 0.5f);
+    c.casc[3]    = ps_r_gi_balance ? 256 : s32(_max(0.25f, _min(3.f, ps_r_rt_albedo)) * 256.f + 0.5f);
 
     // ---- dynamic lights for the RT world ----------------------------------
     // Until this existed the probes knew the sun and the sky and nothing else, so a
@@ -956,26 +1643,45 @@ void Update(VkCommandBuffer cmd)
     //
     // ⚠ NOT the cluster grid: that binning is tied to the view frustum and a probe
     // ray leaves it immediately. This is the same nearest-first world-space list the
-    // raster's UBO fallback uses, taken whole. idTech 8 needs a cascaded world grid
-    // because it bins 4000 lights; the engine collects a few dozen, and a flat loop
-    // beats any structure built to accelerate one.
+    // raster's UBO fallback uses. Rebuild conservative masks for ALL resident
+    // pages each frame: the light order can change even if no probe scrolls.
     //
     // ⭐CollectFrame is idempotent per RV().frameIndex. This pass runs before
     // Pass_SunShadow, so DDGI now happens to be the first caller — same result, and
     // it means the probes see THIS frame's lights, not last frame's.
     {
-        const u32 want = u32(_max(0, _min(int(kMaxRtLights), ps_r_ddgi_lights)));
+        const u32 want = wantLights;
         u32 n = 0, collected = 0;
-        if (want > 0) {
-            const auto& FL = Lights::CollectFrame(cam);
+        if (frameLights) {
+            const auto& FL = *frameLights;
             collected = FL.count;
-            n = _min(FL.count, want);
-            if (n > 0)
-                if (void* dst = s_lights[s_slot].Map()) {
-                    memcpy(dst, FL.gpu, size_t(n) * sizeof(Lights::GpuLight));
+            if (collected) {
+                if (auto* dst = static_cast<LightBuffer*>(s_lights[s_slot].Map())) {
+                    n = lightCount;
+                    memcpy(dst->lights, FL.gpu, size_t(n) * sizeof(Lights::GpuLight));
+                    if (s_paged == 2 && c.prevBase[1][3]) {
+                        c.prevBase[2][3] = 1;
+                        for (u32 k = frame.detailCount; k < endPaged; ++k) {
+                            const auto& pool = s_bricks[k];
+                            u32 pairs = 0;
+                            for (int i = 0; i < pool.count(); ++i) {
+                                auto& mask = dst->masks[k][i];
+                                memset(mask, 0, sizeof(mask));
+                                for (u32 j = 0; j < n; ++j) {
+                                    if (!pool.intersectsLight(i, FL.gpu[j].pos)) continue;
+                                    mask[j / 32] |= 1u << (j % 32);
+                                    ++pairs;
+                                }
+                            }
+                            if (ps_r_ddgi_sched_stats && k == s_cascThisFrame && pool.visits % 60 == 0)
+                                Msg("[VK DDGI] light bins c%u pairs=%u/%u lights=%u",
+                                    k, pairs, n * pool.count(), n);
+                        }
+                    }
                     s_lights[s_slot].Flush();
                     s_lights[s_slot].Unmap();
                 }
+            }
         }
         c.casc[2] = s32(n);
         // Say it out loud when the number changes. Without this, "dynamic lights in
@@ -988,6 +1694,11 @@ void Update(VkCommandBuffer cmd)
                 n, collected, want);
         }
     }
+}
+
+static void FillProbeConstants(Consts& c, ProbeFrame& frame, const Fvector& cam, const bool& angular,
+    const Fvector& toSun, const Fvector3& sunC, const Fvector3& skyC)
+{
     // ⭐THE PROBES INTEGRATE THE SAME SKY THE SURFACES DO. When vk_ibl has projected
     // the SH9 coefficients, a missed ray comes home with shIrradianceC(dir) — the
     // exact function skyAmbient() calls in every forward receiver — scaled by the
@@ -996,11 +1707,11 @@ void Update(VkCommandBuffer cmd)
     // adding to it: two estimates of the same quantity, agreeing on magnitude, so
     // the blend measures GI and not exposure. Until the projection lands, the flat
     // env hemi colour below stands in.
-    const bool shLive   = (IBL::GetSHBuffer() != VK_NULL_HANDLE) && IBL::SHReady();
-    const bool cubeLive = (IBL::GetSpecView() != VK_NULL_HANDLE) && IBL::Ready();
-    c.layout_[1] = shLive   ? 1 : 0;
-    c.layout_[2] = cubeLive ? 1 : 0;
-    c.grid[0] = spacing0;   // cascade 0; cascade c is spacing0 << c
+    frame.shLive   = (IBL::GetSHBuffer() != VK_NULL_HANDLE) && IBL::SHReady();
+    frame.cubeLive = (IBL::GetSpecView() != VK_NULL_HANDLE) && IBL::Ready();
+    c.layout_[1] = frame.shLive   ? 1 : 0;
+    c.layout_[2] = frame.cubeLive ? 1 : 0;
+    c.grid[0] = frame.spacing0;   // cascade 0; cascade c is spacing0 << c
 
     // RTXGI-conformance switches and classification (see DDGIConstsBlock).
     c.fix[0] = 1;   // probe-ray hits take their sky from the field (RTXGI)
@@ -1011,8 +1722,17 @@ void Update(VkCommandBuffer cmd)
     c.classify[0] = 0;
     c.classify[1] = 8;
     c.classify[2] = s32(s_cascUpdates[s_cascThisFrame]++ & 0x3FFFFFFFu);
+    frame.sampleQueue = frame.compact && ps_r_ddgi_sched_stats && c.classify[2] % 60 == 1;
+    // Relocation without a fixed set consumes the full rotated strip. Keep
+    // that path, direct dispatch and ray debug on their original layout.
+    if (frame.compact && ps_r_ddgi_adaptive_rays && s_fixedRays && s_rayCount >= 16)
+        c.prevBase[3][3] = s32(s_rayCount / 2);
+    if (frame.compact && ps_r_ddgi_guiding && s_fixedRays && s_rayCount >= 16)
+        c.prevBase[4][3] = ps_r_ddgi_guiding == 3 && s_levelWords.empty() ? 1 : ps_r_ddgi_guiding;
+    c.classify[3] = frame.compact ? (frame.sampleQueue ? -1 : 1) * (frame.budget + 1) : 0;
     c.grid[1] = _max(0.f, _min(0.995f, ps_r_ddgi_hysteresis));
-    c.grid[2] = ps_r_ddgi_norm_bias;
+    // Receivers multiply both biases by 2^level. Compensate for the index shift.
+    c.grid[2] = ps_r_ddgi_norm_bias * frame.scale;
     c.grid[3] = _max(1.f, ps_r_ddgi_depth_sharp);
     RandomQuat(c.rayRot);
     c.sunDir[0] = toSun.x; c.sunDir[1] = toSun.y; c.sunDir[2] = toSun.z;
@@ -1041,7 +1761,7 @@ void Update(VkCommandBuffer cmd)
     // the point), so cascade c is useful exactly while that inner boundary is still
     // inside the traced world.
     {
-        const float half0 = 0.5f * float(s_dimXZ) * spacing0;   // cascade 0's half-extent
+        const float half0 = 0.5f * float(s_dimXZ) * frame.spacing0;   // cascade 0's half-extent
         const float world = RTScene::Coverage();                // bubble half-extent, drift aside
         // Where cascade k's OWN shell begins: the previous cascade's half-extent,
         // because ddgiSampleIrradiance always answers from the finest cascade that
@@ -1069,7 +1789,8 @@ void Update(VkCommandBuffer cmd)
                     shellStart(useful), world,
                     // ...faster because every REMAINING cascade is re-measured every
                     // `useful` frames instead of every s_cascades.
-                    useful, 100.f * (float(s_cascades) / float(useful) - 1.f));
+                    (useful > frame.detailCount ? useful - frame.detailCount : 1u),
+                    100.f * (float(s_cascades) / float(useful) - 1.f));
             } else {
                 // Every shell STARTS inside the world, but the outermost one can still
                 // stick out past it — so report the covered fraction rather than a
@@ -1088,28 +1809,38 @@ void Update(VkCommandBuffer cmd)
     c.sunColor[0] = sunC.x; c.sunColor[1] = sunC.y; c.sunColor[2] = sunC.z;
     c.sunColor[3] = EnvLight::AmbientScale();
     c.skyColor[0] = skyC.x; c.skyColor[1] = skyC.y; c.skyColor[2] = skyC.z;
-    c.skyColor[3] = ps_r_ddgi_energy;
+    c.skyColor[3] = ps_r_gi_balance ? 1.f : ps_r_ddgi_energy;
+    // Match sequence stamps by renderer frame. Sample the inputs actually
+    // submitted, including the last completed optional sky projection.
+    static bool recording = false;
+    const bool capture = ps_r_gi_sequence || ps_r_gi_reference;
+    if (capture && (!recording || (s_frame & 31u) == 0)) {
+        float sh[36]{};
+        const bool mirror = ps_r_sky_sh_debug && IBL::ReadSHMirror(sh);
+        const auto& env = ES();
+        Msg("[VK GI Input] frame=%u sections=%s/%s mix=%.6f dir=%.6f,%.6f,%.6f sun=%.6f,%.6f,%.6f sky=%.6f,%.6f,%.6f ambient=%.6f sh=%d mirror=%d L0=%.6f,%.6f,%.6f",
+            u32(s_frame), env.Current[0] ? env.Current[0]->m_identifier.c_str() : "-",
+            env.Current[1] ? env.Current[1]->m_identifier.c_str() : "-",
+            env.CurrentEnv ? env.CurrentEnv->weight : 0.f,
+            toSun.x, toSun.y, toSun.z, sunC.x, sunC.y, sunC.z, skyC.x, skyC.y, skyC.z,
+            c.sunColor[3], c.layout_[1], int(mirror), sh[0], sh[1], sh[2]);
+    }
+    recording = capture;
     // CASCADE 0's distance ceiling. The shaders scale it per cascade through
     // ddgiProbeDist() — a ceiling shorter than a cascade's own cell diagonal makes
     // the Chebyshev test reject the far corner of every cell that cascade owns, and
     // that is what capped how sparse the ladder could be made. 24 m is 24x cascade
     // 0's cell and unchanged for every cascade whose cell is under 6 m.
     c.params[0] = _min(ps_r_ddgi_probe_dist, reach);
-    c.params[1] = ps_r_ddgi_view_bias;
+    c.params[1] = ps_r_ddgi_view_bias * frame.scale;
     c.params[2] = ps_r_ddgi_clamp;
     c.params[3] = _max(0.f, _min(1.f, ps_r_ddgi_bounce));   // multi-bounce feedback (0 = single bounce)
     c.reloc[0]  = s32(s_offsRow0);
     c.reloc[1]  = s32(s_offsW);
-    c.reloc[2]  = relocOn ? 1 : 0;
-    // ⭐WHERE THE FOREST STARTS. Both structures are built over ONE soup with the
-    // opaque triangles first, so a triangle index past this boundary IS a leaf card
-    // — which is how the trace tells relocation that a hit is not a wall. Asked of
-    // the BUBBLE (UsingRenderGeometry), not of r_rt_src: the cvar can be flipped
-    // several frames before the structure is rebuilt, and a boundary that does not
-    // match the soup in the BVH would mislabel every hit past it. 0 on the collision
-    // path, where there are no cutouts at all.
-    c.reloc[3]  = RTScene::UsingRenderGeometry()
-                ? s32(_min(RTWorld::OpaqueTris(), RTScene::TriCount())) : 0;
+    c.reloc[2]  = frame.relocOn ? 1 : 0;
+    // The published slot owns the split. The worker may already be selecting the next one.
+    // Collision geometry is all opaque. A cutout-only render cut has zero opaque triangles.
+    c.reloc[3] = s32(RTScene::OpaqueTris());
 
     // ⭐WHERE the reflectance correction applies, which is the half r_rt_albedo was
     // missing. The diffuse maps of this game were authored for an engine with NO GI,
@@ -1156,7 +1887,7 @@ void Update(VkCommandBuffer cmd)
         const float t = _max(0.f, _min(1.f, logf(kDay / _max(lOut, 1e-4f)) / logf(kDay / kNight)));
         const float bDay   = _max(0.25f, _min(6.f, ps_r_gi_indoor));
         const float bNight = _max(0.25f, _min(6.f, ps_r_gi_indoor_night));
-        c.indoor[0] = bDay + (bNight - bDay) * t;
+        c.indoor[0] = ps_r_gi_balance ? 1.f : bDay + (bNight - bDay) * t;
         s_indoorBoostNow = c.indoor[0];   // the pixel debugger reads it per dump
 
         // ⭐SAY IT OUT LOUD WHEN IT MOVES. The boost is now driven by the weather, so
@@ -1188,65 +1919,39 @@ void Update(VkCommandBuffer cmd)
     c.edge[2] = (ps_r_gather_scache_blur != 0) ? 1.f : 0.f;
     // Extra rays on curved depth — the LAST word of the tail vec4, parked off. When
     // this one is spent the next feature appends a new vec4, same rule.
-    c.edge[3] = 0.f;
+    // Negative = balanced transport. -2 opaque calibration, -3 leaf, -4 rectangular proposals.
+    c.edge[3] = ColorSpace::Active() ? -float(ps_r_gi_balance) : (ps_r_gi_balance ? -1.f : 0.f);
     // Lazy lattice, world-cache query inside the gather, the second (indoor) trace
     // per pixel — a NEW tail vec4, so exe and .spv go in pairs. All three on.
     c.edge2[0] = 1.f;
     c.edge2[1] = 1.f;
     c.edge2[2] = 1.f;
-    c.edge2[3] = 0.f;
+    // Internal layer 29 uses the first-bounce split on white surfaces.
+    // Layer 31 isolates reflected sun in the WRC diagnostic plane only.
+    c.edge2[3] = angular ? 30.f :
+        (ps_r_gi_debug == 3 && ps_r_gi_patch == 6) ? 31.f :
+        (ps_r_gi_debug == 3 && (ps_r_gi_patch == 2 || ps_r_gi_patch == 4)) ? 29.f : float(ps_r_gi_debug);
+}
 
-    if (void* dst = s_consts[s_slot].Map()) {
-        memcpy(dst, &c, sizeof(c));
-        s_consts[s_slot].Flush();
-        s_consts[s_slot].Unmap();
-    } else {
-        VK::Prof::ZoneEnd(cmd, zone);
-        return;
-    }
-
-    // ---- first use: the atlases hold undefined memory ----------------------
-    if (s_needClear) {
-        // ⚠EXPLICIT stages, not the layout-derived overload. A layout transition IS
-        // a write, and the derived form answers "compute storage read|write" for
-        // GENERAL — which does not cover the transfer clear that follows, so the
-        // clear raced the transition (SYNC-HAZARD-WRITE-AFTER-WRITE, caught 21-08).
-        VK::ImageBarrier(cmd, s_irrImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-                         VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        VK::ImageBarrier(cmd, s_depImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-                         VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        const VkClearColorValue zero{};
-        VkImageSubresourceRange rng{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        vkCmdClearColorImage(cmd, s_irrImg, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
-        vkCmdClearColorImage(cmd, s_depImg, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
-        VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                          VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        s_needClear = false;
-    }
-
-    // Everything above is upkeep the preview needs too. From here on it is the
-    // volume proper, which only runs when the volume is on and has a bubble.
-    if (!Wanted() || !RTScene::Ready()) { VK::Prof::ZoneEnd(cmd, zone); return; }
-
-    const VkAccelerationStructureKHR tlas = RTScene::TLAS();
+static bool PrepareProbeDescriptors(VkCommandBuffer cmd, int zone, const Consts& c, ProbeFrame& frame,
+    const Fvector& toSun, const Fvector3& sunC, const Fvector3& skyC)
+{
+    const VkAccelerationStructureKHR tlas = RTDyn::GITLAS();
     const VkBuffer vertsBuf = RTScene::VertexBuffer();
     const VkBuffer matsBuf  = RTScene::MaterialBuffer();
     const VkBuffer albBuf   = RTScene::AlbedoBuffer();
     // The trace shader samples the diffuse array unconditionally (the choice
     // between texture and constant is per material, in the table), so an
     // unpublished set means no trace this frame rather than a duller one.
-    const VkDescriptorSet texSet = RTWorld::TexSet();
-    if (!tlas || !vertsBuf || !matsBuf || !albBuf || !texSet) { VK::Prof::ZoneEnd(cmd, zone); return; }
+    frame.texSet = RTWorld::TexSet();
+    if (!tlas || !vertsBuf || !matsBuf || !albBuf || !frame.texSet) { VK::Prof::ZoneEnd(cmd, zone); return false; }
 
     // ---- descriptors ------------------------------------------------------
-    const VkBuffer constsBuf = s_consts[s_slot].GetHandle();
+    frame.constsBuf = s_consts[s_slot].GetHandle();
     const VkBuffer raysBuf   = s_rays.GetHandle();
-    const VkBuffer    shBuf   = shLive ? IBL::GetSHBuffer() : s_shDummy.GetHandle();
-    const VkImageView cubeView = cubeLive ? IBL::GetSpecView() : s_skyFallback->GetView();
-    const VkSampler   cubeSamp = cubeLive ? IBL::GetSampler()  : s_cubeSampler;
+    const VkBuffer    shBuf   = frame.shLive ? IBL::GetSHBuffer() : s_shDummy.GetHandle();
+    const VkImageView cubeView = frame.cubeLive ? IBL::GetSpecView() : s_skyFallback->GetView();
+    const VkSampler   cubeSamp = frame.cubeLive ? IBL::GetSampler()  : s_cubeSampler;
 
     // ---- world radiance cache ---------------------------------------------
     // HERE, and not in a pass of its own, for two reasons that both matter:
@@ -1259,11 +1964,15 @@ void Update(VkCommandBuffer cmd)
     // It also ensures the four buffers the trace set binds below exist at all.
     {
         WRC::ShadeInputs wi;
+        wi.levelGuiding = c.prevBase[4][3] == 3;
+        wi.sunDir     = toSun;
+        wi.sunRGB     = sunC;
+        wi.skyRGB.set(skyC.x * c.sunColor[3], skyC.y * c.sunColor[3], skyC.z * c.sunColor[3]);
         wi.tlas       = tlas;
         wi.verts      = vertsBuf;
         wi.mats       = matsBuf;
         wi.albedo     = albBuf;
-        wi.ddgiConsts = constsBuf;
+        wi.ddgiConsts = frame.constsBuf;
         wi.skySH      = shBuf;
         wi.skyCube    = cubeView;
         wi.skyCubeSmp = cubeSamp;
@@ -1271,7 +1980,7 @@ void Update(VkCommandBuffer cmd)
         wi.dep        = s_depView;
         wi.ddgiSmp    = s_sampler;
         wi.lights     = s_lights[s_slot].GetHandle();
-        wi.texSet     = texSet;
+        wi.texSet     = frame.texSet;
         WRC::Update(cmd, wi);
     }
     const VkBuffer wrcConsts = WRC::ConstsBuffer();
@@ -1280,10 +1989,10 @@ void Update(VkCommandBuffer cmd)
     const VkBuffer wrcCtrl   = WRC::CtrlBuffer();
     // The trace shader declares all four unconditionally, so a null here is not a
     // duller frame, it is an invalid descriptor set. Skip the trace instead.
-    if (!wrcConsts || !wrcCells || !wrcList || !wrcCtrl) { VK::Prof::ZoneEnd(cmd, zone); return; }
+    if (!wrcConsts || !wrcCells || !wrcList || !wrcCtrl) { VK::Prof::ZoneEnd(cmd, zone); return false; }
     {
         const VkBuffer hintsBuf = s_relocHints.GetHandle();
-        BoundRT want{ tlas, vertsBuf, matsBuf, albBuf, constsBuf, raysBuf, shBuf,
+        BoundRT want{ tlas, vertsBuf, matsBuf, albBuf, frame.constsBuf, raysBuf, shBuf,
                       cubeView, s_irrView, s_depView,
                       wrcConsts, wrcCells, wrcList, wrcCtrl, hintsBuf };
         if (memcmp(&s_boundTrace[s_slot], &want, sizeof(want)) != 0) {
@@ -1294,7 +2003,7 @@ void Update(VkCommandBuffer cmd)
 
             const VkDescriptorBufferInfo bufs[6] = {
                 { vertsBuf, 0, VK_WHOLE_SIZE }, { matsBuf, 0, VK_WHOLE_SIZE }, { albBuf, 0, VK_WHOLE_SIZE },
-                { constsBuf, 0, sizeof(Consts) }, { raysBuf, 0, VK_WHOLE_SIZE }, { shBuf, 0, VK_WHOLE_SIZE } };
+                { frame.constsBuf, 0, sizeof(Consts) }, { raysBuf, 0, VK_WHOLE_SIZE }, { shBuf, 0, VK_WHOLE_SIZE } };
             const VkDescriptorType types[6] = {
                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -1347,9 +2056,9 @@ void Update(VkCommandBuffer cmd)
     for (u32 k = 0; k < 2; ++k) {
         const u32 idx = s_slot * 2 + k;
         const VkImageView img = k ? s_depView : s_irrView;
-        BoundBlend want{ constsBuf, raysBuf, img, s_irrView };
+        BoundBlend want{ frame.constsBuf, raysBuf, img, s_irrView };
         if (memcmp(&s_boundBlend[idx], &want, sizeof(want)) != 0) {
-            const VkDescriptorBufferInfo cb{ constsBuf, 0, sizeof(Consts) };
+            const VkDescriptorBufferInfo cb{ frame.constsBuf, 0, sizeof(Consts) };
             const VkDescriptorBufferInfo rb{ raysBuf, 0, VK_WHOLE_SIZE };
             const VkDescriptorImageInfo  ii{ VK_NULL_HANDLE, img, VK_IMAGE_LAYOUT_GENERAL };
             // Binding 3 is always the IRRADIANCE atlas: the relocation strip lives
@@ -1375,9 +2084,9 @@ void Update(VkCommandBuffer cmd)
     {
         const VkBuffer statsBuf = s_relocStats[s_slot].GetHandle();
         const VkBuffer hintsBuf = s_relocHints.GetHandle();
-        BoundReloc want{ constsBuf, raysBuf, statsBuf, hintsBuf, s_irrView };
+        BoundReloc want{ frame.constsBuf, raysBuf, statsBuf, hintsBuf, s_irrView };
         if (memcmp(&s_boundReloc[s_slot], &want, sizeof(want)) != 0) {
-            const VkDescriptorBufferInfo cb{ constsBuf, 0, sizeof(Consts) };
+            const VkDescriptorBufferInfo cb{ frame.constsBuf, 0, sizeof(Consts) };
             const VkDescriptorBufferInfo rb{ raysBuf, 0, VK_WHOLE_SIZE };
             const VkDescriptorImageInfo  ii{ VK_NULL_HANDLE, s_irrView, VK_IMAGE_LAYOUT_GENERAL };
             const VkDescriptorBufferInfo sb{ statsBuf, 0, VK_WHOLE_SIZE };
@@ -1398,16 +2107,114 @@ void Update(VkCommandBuffer cmd)
             s_boundReloc[s_slot] = want;
         }
     }
+    return true;
+}
+
+static void ScheduleProbes(VkCommandBuffer cmd, VkBuffer work, const Consts& c, const ProbeFrame& frame, const Fvector& cam)
+{
+    // Low byte of each history word stores the error score. Upper bits hold
+    // the directional proposal. Invalidate both on mode changes or direct draws.
+    if (c.prevBase[4][3] == 3 && s_uploadOpenings && !s_levelWords.empty()) {
+        BeforeTransfer(cmd);
+        const VkDeviceSize base = kArgsBytes + sizeof(u32) * (s_perCascade + (s_probeCount + 31)/32 + s_probeCount);
+        for (size_t i=0; i<s_levelWords.size(); i+=16384) {
+            const size_t n = _min(size_t(16384), s_levelWords.size()-i);
+            vkCmdUpdateBuffer(cmd,work,base+i*sizeof(u32),n*sizeof(u32),s_levelWords.data()+i);
+        }
+        AfterTransfer(cmd);
+        s_uploadOpenings = false;
+    }
+    const int historyMode = (c.prevBase[3][3] ? 1 : 0) | (c.prevBase[4][3] ? 2 : 0);
+    if (historyMode && historyMode != s_rayHistoryMode) {
+        BeforeTransfer(cmd);
+        vkCmdFillBuffer(cmd, work, kArgsBytes + sizeof(u32) * (s_perCascade + (s_probeCount + 31) / 32),
+                        sizeof(u32) * s_probeCount, 0);
+        AfterTransfer(cmd);
+    }
+    s_rayHistoryMode = historyMode;
+    // The frame slot fence has already completed. Never wait for a fresh GPU sample.
+    auto& readback = s_queueStats[s_slot];
+    if (s_pendingStats[s_slot] && ps_r_ddgi_sched_stats) {
+        if (const auto* v = static_cast<const u32*>(readback.Map())) {
+            readback.Invalidate();
+            Msg("[VK DDGI] queue c%u budget=%d probes=%u/%u new=%u visible=%u/%u background=%u raySlots=%u/%u",
+                v[0], s_sampleBudget[s_slot], v[2], v[1], v[4], v[6], v[5], v[7], v[2] * v[3], v[1] * v[3]);
+            if (v[9])
+                Msg("[VK DDGI] ray trades c%u pairs=%u eligible=%u delta=%u transferred=%u",
+                    v[0], v[8], v[2] - v[4], v[9], v[8] * v[9]);
+            if (s_sampleGuiding[s_slot])
+                Msg("[VK DDGI] guiding c%u probes=%u/%u portal=%u", v[0], v[11], v[2], v[10]);
+            readback.Unmap();
+        }
+    }
+    s_sampleGuiding[s_slot] = c.prevBase[4][3] != 0;
+    s_pendingStats[s_slot] = frame.sampleQueue;
+    s_sampleBudget[s_slot] = frame.budget;
+    VK::DescriptorWriter(s_workSets[s_slot]).UniformBuffer(0, frame.constsBuf).StorageBuffer(1, work)
+        .StorageBuffer(2, readback.GetHandle()).Flush();
+    s_markMode = ps_r_ddgi_sched;
+    if (frame.compact) {
+        const int z = VK::Prof::ZoneBegin(cmd, "DDGI/Schedule");
+        // Read the last mark and reuse the previous queue only after indirect consumers finish.
+        VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        const auto& sample = s_surface.cur();
+        const Openings empty{};
+        const auto& openings = c.prevBase[4][3] == 2 && sample.frame == s_frame && sample.model
+            ? sample.openings : empty;
+        vkCmdPushConstants(cmd, s_schedule.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Openings), &openings);
+        if (frame.sampleQueue && c.prevBase[4][3] == 3 && s_cascThisFrame == frame.detailCount) {
+            const u32 start = s_levelWords[4096];
+            int close = 0;
+            for (size_t i=start; i<s_levelWords.size(); i+=8) {
+                Opening p;
+                memcpy(&p, s_levelWords.data()+i, sizeof(p));
+                if (p.center.distance_to_sqr(cam) > 36.f) continue;
+                ++close;
+                if (close <= 32)
+                    Msg("[VK DDGI] level aperture (%.2f %.2f %.2f) width=%.2f clear=%.0f",
+                        p.center.x,p.center.y,p.center.z,p.width,p.samples);
+            }
+            Msg("[VK DDGI] level nearby=%d",close);
+        }
+        if (frame.sampleQueue && c.prevBase[4][3] == 2 && s_cascThisFrame == frame.detailCount) {
+            const auto& p = openings.slots[0];
+            Msg("[VK DDGI] openings first=(%.2f %.2f %.2f) width=%.2f rows=%.0f second=%.2f",
+                p.center.x, p.center.y, p.center.z, p.width, p.samples, openings.slots[1].width);
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_schedule.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_schedule.layout, 0, 1,
+                                &s_workSets[s_slot], 0, nullptr);
+        vkCmdDispatch(cmd, 1, 1, 1);
+        if (frame.sampleQueue)
+            VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
+        VK::Prof::ZoneEnd(cmd, z);
+    }
+}
+
+static void DispatchProbes(VkCommandBuffer cmd, VkBuffer work, const ProbeFrame& frame, const Fvector& cam)
+{
+    auto dispatch = [&](VkPipelineLayout layout, u32 set, u32 index, u32 groups) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, set, 1,
+                                &s_workSets[s_slot], 0, nullptr);
+        if (frame.compact) vkCmdDispatchIndirect(cmd, work, index * sizeof(VkDispatchIndirectCommand));
+        else vkCmdDispatch(cmd, groups, 1, 1);
+    };
 
     // ---- trace ------------------------------------------------------------
     {
         const int z = VK::Prof::ZoneBegin(cmd, "DDGI/Trace");
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tracePipe);
-        const VkDescriptorSet sets[2] = { s_traceSets[s_slot], texSet };
+        const VkDescriptorSet sets[2] = { s_traceSets[s_slot], frame.texSet };
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tracePipeLayout, 0, 2,
                                 sets, 0, nullptr);
         const u32 total  = s_perCascade * s_rayStride;   // one cascade per frame, fixed rays included
-        vkCmdDispatch(cmd, (total + 63) / 64, 1, 1);
+        dispatch(s_tracePipeLayout, 2, 0, (total + 63) / 64);
         VK::Prof::ZoneEnd(cmd, z);
     }
     VK::ComputeBarrier(cmd);
@@ -1420,12 +2227,12 @@ void Update(VkCommandBuffer cmd)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_blendIrrPipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_blendPipeLayout, 0, 1,
                                 &s_blendSets[s_slot * 2 + 0], 0, nullptr);
-        vkCmdDispatch(cmd, s_perCascade, 1, 1);
+        dispatch(s_blendPipeLayout, 1, 1, s_perCascade);
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_blendDepPipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_blendPipeLayout, 0, 1,
                                 &s_blendSets[s_slot * 2 + 1], 0, nullptr);
-        vkCmdDispatch(cmd, s_perCascade, 1, 1);
+        dispatch(s_blendPipeLayout, 1, 1, s_perCascade);
         VK::Prof::ZoneEnd(cmd, z);
     }
 
@@ -1435,7 +2242,7 @@ void Update(VkCommandBuffer cmd)
     // belongs to the NEXT update of this cascade. What this pass leaves behind is
     // the offset the next trace departs from plus the flag telling the next blend
     // that its history describes the old place.
-    if (relocOn) {
+    if (frame.relocOn) {
         // The blends READ the strip this pass WRITES, and the irradiance blend also
         // writes the same image (different texels — but sync validation tracks the
         // subresource, not the rectangle).
@@ -1476,7 +2283,7 @@ void Update(VkCommandBuffer cmd)
                     100.0 * double(s_relocBuried) / seen,
                     100.0 * double(s_relocMoved) / seen,
                     double(s_relocOffMM) / seen / 1000.0,
-                    _max(0.f, _min(0.49f, ps_r_ddgi_reloc_max)) * spacing0,
+                    _max(0.f, _min(0.49f, ps_r_ddgi_reloc_max)) * frame.spacing0,
                     (s_relocHits > 0) ? 100.0 * double(s_relocBackHits) / double(s_relocHits) : 0.0,
                     (s_relocDownHits > 0) ? 100.0 * double(s_relocDownBack) / double(s_relocDownHits) : 0.0);
                 // The local line is the one to read while standing somewhere: counts,
@@ -1549,8 +2356,168 @@ void Update(VkCommandBuffer cmd)
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_relocPipeLayout, 0, 1,
                                 &s_relocSets[s_slot], 0, nullptr);
         vkCmdPushConstants(cmd, s_relocPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(cmd, (s_perCascade + 63) / 64, 1, 1);
+        dispatch(s_relocPipeLayout, 1, 2, (s_perCascade + 63) / 64);
         VK::Prof::ZoneEnd(cmd, z);
+    }
+}
+
+bool Settled() { return !s_away && !s_unmeasured; }
+
+void Update(VkCommandBuffer cmd)
+{
+    // The probes trace the bubble, so it has to exist first. RTScene guards itself
+    // against being stepped twice in a frame, so whoever calls first wins and the
+    // SSAO/RTAO call later this frame becomes a no-op.
+    RTScene::Update(cmd, RV().vCameraPosition);
+
+    // The debug preview declares the atlases and the constants UBO in its shader,
+    // so they must EXIST and hold sane values even with the volume itself off —
+    // a statically-used descriptor that was never written is a validation error,
+    // and a zeroed spacing would divide by zero inside the lookup. So resources
+    // and constants are maintained for either gate; only the dispatches below are
+    // the volume's own.
+    if (!Wanted() && ps_r_rtgi_debug == 0) return;
+    // The light changes over once, to the whole of it: the volume does not start before its cache
+    // and the gather are built, and the frame is lit as without it until then. A volume that is
+    // already running does not wait for a gather asked for later.
+    const bool ready = Init();
+    WRC::Init();
+    if (GatherPass::Wanted()) GatherPass::Init();
+    if (LampRays::Wanted()) LampRays::Init();
+    if (!ready || (s_probeCount == 0 && (WRC::Building() || GatherPass::Building() || LampRays::Building()))) return;
+    if (!EnsureResources()) { s_failed = true; return; }
+
+    // One step per frame: this is called from its own pass, but a second caller
+    // would otherwise double-blend and halve the effective hysteresis.
+    if (RV().frameIndex == s_frame) return;
+    s_markMode = 0;
+    s_frame = RV().frameIndex;
+    s_slot  = CommandManager.GetCurrentFrame() % kFramesInFlight;
+
+    static int balance = -1;
+    if (balance != ps_r_gi_balance) {
+        balance = ps_r_gi_balance;
+        s_needClear = true;
+        Msg("[VK GI] balance=%d linear=%d", balance, int(ColorSpace::Active()));
+    }
+    // Isolated first-bounce probes must never leak into the live atlas.
+    static bool angular = false;
+    if (angular != (ps_r_gi_debug == 6 && ps_r_gi_patch == 3)) {
+        angular = !angular;
+        s_needClear = true;
+    }
+    static bool white = false;
+    if (white != (ps_r_gi_debug == 8 || (ps_r_gi_debug == 3 && (ps_r_gi_patch == 2 || ps_r_gi_patch == 4)))) {
+        white = !white;
+        s_needClear = true; // diffuse reflectance changed throughout the scene
+    }
+    // The ray world is rebuilt around the camera over several frames. After a cut it is
+    // still the old place, without the walls of the new one, and every ray finds the sky.
+    // Nothing is measured until it arrives. The same 10 m as Gather and DLSS.
+    {
+        const Fvector& eye = RV().vCameraPosition;
+        if (s_lastCamValid && eye.distance_to_sqr(s_lastCam) > 10.f * 10.f) {
+            s_away = true;
+            s_unmeasured = (1u << s_cascades) - 1u;
+        }
+        s_lastCam = eye;
+        s_lastCamValid = true;
+        if (s_away && RTScene::Covers(eye)) s_away = false;
+    }
+
+    const int zone = VK::Prof::ZoneBegin(cmd, "DDGI");
+
+    // ---- probe relocation: the gate, and why toggling it wipes the field ----
+    // ⚠⚠ THE ATLAS AND THE OFFSETS ARE ONE MEASUREMENT. Every tile was integrated
+    // from wherever its probe stood, so switching relocation off does not restore
+    // the old picture — it leaves the atlas describing displaced probes while every
+    // reader places them back on the lattice, which is a state the renderer was
+    // never in. The honest answer to a toggle is to wipe and re-measure: it costs
+    // one cascade round (r_ddgi_cascades frames) and it makes an A/B mean something.
+    // Same class of trap as "A/B by the gate" in the gather notes — closed on the
+    // way in rather than diagnosed from a screenshot later.
+    const bool relocOn = (ps_r_ddgi_reloc != 0) && s_offsRows > 0;
+    if (s_relocWas != (relocOn ? 1 : 0)) {
+        if (s_relocWas >= 0) {
+            s_needClear = true;
+            Msg("[VK DDGI] probe relocation %s - field wiped", relocOn ? "ON" : "off");
+        }
+        s_relocWas = relocOn ? 1 : 0;
+        s_relocPrints = 0; s_relocSamples = 0;
+        s_relocSeen = s_relocBuried = s_relocMoved = s_relocOffMM = 0;
+        s_relocBackHits = s_relocHits = 0;
+    }
+
+    // Reserve detail levels once. Switching rooms changes only their participation,
+    // never the ordinary world-space lattice or the atlas allocation.
+    const float scale = s_localLevel ? 0.25f : s_extraLevel ? 0.5f : 1.f;
+    const float spacing0 = _max(0.25f, ps_r_ddgi_spacing) * scale;
+    if (s_firstSpacing != spacing0) {
+        s_firstSpacing = spacing0;
+        s_needClear = true;
+    }
+    const u32 indoor = s_localLevel ? 1u : 0u;
+    const u32 detailCount = s_extraLevel ? indoor + 1u : 0u;
+    const Fvector& cam = PlaceProbeCascades(spacing0, indoor, detailCount);
+
+
+    // ---- constants --------------------------------------------------------
+    Fvector  toSun; Fvector3 sunC, skyC;
+    SunSky(toSun, sunC, skyC);
+
+    Consts c{};
+    ProbeFrame frame{ scale, spacing0, detailCount, relocOn };
+    UpdateProbeLights(c, frame, cam, indoor, sunC, skyC);
+    FillProbeConstants(c, frame, cam, angular, toSun, sunC, skyC);
+
+    RTDyn::UpdateGI(cmd, c.rigid);
+    if (void* dst = s_consts[s_slot].Map()) {
+        memcpy(dst, &c, sizeof(c));
+        s_consts[s_slot].Flush();
+        s_consts[s_slot].Unmap();
+    } else {
+        VK::Prof::ZoneEnd(cmd, zone);
+        return;
+    }
+
+    // ---- first use: the atlases hold undefined memory ----------------------
+    if (s_needClear) {
+        // ⚠EXPLICIT stages, not the layout-derived overload. A layout transition IS
+        // a write, and the derived form answers "compute storage read|write" for
+        // GENERAL — which does not cover the transfer clear that follows, so the
+        // clear raced the transition (SYNC-HAZARD-WRITE-AFTER-WRITE, caught 21-08).
+        // A settings change can discard the contents while earlier frames still use the images.
+        VK::ImageBarrier(cmd, s_irrImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VK::ImageBarrier(cmd, s_depImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkClearColorValue zero{};
+        VkImageSubresourceRange rng{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        vkCmdClearColorImage(cmd, s_irrImg, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+        vkCmdClearColorImage(cmd, s_depImg, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+        VK::MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        s_needClear = false;
+    }
+
+    // Everything above is upkeep the preview needs too. From here on it is the
+    // volume proper, which only runs when the volume is on and has a bubble.
+    if (!Wanted() || !RTScene::Ready() || s_away) { VK::Prof::ZoneEnd(cmd, zone); return; }
+
+    if (!PrepareProbeDescriptors(cmd, zone, c, frame, toSun, sunC, skyC)) return;
+
+    const VkBuffer work = s_work.GetHandle();
+    ScheduleProbes(cmd, work, c, frame, cam);
+    DispatchProbes(cmd, work, frame, cam);
+
+    s_unmeasured &= ~(1u << s_cascThisFrame);
+    if (s_extraLevel) {
+        if (s_cascThisFrame == indoor + 1u) s_parentReady = true;
+        if (s_cascThisFrame == indoor) s_indoor.measured = true;
+        if (s_localLevel && s_cascThisFrame == 0) s_local.measured = true;
     }
 
     // Storage writes -> sampled reads, both in GENERAL. The layout does not change,

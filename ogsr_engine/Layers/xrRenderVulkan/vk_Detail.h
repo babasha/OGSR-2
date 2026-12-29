@@ -42,6 +42,7 @@ public:
     // Geometry — uploaded device-local at Load() time, immutable afterwards.
     VK::CVulkanBuffer* m_VertexBuffer = nullptr;
     VK::CVulkanBuffer* m_IndexBuffer  = nullptr;
+    bool               m_HasLeafUV = false;  // any packed leaf vertex (detail_leaf.glsl)
     u32                m_VertexCount  = 0;
     u32                m_IndexCount   = 0;
     u32                m_VertexStride = sizeof(Vertex);

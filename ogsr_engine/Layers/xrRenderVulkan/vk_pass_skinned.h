@@ -20,6 +20,12 @@ class CFrustum;   // per-face cull for the point-cube skinned overlay
 namespace VK
 {
     void Pass_Skinned(FrameContext& ctx);
+
+    // Load screen: ask for the lit pipelines of any NPC and of the hands, so the
+    // first of them in play does not wait for a compile.
+    void Skinned_RequestPipelines();
+    // PipelineCache::PrepareGuides for the skinned pipelines.
+    bool Skinned_PrepareGuides(bool guides);
     void Skinned_Destroy();
 
     // Bone upload phase — computes bones for every dynamic/HUD skeleton this frame
@@ -53,12 +59,16 @@ namespace VK
     // poolFirst (stride 36, position first), its triangles are the leaf's own
     // index buffer at ibAddr. HUD and shadow-only skeletons are never listed.
     // Valid only for the current Device.dwFrame; empty otherwise.
-    struct PreSkinRtLeaf { u32 poolFirst; u32 vertCount; VkDeviceAddress ibAddr; u32 indexCount; VkIndexType iType; };
+    // giMaterial: the GI rays meet this leaf too; giOnly: nobody else asked for it.
+    // giSize: how large it looks from the camera; pose: the same number while it stands still, to 2 mm.
+    struct PreSkinRtLeaf { u32 poolFirst; u32 vertCount; VkDeviceAddress ibAddr; u32 indexCount; VkIndexType iType; const void* giMaterial; const void* owner; u64 hidden[2]; const void* material; bool giOnly; float giSize; u32 pose; };
     VkDeviceAddress                 Skinned_PreSkinPoolAddress();
     const xr_vector<PreSkinRtLeaf>& Skinned_PreSkinRtLeaves();
+    // The player's own body in first person, for his reflection only (vk_surface_rays).
+    const xr_vector<PreSkinRtLeaf>& Skinned_PreSkinRtSelf();
 
     // World-space foot-bone positions of this frame's skinned bodies (player + NPCs),
-    // for snow footprint deformation. Valid after Skinned_UploadBones().
+    // Appends after any player feet already in out, up to maxFeet total.
     void Skinned_CollectFeet(xr_vector<Fvector>& out, u32 maxFeet = 24);
 
     // DISCRETE footstep events: one entry per foot PLANT (heel-strike), not per frame —
@@ -140,10 +150,6 @@ namespace VK
                                  const Fmatrix& curHudVP, const Fmatrix& prevHudVP,
                                  float jitterNdcX, float jitterNdcY);
 
-    // Glass refraction, kinematics half (r_glass_refr): re-draw this frame's glass
-    // leaves into the heat-haze distortion pass (called by Pass_Particles phase 3).
-    void Skinned_RenderGlassDistort(VkCommandBuffer cmd, const Fmatrix& viewProj, float strength);
-
     // Late glass, kinematics half: the world glass leaves (models\window -- panes, the
     // invisible bloodsucker) Pass_Skinned held back, drawn by Pass_WorldGlass after the
     // opaque world + sky + water. Caller owns the overlay scope.
@@ -153,6 +159,8 @@ namespace VK
     // --- VSM skinned casters (vk_vsm consumes these to render NPC shadows into the
     // virtual shadow atlas). One entry per visible world skinned leaf this frame.
     struct VsmSkinnedCaster {
+        PreSkinRtLeaf sun{};
+        const void* owner; // identity only, never dereferenced by the shadow cache
         Fvector      sphere_P;      // world-space bounding sphere (skeleton bound)
         float        sphere_R;
         u32          index_count, ib_first;

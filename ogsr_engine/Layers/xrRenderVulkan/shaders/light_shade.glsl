@@ -9,10 +9,29 @@
 
 #include "window_spill.glsl"
 
+#include "lamp_receiver.glsl"
 #include "light_atten.glsl"   // dynLightAtten — falloff/cone/N.L, shared with the RT world
 
+#ifdef LAMP_OWN_RAY
+// r_sample_lamps 2 for a surface that is not in the prepass depth but can trace: the
+// visibility stored for its pixel and its tile is that of what stands behind it.
+bool rtOccluded(vec3 o, vec3 d, float tmin, float tmax);   // rt_shade.glsl, included later
+float lampOwnRay(ClusterLight lamp, vec3 wp, vec3 face)
+{
+    vec3 to = lamp.pos.xyz - wp;
+    if (lampFlame(lamp.color, lamp.dir)) to.y += lamp.dir.y - 100.0;   // the middle of the flame
+    float dist = max(length(to), 1e-3), end = lampRayLength(dist, lamp.color, lamp.dir);
+    if (dist >= lamp.pos.w) return 0.0;
+    return end <= 0.01 || !rtOccluded(wp + 0.004 * normalize(face), to / dist, 0.002, end) ? 1.0 : 0.0;
+}
+#endif
+
 #ifdef WORLD_VARIANTS_GLSL
+#ifdef TORCH_IN_SUN_MASK   // world and terrain: with lamp_terrain.y set the sun mask holds the torch's shadow and cookie
+#define LAMP_SHADOWS (SPEC_LAMPSH && L.lamp_terrain.y < 0.5)
+#else
 #define LAMP_SHADOWS SPEC_LAMPSH
+#endif
 #else
 #define LAMP_SHADOWS true
 #endif
@@ -38,7 +57,7 @@ float torchFromMask()
 // spot cone, + the two shadow-budget lights' shadow maps & cookie. Fields are
 // passed in so this serves BOTH the UBO array (fallback) and the clustered SSBO.
 // gi = the light's GLOBAL index (for the shadow picks).
-vec3 shadeDynLight(vec4 lpos, vec4 lcol, vec4 ldir, vec3 wp, vec3 N, int gi, int sIdx, int pIdx)
+vec3 shadeDynLight(vec4 lpos, vec4 lcol, vec4 ldir, vec3 wp, vec3 N, vec3 face, int gi, int sIdx, int pIdx)
 {
     // Falloff + cone + wrapped N·L → light_atten.glsl, shared with the RT world so
     // the bounce agrees with the light it is a bounce of. Everything below this
@@ -48,10 +67,21 @@ vec3 shadeDynLight(vec4 lpos, vec4 lcol, vec4 ldir, vec3 wp, vec3 N, int gi, int
     float d, ndl;
     float att = dynLightAtten(lpos, lcol, ldir, wp, N, ld, d, ndl);
     if (att <= 0.0) return vec3(0.0);
+    // A smooth shading normal must not admit a reflector through the back
+    // of an opaque triangle. The shadow map cannot reject the receiver itself.
+    if (lcol.w < 0.0 && dot(face, ld) < 0.0) return vec3(0.0);
     vec3 tint = lcol.rgb;
+#ifdef SKINNED_PROP_LIGHT
+    // Use the same falloff, spotlight cookie and shadow visibility as diffuse.
+    // Window spill is indirect and contributes no point-source glint.
+    float glint = propLampSpec(N, wp, ld);
+#endif
     if (!LAMP_SHADOWS) {   // no lamp has a map or cookie this frame -- or the torch's are in the sun mask
 #if defined(WORLD_FLAT) || defined(TERRAIN_FLAT)
         if (gi == sIdx && L.lamp_terrain.y > 0.5) att *= torchFromMask();
+#endif
+#ifdef SKINNED_PROP_LIGHT
+        propHighlights += tint * (att * glint);
 #endif
         return tint * (att * max(ndl, 0.0));
     }
@@ -62,37 +92,35 @@ vec3 shadeDynLight(vec4 lpos, vec4 lcol, vec4 ldir, vec3 wp, vec3 N, int gi, int
         if (tile >= 0) {
             att *= spotShadowF(wp, lpos.w, tile);
 #if !defined(WORLD_FLAT) && !defined(TERRAIN_FLAT)
-            if (att > 0.0 && ndl > 0.0)
+            if (L.sun_color.w == 0.0 && att > 0.0 && ndl > 0.0)
                 att *= 1.0 + WINDOW_SPOT_EXTRA * windowEntryF(wp, winLamp[gi].x, L.rain_vp);
 #endif
         }
-        // Flashlight cookie (R4 projective light texture): the beam pattern
-        // projected through the cookie light's tile VP (L.spot_vp).
-        if (gi == sIdx && L.shadow_params.z > 0.5) {
-            vec4 cc = L.spot_vp * vec4(wp, 1.0);
-            if (cc.w > 0.0) {
-                vec2 cuv = (cc.xy / cc.w) * 0.5 + 0.5;
-                cuv.y = 1.0 - cuv.y;
-                tint *= textureLod(uSpotCookie, clamp(cuv, 0.0, 1.0), 0.0).rgb;
-            }
-        }
+        tint *= spotCookie(gi, wp);
     }
     else {
         // Point shadow POOL: a pooled point samples its own cube.
         int cube = pointCubeOf(gi);
         if (cube >= 0) {
+            setPointNear(lcol.w);
             float vis = pointShadowF(wp, lpos.xyz, lpos.w, cube);
 #if !defined(WORLD_FLAT) && !defined(TERRAIN_FLAT)
             // Unlike diffuse spill into the yard, entry is direct light:
             // keep the cube visibility, including the shadow of the sill.
-            if (vis > 0.0 && ndl > 0.0)
+            if (L.sun_color.w == 0.0 && vis > 0.0 && ndl > 0.0)
                 att += WINDOW_POINT_EXTRA * windowEntryF(wp, winLamp[gi].x, L.rain_vp) * windowFalloff(d, lpos.w);
 #endif
             float response = max(N.y, ndl * vis);
-            float spill = response > 0.0 ? windowSpillF(wp, lpos, cube, d, winLamp[gi].z, L.rain_vp, L.hemi_color.rgb + 0.25 * L.sun_color.rgb) : 0.0;
+            float spill = L.sun_color.w == 0.0 && response > 0.0 ? windowSpillF(wp, lpos, cube, d, winLamp[gi].z, L.rain_vp, L.hemi_color.rgb + 0.25 * L.sun_color.rgb) : 0.0;
+#ifdef SKINNED_PROP_LIGHT
+            propHighlights += tint * (att * vis * glint);
+#endif
             return tint * (att * vis * max(ndl, 0.0) + spill * response);
         }
     }
+#ifdef SKINNED_PROP_LIGHT
+    propHighlights += tint * (att * glint);
+#endif
     return tint * (att * max(ndl, 0.0));
 }
 
@@ -102,23 +130,58 @@ vec3 shadeDynLight(vec4 lpos, vec4 lcol, vec4 ldir, vec3 wp, vec3 N, int gi, int
 // L.lamp_terrain.x, everything else 0 (folds away).
 vec3 dynLightsSkip(vec3 wp, vec3 N, uint skip)
 {
+    vec3 face = vec3(0.0);
+#ifdef WORLD_VARIANTS_GLSL
+    // Take derivatives before the divergent cluster walk. Orient to the
+    // viewed side regardless of winding. Particle sprites have no solid face.
+    face = cross(dFdx(wp), dFdy(wp));
+    if (dot(face, L.eye_pos.xyz - wp) < 0.0) face = -face;
+#endif
     int sIdx = int(L.shadow_params.x);
     int pIdx = int(L.shadow_params.y);
     vec3 acc = vec3(0.0);
     if (L.cluster_params.w > 0.5) {
+        bool rays = lampRays();
+        ivec2 pixel = rays ? lampPixel() : ivec2(0);
+        bool sampled = !rays && L.cluster_params.w < 1.0;
+        uint record = 0u;
+        if (sampled) {
+            ivec4 grid = ivec4(L.cluster_params2);
+            ivec2 extent = ivec2(round(1.0 / L.ao_params.xy));
+            ivec2 px = clamp(ivec2(gl_FragCoord.xy * L.ao_params.xy * vec2(extent)), ivec2(0), extent - 1);
+            record = clusterIndex[grid.x * grid.y * grid.z * grid.w + px.y * extent.x + px.x];
+        }
         int ci  = clusterOfFragment(wp, L.eye_pos.xyz, L.cam_dir.xyz, gl_FragCoord.xy, L.ao_params.xy, L.cluster_params, L.cluster_params2);
         int mxp = int(L.cluster_params2.w);
         int cnt = int(clusterGrid[ci]);
         for (int k = 0; k < cnt; ++k) {
             int gi = int(clusterIndex[ci * mxp + k]);
             if (gi < 16 && ((skip >> uint(gi)) & 1u) != 0u) continue;
-            acc += shadeDynLight(clusterLights[gi].pos, clusterLights[gi].color, clusterLights[gi].dir, wp, N, gi, sIdx, pIdx);
+            ClusterLight lamp = clusterLights[gi];
+            if (rays) {
+                // The ray left the triangle, not the normal map.
+                if (dot(face, lamp.pos.xyz - wp) < 0.0) continue;
+#ifdef LAMP_OWN_RAY
+                float factor = lampOwnRay(lamp, wp, face);
+#else
+                float factor = lampFactor(gi, pixel);
+#endif
+                if (factor == 0.0) continue;
+                lamp.color.rgb *= factor;
+                if (lamp.color.w > 0.5) lamp.color.rgb *= lampBeam(gi, lamp.pos, lamp.dir, wp);
+            }
+            if (sampled && spotTileOf(gi) < 0 && pointCubeOf(gi) < 0) {
+                if (record == 0u || uint(gi) != (record & 255u)) continue;
+                lamp.color.rgb *= uintBitsToFloat(record & 0xffffff00u);
+            }
+            acc += shadeDynLight(lamp.pos, lamp.color, lamp.dir, wp, N, face, gi, sIdx, pIdx);
         }
+        if (rays) acc = max(acc, vec3(0.0));
     } else {
         int n = int(L.counts.x + 0.5);
         for (int i = 0; i < n; ++i) {
             if (((skip >> uint(i)) & 1u) != 0u) continue;
-            acc += shadeDynLight(L.lights[i].pos, L.lights[i].color, L.lights[i].dir, wp, N, i, sIdx, pIdx);
+            acc += shadeDynLight(L.lights[i].pos, L.lights[i].color, L.lights[i].dir, wp, N, face, i, sIdx, pIdx);
         }
     }
     return acc;

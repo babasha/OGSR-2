@@ -18,7 +18,7 @@
 #include "../../xr_3da/pure.h"
 #include "../../xr_3da/fmesh.h"  // FSlideWindowItem
 
-namespace VK { class CVulkanShader; class CVulkanBuffer; class CDetailManager; class CTreeManager; class CLODManager; }
+namespace VK { class CVulkanShader; class CVulkanBuffer; class CDetailManager; class CTreeManager; class CLODManager; struct DynVisual; }
 class vkModelPool;
 class vkCWallmarksEngine;
 class vkCHOM;
@@ -109,6 +109,8 @@ public:
     // Set only around the SMAP collection at the tail of Calculate(): while true,
     // add_Visual routes into VK::g_ShadowOnlyVisuals instead of the drawn lists.
     bool b_collect_shadow_only{false};
+    // Not null: collect here, for the ray scene only (NearbyRTVisuals).
+    xr_vector<VK::DynVisual>* collect_rays{};
     void set_no_shadow_collect(bool on) override { b_collect_no_shadow = on; }
     bool b_collect_no_shadow{false};
     void add_StaticWallmark(const wm_shader& S, const Fvector& P, float s,

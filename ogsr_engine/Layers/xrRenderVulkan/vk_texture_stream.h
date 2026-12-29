@@ -89,6 +89,10 @@ public:
     // two textures are often different sizes). Without this the whole Bump class can
     // only be capped at LOAD and never recovers, which on a tight budget means
     // permanently mushy normals. Idempotent; opting the base out cascades here.
+    void ResetHD();
+    void TrackHD(CVulkanTexture*,u32 group);
+    void FitHD(VkDeviceSize available);
+    void DumpHD() const;
     void LinkCompanion(CVulkanTexture* base, CVulkanTexture* companion);
 
     // Opt a texture out of (or back into) dynamic streaming after registration.
@@ -214,8 +218,11 @@ private:
     // images on the transfer queue, wait the TRANSFER timeline (graphics never
     // stalls), swap handles + rebind descriptors, then RETIRE the old images —
     // freed by TickRetire once no in-flight frame can still sample them.
-    // Shared by StreamStep and EnforceLoadReserve.
+    // Synchronous load and memory pressure path. StreamStep queues async IO.
     void ApplyResidencyPlan(std::vector<std::pair<StreamTexture*, u32>>& plan);
+
+    struct PendingSwap { StreamTexture* st; CVulkanTexture* built; u32 newBase; };
+    void CommitSwaps(std::vector<PendingSwap>& pend);
 
     // Feedback internals (all called with s_Mutex NOT held unless noted).
     bool EnsureFeedbackGpu();           // create device+readback buffers once

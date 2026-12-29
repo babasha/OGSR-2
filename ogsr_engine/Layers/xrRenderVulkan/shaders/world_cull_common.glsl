@@ -37,6 +37,11 @@ float projErr(vec4 s, float e)
 // (20 bits) plus the two crossfade fades the vertex shader unpacks.
 void emitDrawCmd(Meta m, uint l, uint fA, uint fB)
 {
+    if ((m.flags&4u)!=0u && pc.ssaCull>0.) {
+        float z=max(pc.lodParams.y,dot(pc.viewDir.xyz,m.sphere.xyz-pc.cameraPos.xyz)-m.sphere.w);
+        if (m.sphere.w*pc.ssaCull<z) return;
+    }
+
     uint g    = m.group;
     uint o    = atomicAdd(counts[g], 1u);
     uint base = groupBase[g];

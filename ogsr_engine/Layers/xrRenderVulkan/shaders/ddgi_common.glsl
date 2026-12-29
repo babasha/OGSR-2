@@ -151,9 +151,20 @@ layout(std140, set = DDGI_SET, binding = DDGI_B_CONSTS) uniform DDGIConstsBlock 
     // PROBE CLASSIFICATION (r_ddgi_classify). x = on, y = refresh period in updates
     // of the cascade (an inactive probe is still re-traced once per period, so it
     // follows time of day and the froxel fog that reads open-air probes), z = this
-    // cascade's update counter, w reserved.
+    // cascade's update counter, w = 0 direct, otherwise +/- (budget + 1), negative samples stats.
     ivec4 classify;
+    // Physical 4^3 block -> absolute probe origin. w: new, dirty, six open faces.
+    ivec4 bricks[5 * 128]; // last cascade always dense
+#if defined(RT_RIGID_GI) || defined(DDGI_LIGHT_STEP)
+    uvec4 rigid[256];
+#endif
+#ifdef DDGI_LIGHT_STEP
+    vec4 lightStep;
+#endif
 } ddgi;
+#if defined(RT_RIGID_GI) && !defined(RT_SELF_ROW)
+uvec4 rtRigidRow(uint i) { return ddgi.rigid[i]; }
+#endif
 
 // Offset-strip flags (w of ddgiOffsetTexel), as written by ddgi_relocate.comp.
 // A FLAG FIELD: readers mask the bit they mean.
@@ -235,18 +246,47 @@ int ddgiSlotIndex(ivec3 slot)
     return slot.x + slot.y * ddgi.dims.x + slot.z * ddgi.dims.x * ddgi.dims.y;
 }
 
-// The absolute grid coordinate a slot currently stands for: the unique value
-// congruent to `slot` modulo the grid size that lies inside the window.
-ivec3 ddgiSlotToAbs(ivec3 slot, ivec3 windowBase)
+ivec3 ddgiAbsToSlot(ivec3 absCoord);
+bool ddgiPaged(int c) { return (ddgi.prevBase[1].w & (1 << c)) != 0; }
+
+int ddgiBrickIndex(ivec3 slot, int c)
 {
-    const ivec3 d = ddgi.dims.xyz;
-    return windowBase + ((slot - windowBase) % d + d) % d;
+    ivec3 b = slot / 4, n = ddgi.dims.xyz / 4;
+    return 128 * c + b.x + n.x * (b.y + n.y * b.z);
+}
+
+ivec4 ddgiBrick(ivec3 slot, int c)
+{
+    return ddgi.bricks[ddgiBrickIndex(slot, c)];
+}
+
+ivec3 ddgiSlotToAbs(ivec3 slot, int c)
+{
+    if (ddgiPaged(c)) return ddgiBrick(slot, c).xyz + (slot & 3);
+    ivec3 windowBase = ddgi.base[c].xyz;
+    return windowBase + ddgiAbsToSlot(slot - windowBase);
 }
 
 ivec3 ddgiAbsToSlot(ivec3 absCoord)
 {
     const ivec3 d = ddgi.dims.xyz;
-    return (absCoord % d + d) % d;
+    // GLSL % is undefined for negative operands. Unsigned lowering aliases
+    // different pages on grids such as 24x8x24 west of the world origin.
+    ivec3 m = abs(absCoord) % d;
+    return mix(m, (d - m) % d, lessThan(absCoord, ivec3(0)));
+}
+
+bool ddgiResident(ivec3 cell, int c)
+{
+    if (ddgiPaged(c))
+        return all(equal(ddgiBrick(ddgiAbsToSlot(cell), c).xyz, cell & ~3));
+    ivec3 rel = cell - ddgi.base[c].xyz;
+    return all(greaterThanEqual(rel, ivec3(0))) && all(lessThan(rel, ddgi.dims.xyz));
+}
+
+bool ddgiDirty(ivec3 cell, int c)
+{
+    return ddgiPaged(c) && (ddgiBrick(ddgiAbsToSlot(cell), c).w & 2) != 0;
 }
 
 // The lattice point itself — where a probe would stand with relocation off.
@@ -288,13 +328,33 @@ int ddgiGlobalProbe(int c, int slotIdx) { return c * ddgi.casc.y + slotIdx; }
 
 // How much of cascade c's answer a world point is entitled to: 1 well inside,
 // falling to 0 over a two-cell band at that cascade's boundary.
+// base.w stores the missing fraction of the optional indoor level, in
+// 1/1024 units. Ordinary cascades always carry zero (full spatial weight).
+float ddgiLevelWeight(int c)
+{
+    return 1.0 - float(ddgi.base[c].w) * (1.0 / 1024.0);
+}
+
 float ddgiCascadeFade(vec3 P, int c)
 {
     const float s  = ddgiSpacing(c);
+    if (ddgiPaged(c)) {
+        vec3 q = P / s;
+        ivec3 nearest = ivec3(floor(q + 0.5));
+        ivec4 b = ddgiBrick(ddgiAbsToSlot(nearest), c);
+        if (any(notEqual(b.xyz, nearest & ~3))) return 0.0;
+        // Only fade at exposed faces. Neighbouring resident blocks interpolate
+        // normally across their shared face, even across the atlas wrap.
+        vec3 t = q - vec3(b.xyz) + 0.5;
+        vec3 a = mix(vec3(1.0), t, notEqual(ivec3(b.w) & ivec3(4,16,64), ivec3(0)));
+        vec3 h = mix(vec3(1.0), 4.0-t, notEqual(ivec3(b.w) & ivec3(8,32,128), ivec3(0)));
+        vec3 edge = min(a, h);
+        return smoothstep(0.0, 1.0, min(min(edge.x, edge.y), edge.z));
+    }
     const vec3  lo = vec3(ddgi.base[c].xyz) * s;
     const vec3  hi = lo + vec3(ddgi.dims.xyz - ivec3(1)) * s;
     const vec3  d  = min(P - lo, hi - P);
-    return clamp(min(min(d.x, d.y), d.z) / max(s * 2.0, 1e-3), 0.0, 1.0);
+    return ddgiLevelWeight(c) * clamp(min(min(d.x, d.y), d.z) / max(s * 2.0, 1e-3), 0.0, 1.0);
 }
 
 // How much of the VOLUME's answer a world point is entitled to — i.e. the fade of
@@ -315,6 +375,7 @@ float ddgiVolumeFade(vec3 P)
 // UPDATE, i.e. it scrolled in and carries a stranger's history.
 bool ddgiSlotIsNew(ivec3 absCoord, int c)
 {
+    if (ddgiPaged(c)) return (ddgiBrick(ddgiAbsToSlot(absCoord), c).w & 1) != 0;
     const ivec3 rel = absCoord - ddgi.prevBase[c].xyz;
     return any(lessThan(rel, ivec3(0))) || any(greaterThanEqual(rel, ddgi.dims.xyz));
 }
@@ -486,8 +547,7 @@ vec3 ddgiSampleCascade(int c, vec3 P, vec3 N, vec3 V, vec3 irradianceN)
 
         // Outside the window there is no probe at all — skipping keeps the volume's
         // edge honest instead of reading a wrapped-around stranger.
-        const ivec3 rel = absC - ddgi.base[c].xyz;
-        if (any(lessThan(rel, ivec3(0))) || any(greaterThanEqual(rel, ddgi.dims.xyz))) continue;
+        if (!ddgiResident(absC, c)) continue;
 
         const int  slot = ddgiGlobalProbe(c, ddgiSlotIndex(ddgiAbsToSlot(absC)));
         // ⚠ THE TRILINEAR WEIGHT STAYS ON THE LATTICE, the other two weights follow
@@ -603,7 +663,10 @@ vec3 ddgiSampleIrradiance(vec3 P, vec3 N, vec3 V, vec3 irradianceN)
         if (f <= 0.0) continue;
         const vec3 fine = ddgiSampleCascade(c, P, N, V, irradianceN);
         if (f >= 0.999 || c + 1 >= nc) return fine;
-        vec3 coarse = ddgiSampleCascade(c + 1, P, N, V, irradianceN);
+        // An indoor child may overlap a hole in the virtual street level.
+        int parent = c + 1;
+        while (parent + 1 < nc && ddgiCascadeFade(P, parent) <= 0.0) ++parent;
+        vec3 coarse = ddgiSampleCascade(parent, P, N, V, irradianceN);
         // r_ddgi_edge_clamp (edge.x): cap the coarse cascade's energy at k x the
         // fine one's before the mix. The fine cascade COVERS this point (f > 0) and
         // its answer is post-conf-gate, so "fine is dark" is a verdict, not missing
@@ -615,7 +678,8 @@ vec3 ddgiSampleIrradiance(vec3 P, vec3 N, vec3 V, vec3 irradianceN)
             const vec3  lw   = vec3(0.2126, 0.7152, 0.0722);
             const float cap  = k * dot(fine, lw);
             const float lumC = dot(coarse, lw);
-            if (lumC > cap) coarse *= cap / max(lumC, 1e-6);
+            // Avoid clipping the parent to an almost invisible child at a doorway.
+            if (lumC > cap) coarse *= mix(1.0, cap / max(lumC, 1e-6), ddgiPaged(c) ? f : ddgiLevelWeight(c));
         }
         return mix(coarse, fine, f);
     }

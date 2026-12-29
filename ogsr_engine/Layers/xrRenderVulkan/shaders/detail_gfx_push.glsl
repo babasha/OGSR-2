@@ -15,8 +15,8 @@ layout(push_constant) uniform DetailConstants {
     vec4 wind_params;       // (wind direction, velocity, grass AO strength, wind scale)
     vec4 wsetup_grass;      // SSFX grass tunables (animspeed, turbulence, push, wave) — vertex-only
     vec4 wind_anim;         // Environment.wind_anim drift (xyz) + w = minWindSpeed — vertex-only
-    vec4 vConsts;           // (r_grass_aref, r_grass_asharp, 0, 0) — fragment-only; zw spare
-    vec4 vSunColor;         // env sun colour (rgb), pre-boosted (r_sun_boost)
+    vec4 vConsts;           // (alpha ref, sharpen, transport mode, transport word offset)
+    vec4 vSunColor;         // sun colour (rgb), final
     // (vHemiColor used to sit here: filled and linearised by the CPU every
     // frame, read by NOTHING — the grass hemi side is lit through skyAmbientUp
     // + L.ambient, not through a pushed colour. Deleted 26-08, 224 → 144 B.)

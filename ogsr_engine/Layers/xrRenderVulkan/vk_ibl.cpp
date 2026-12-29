@@ -16,6 +16,7 @@
 #include "vk_command_buffer.h"   // CommandManager (BeginImmediate / EndAndSubmitImmediate)
 #include "vk_shaders.h"          // g_ShaderManager (SPIR-V loader)
 #include "vk_buffer.h"           // CVulkanBuffer (SH coefficient SSBO)
+#include "vk_barriers.h"         // VK::BufferBarrier
 #include "../../xr_3da/device.h"  // RV().frameIndex (SH mirror completion)
 #include <cmath>
 
@@ -37,7 +38,7 @@ namespace {
 
     VkDescriptorSetLayout s_setL   = VK_NULL_HANDLE;
     VkDescriptorPool      s_pool   = VK_NULL_HANDLE;
-    VkDescriptorSet       s_set    = VK_NULL_HANDLE;
+    VkDescriptorSet       s_set[VK_FRAMES_IN_FLIGHT] = {};
     VkPipelineLayout      s_layout = VK_NULL_HANDLE;
     VkPipeline            s_pipe   = VK_NULL_HANDLE;
 
@@ -54,6 +55,11 @@ namespace {
     CVulkanBuffer         s_shRead;    // host-visible mirror for the r_sky_sh_debug dump
     bool                  s_shReady = false;
     u32                   s_shMirrorFrame = u32(-1);   // frame whose command buffer copied the projection into s_shRead
+    // The exposure meter's own copies (ReadSHMeter), one region per frame in turn. The sky may be projected every frame,
+    // so a single region would never be old enough to read. A region is rewritten 8 frames later and read from the 4th.
+    constexpr u32         kMeterRing = 8, kMeterAge = 4;
+    CVulkanBuffer         s_shMeter;
+    u32                   s_shMeterFrame[kMeterRing] = {};   // frame that wrote the region + 1, 0 = empty
     VkDescriptorSetLayout s_shSetL  = VK_NULL_HANDLE;
     VkDescriptorPool      s_shPool  = VK_NULL_HANDLE;
     VkDescriptorSet       s_shSet   = VK_NULL_HANDLE;
@@ -138,15 +144,14 @@ bool Init()
     if (!VK::MakeDescriptorSets({ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                   VK_DESCRIPTOR_TYPE_STORAGE_IMAGE },
-                                1, s_setL, s_pool, &s_set,
+                                VK_FRAMES_IN_FLIGHT, s_setL, s_pool, s_set,
                                 VK_SHADER_STAGE_COMPUTE_BIT, "IBL.Prefilter")) {
         s_failed = true; return false;
     }
 
     // Storage output (binding 2) is stable — write it once; Update rewrites 0/1.
-    {
-        VK::DescriptorWriter(s_set).StorageImage(2, s_storeV).Flush();
-    }
+    for (auto set : s_set)
+        VK::DescriptorWriter(set).StorageImage(2, s_storeV).Flush();
 
     s_layout = VK::MakePipelineLayout({ s_setL }, sizeof(Push));
     if (s_layout == VK_NULL_HANDLE) { s_failed = true; return false; }
@@ -173,6 +178,8 @@ bool Init()
         // copy issued in the same submit is readable the moment Update returns —
         // no extra sync, and nothing is read unless the cvar is on.
         s_shRead.Create(kSHBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
+        s_shMeter.Create(kSHBytes * kMeterRing, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                         false, false, true);
 
         if (!VK::MakeDescriptorSets({ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER },
@@ -284,7 +291,8 @@ void Update(VkCommandBuffer cmd, VkImageView sky0, VkImageView sky1, VkSampler s
     DumpSHDebug();
 
     // Sky cubes (bindings 0/1) for this refresh.
-    VK::DescriptorWriter(s_set)
+    const auto set = s_set[CommandManager.GetCurrentFrame()];
+    VK::DescriptorWriter(set)
         .ImageSampler(0, sky0, skySampler)
         .ImageSampler(1, sky1, skySampler)
         .Flush();
@@ -303,7 +311,7 @@ void Update(VkCommandBuffer cmd, VkImageView sky0, VkImageView sky1, VkSampler s
                 kReaders, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_pipe);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_layout, 0, 1, &s_set, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_layout, 0, 1, &set, 0, nullptr);
     Push pc{}; pc.p[0] = weight; pc.p[1] = float(kFace); pc.p[2] = skyRotation;
     pc.p[4] = skyTint[0]; pc.p[5] = skyTint[1]; pc.p[6] = skyTint[2];
     pc.p[8] = sky.sunDir[0]; pc.p[9] = sky.sunDir[1]; pc.p[10] = sky.sunDir[2];
@@ -349,6 +357,9 @@ void Update(VkCommandBuffer cmd, VkImageView sky0, VkImageView sky1, VkSampler s
     // that already paid for the prefilter, so the diffuse upgrade costs no extra
     // sync and no per-frame work at all.
     if (s_shPipe != VK_NULL_HANDLE) {
+        // Finish earlier consumers of this shared buffer before replacing SH.
+        vkCmdPipelineBarrier(cmd, kReaders | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_shPipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_shLayout, 0, 1, &s_shSet, 0, nullptr);
         Push sp{}; sp.p[0] = float(kSHMip); sp.p[1] = float(kSHFace); sp.p[2] = groundBounce;
@@ -357,11 +368,11 @@ void Update(VkCommandBuffer cmd, VkImageView sky0, VkImageView sky1, VkSampler s
 
         VkBufferMemoryBarrier bb{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
         bb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        bb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
         bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         bb.buffer = s_shBuf.GetHandle(); bb.offset = 0; bb.size = kSHBytes;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             kReaders | VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, nullptr, 1, &bb, 0, nullptr);
 
 #ifdef __SWITCH__
@@ -375,6 +386,15 @@ void Update(VkCommandBuffer cmd, VkImageView sky0, VkImageView sky1, VkSampler s
             s_shMirrorFrame = RV().frameIndex;
         } else {
             s_shMirrorFrame = u32(-1);   // r_sky_sh_debug turned off: ReadSHMirror must stop serving the frozen cache
+        }
+        if (s_shMeter.GetHandle() != VK_NULL_HANDLE) {
+            const u32 region = RV().frameIndex % kMeterRing;
+            VkBufferCopy rc{ 0, region * kSHBytes, kSHBytes };
+            vkCmdCopyBuffer(cmd, s_shBuf.GetHandle(), s_shMeter.GetHandle(), 1, &rc);
+            VK::BufferBarrier(cmd, s_shMeter.GetHandle(),
+                              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT, rc.dstOffset, rc.size);
+            s_shMeterFrame[region] = RV().frameIndex + 1;
         }
     }
 
@@ -418,6 +438,31 @@ bool ReadSHMirror(float out[36])
     return true;
 }
 
+// The newest region whose frame has surely finished. The sky can stand still for minutes: its last copy stays valid.
+bool ReadSHMeter(float out[36])
+{
+    static float s_cache[36];
+    static u32   s_readOf = 0;
+    if (!s_shReady || s_shMeter.GetHandle() == VK_NULL_HANDLE) { s_readOf = 0; return false; }
+    u32 best = kMeterRing, bestAge = u32(-1);
+    for (u32 i = 0; i < kMeterRing; ++i) {
+        if (!s_shMeterFrame[i]) continue;
+        const u32 age = RV().frameIndex - (s_shMeterFrame[i] - 1);
+        if (age >= kMeterAge && age < bestAge) { best = i; bestAge = age; }
+    }
+    if (best < kMeterRing && s_readOf != s_shMeterFrame[best]) {
+        s_shMeter.Invalidate();
+        if (const float* c = static_cast<const float*>(s_shMeter.Map())) {
+            memcpy(s_cache, c + best * 36, sizeof(s_cache));
+            s_shMeter.Unmap();
+            s_readOf = s_shMeterFrame[best];
+        }
+    }
+    if (!s_readOf) return false;
+    memcpy(out, s_cache, sizeof(s_cache));
+    return true;
+}
+
 void Destroy()
 {
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
@@ -427,6 +472,8 @@ void Destroy()
     if (s_shSetL)   { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_shSetL, nullptr); s_shSetL = VK_NULL_HANDLE; }
     s_shBuf.Destroy();
     s_shRead.Destroy();
+    s_shMeter.Destroy();
+    for (u32& f : s_shMeterFrame) f = 0;
     s_shSet = VK_NULL_HANDLE; s_shReady = false;
     if (s_pipe)    { vkDestroyPipeline(VulkanHW.m_Device, s_pipe, nullptr); s_pipe = VK_NULL_HANDLE; }
     if (s_layout)  { vkDestroyPipelineLayout(VulkanHW.m_Device, s_layout, nullptr); s_layout = VK_NULL_HANDLE; }
@@ -436,7 +483,7 @@ void Destroy()
     if (s_sampleV) { vkDestroyImageView(VulkanHW.m_Device, s_sampleV, nullptr); s_sampleV = VK_NULL_HANDLE; }
     if (s_storeV)  { vkDestroyImageView(VulkanHW.m_Device, s_storeV, nullptr); s_storeV = VK_NULL_HANDLE; }
     if (s_img)     { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_img, s_alloc); s_img = VK_NULL_HANDLE; s_alloc = VK_NULL_HANDLE; }
-    s_set = VK_NULL_HANDLE;
+    for (auto& set : s_set) set = VK_NULL_HANDLE;
     s_last0 = s_last1 = VK_NULL_HANDLE; s_lastW = -1.f; s_lastRot = -1e9f; s_lastGround = -1.f;
     s_inited = s_failed = s_ready = s_hasContent = false;
 }

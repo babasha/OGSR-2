@@ -7,6 +7,7 @@
 
 #pragma once
 #include "vk_core.h"
+#include <mutex>
 #include <unordered_map>
 #include <string>
 
@@ -90,6 +91,7 @@ private:
 private:
     // Кэш загруженных modules: filename -> VkShaderModule
     xr_map<xr_string, VkShaderModule> m_Modules;
+    std::mutex m_ModulesMx;   // Load() also comes from the pipeline workers
 
     // Базовый путь к шейдерам (gamedata/shaders/)
     xr_string m_BasePath;

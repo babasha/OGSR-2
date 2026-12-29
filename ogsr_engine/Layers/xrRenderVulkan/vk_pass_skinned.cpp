@@ -1,4 +1,4 @@
-﻿// xrRenderVulkan - Vulkan renderer for X-Ray Engine
+// xrRenderVulkan - Vulkan renderer for X-Ray Engine
 // Copyright (c) 2024-2026 Egor Babushkin (https://github.com/babasha)
 //
 // Original work, "declared otherwise" per the root LICENSE.md. Non-commercial
@@ -7,6 +7,8 @@
 
 // xrRenderVulkan - Skinned-mesh pass (STEP B sub-step 2). See vk_pass_skinned.h.
 #include "stdafx.h"
+#include "../../xr_3da/fixture_state.h"
+#include "vk_color_space.h"
 extern int ps_r_core1_prio;   // r_core1_prio (vk_console_min.cpp, global scope)
 #include "vk_render_view.h"
 #include "vk_descriptors.h"     // VK::DescriptorWriter
@@ -20,11 +22,17 @@ extern int ps_r_core1_prio;   // r_core1_prio (vk_console_min.cpp, global scope)
 #include "../xrRender/SkeletonAnimated.h" // CKinematicsAnimated (blend-count diag)
 
 #include "vk_pass_skinned.h"
+#include "vk_pass_capsule_shadow.h"
 #include "../../xrCDB/ISpatial.h"
 #include "../../xr_3da/IRenderable.h"
 #include "../../xr_3da/xr_object.h"
 #include "../../xr_3da/IGame_Level.h"
 #include <unordered_set>
+#include "vk_surface_rays.h"           // SurfaceRays::Active — people and the player in reflections
+#include "vk_lamp_rays.h"              // LampRays::Active — skeletons cast from every lamp
+#include "vk_light.h"
+#include "vk_vsm.h"
+extern int ps_r_sun_rays;
 #include "vk_rt_dyn.h"                 // RTDyn::Wanted — every leaf pre-skins when a ray may hit it
 #include "vk_pass_ssao.h"              // SSAOPass::GetNormalFormat â€” NPC normal G-buffer target
 #include "vk_motionvec.h"             // VK::MotionVec::Format â€” RG16F motion target (skinned MV overlay)
@@ -34,6 +42,7 @@ extern int ps_r_core1_prio;   // r_core1_prio (vk_console_min.cpp, global scope)
 #include "vk_shaders.h"               // g_ShaderManager
 #include "vk_buffer.h"                // CVulkanBuffer
 #include "vk_world_material.h"        // WorldMaterial / WorldMaterialCache (set 1 = diffuse)
+#include "vk_name_traits.h"
 #include "HW_Vulkan.h"                // VulkanHW.m_Device
 #include "vk_command_buffer.h"        // CommandManager.GetCurrentFrame() â€” in-flight slot
 #include "vk_pipeline_cache.h"        // PipelineCache::GetCacheObject() â€” shared disk-backed cache
@@ -49,19 +58,25 @@ extern int ps_r_core1_prio;   // r_core1_prio (vk_console_min.cpp, global scope)
 #include "../../xr_3da/device.h"      // RV().mFullTransform_hud (HUD projection), dwFrame
 
 #include <unordered_map>
+#include <mutex>
 #include "vk_rr_guides.h"      // VK::RRGuide — guide attachments on the world-scope skinned pipelines
 #include "../../xrCore/pinned_worker.h"   // r_bones_mt 2: the skeletons on core 1
 #include <atomic>
 
+extern int ps_r_profiler;
+extern int ps_r_prewarm_async;
+
 // Console cvar at GLOBAL scope â€” a block-scope extern inside namespace VK would mangle as
 // VK::ps_r_vsm_npc_dist -> LNK2001 (same trick as vk_pass_shadow's externs).
 extern float ps_r_vsm_npc_dist;   // VSM NPC shadow cull distance (m); 0 = no cull
+extern int   ps_r_txstream;
 extern int   ps_r_preskin;        // compute pre-skinning on/off (A/B)
 extern int   ps_r_bones_mt;       // r_bones_mt: CalculateBones для всех скелетов кадра -- предпроходом по пулу TTAPI
 extern float ps_r_bones_lod_dist; // r_bones_lod_dist: farther world skeletons get their bones every other frame (BonesLodSkip)
-extern int ps_r_rtao_360, ps_r_rtao_multiscale;
+extern int ps_r_rtao, ps_r_rtao_360, ps_r_rtao_multiscale;
 extern float ps_r_rtao_dyn_dist;
 extern float ps_r_rtao_dist;      // RTAO view-distance cutoff (m) — skeletons past it stay out of the dynamic BLAS
+extern float ps_r_rtao_range;     // half-extent of the static ray scene (m)
 extern float ps_r_rtao_radius;    // RTAO ray length (m)
 
 // nfs4: R4's geometry-LOD knobs (vk_console_min.cpp): r__ssa_glod_start / r__ssa_glod_end / r__geometry_lod.
@@ -107,6 +122,9 @@ namespace {
     CVulkanBuffer         s_boneSSBO;
     Fmatrix*              s_boneMapped = nullptr;
     std::unordered_map<u32, VkPipeline> s_pipelines;        // keyed by vertex stride (36/40/44)
+    std::unordered_set<u64>             s_queued;           // PipeSet << 32 | key of the pipelines given to a worker
+    u32                                 s_queuedStops = 0;  // BuildStops() when s_queued was last valid
+    std::mutex                          s_litMx;            // all of the above and the three caster maps below
     std::unordered_map<u32, VkPipeline> s_shadowPipelines;  // depth-only casters, same key
     std::unordered_map<u32, VkPipeline> s_prepassPipelines; // scene depth-prepass AT casters
     std::unordered_map<u32, VkPipeline> s_normalPipelines;  // NPC normal G-buffer casters, same key
@@ -132,7 +150,10 @@ namespace {
     //   beams  -- per synth-beam leaf: bone visibility + render transform (single-bone fans follow their bone).
     struct BeamBone { const void* child; bool visible; Fmatrix xf; };
     struct SkelUpload { CKinematics* K; Fmatrix xform; u32 baseBone; u16 boneCount; float hemi; bool noShadow;
-                        Fsphere sphere{}; xr_vector<BeamBone> beams; };
+                        Fsphere sphere{}; xr_vector<BeamBone> beams;
+                        FixtureState::State fixture = FixtureState::State::Unbound; Fcolor tint{}; float lampRange = 0.f;
+                        u64 hidden[2]{};   // bones with a zero matrix
+    };
     // (world dynamics / characters / first-person HUD / shadow-only: the lists live in SkinFrame below)
     // Casters the colour pass must not see: the actor's own model in first person
     // (g_actor_shadow), collected by g_hud->Render_SMAP. Shadow + VSM read it, the
@@ -140,6 +161,7 @@ namespace {
 
     constexpr u32 kMaxBones       = 16384;   // bone-matrix slots PER frame-in-flight (~1 MB each)
     constexpr u32 kFramesInFlight = CVulkanCommandManager::FRAMES_IN_FLIGHT;
+    constexpr u32 kBoneRegions = kFramesInFlight + 1;
 
     // r_skin_ubo: the bone buffer is ALSO bound as a dynamic UBO (set 0 binding 1) over a kBoneWin-bone window --
     // 1024 x 64 B = 64 KB, the most one constant bank holds (= the BonesWin array in skin_bones.glsl). Windows
@@ -156,17 +178,6 @@ namespace {
     constexpr u32 kNoWin       = u32(-1);   // the SSBO route: dynamic offset 0, absolute baseBone
     constexpr u32 kUnbound     = u32(-2);   // set 0 not bound yet in this loop
 
-    struct BoneRoute { u32 key; u32 baseBone; u32 win; };
-    // Which bones a draw reads: the UBO window when r_skin_ubo is on, the pass has its twin and the skeleton fits,
-    // else the SSBO. `key` = the stride (| kUboKey) for the pipeline getter, `baseBone` = what the push carries.
-    static BoneRoute RouteBones(u32 stride, u32 baseBone, u32 boneCount, VkShaderModule twin)
-    {
-        if (ps_r_skin_ubo && twin != VK_NULL_HANDLE) {
-            const u32 win = (baseBone / kBoneWinStep) * kBoneWinStep;
-            if (baseBone - win + boneCount <= kBoneWin) return { stride | kUboKey, baseBone - win, win };
-        }
-        return { stride, baseBone, kNoWin };
-    }
     // Set 0 with the window's dynamic offset (0 for the SSBO route -- the SSBO pipelines ignore binding 1).
     static void BindBones(VkCommandBuffer cmd, VkPipelineLayout layout, u32 win)
     {
@@ -201,18 +212,21 @@ namespace {
     // Output layout = vertHW_1W (36 B). Chosen so the EXISTING skinned pipelines
     // consume it unchanged (see preskin.comp's header).
     constexpr u32 kPsStride     = 36;
-    constexpr u32 kPsBytesSlot  = 12u << 20;              // per frame-in-flight (~349k verts)
-    constexpr u32 kPsVertsSlot  = kPsBytesSlot / kPsStride;
+    // Per frame in flight: ~349k verts, twice that where rays may need every body of a
+    // crowd for its shadow (a night village camp took 598k). Set once, in PreSkinInit.
+    u32 s_psBytesSlot = 12u << 20;
+    u32 s_psVertsSlot = s_psBytesSlot / kPsStride;
     // Previous-pose pool: same vertex count, position only (12 B/vertex → a third of
-    // the main pool). Sized from kPsVertsSlot so the two can never disagree about
+    // the main pool). Sized from s_psVertsSlot so the two can never disagree about
     // which vertex a cursor means.
     constexpr u32 kPsPrevStride    = 12;
-    constexpr u32 kPsPrevBytesSlot = kPsVertsSlot * kPsPrevStride;
 
     // Must match preskin.comp's push block. The 8-byte device address goes first
     // so the struct needs no padding.
-    struct PreSkinPush { VkDeviceAddress src; u32 vertCount, srcStrideDW, dstFirst, skinMode, baseBone, boneCount, prevBase; };
-    static_assert(sizeof(PreSkinPush) == 40, "must match preskin.comp PC block");
+    struct PreSkinPush { VkDeviceAddress src; u32 vertCount, srcStrideDW, dstFirst, skinMode, baseBone, boneCount, prevBase;
+        float time, dt, originU, x, y, z;
+    };
+    static_assert(sizeof(PreSkinPush) == 64, "must match preskin.comp PC block");
 
     // This frame's pool residency: leaf visual -> first vertex in the pool.
     // Rebuilt from scratch every frame; empty when r_preskin is 0, so every draw
@@ -237,24 +251,49 @@ namespace {
     //   prevBoneMap* are a COPY of the previous frame's cur* taken at extract: the other slot's cur* is rewritten by the
     //   NEXT extract while this frame's record still reads it as the previous pose.
     using BoneMap = std::unordered_map<CKinematics*, std::pair<u32, u32>>;   // K -> {baseBone, boneCount}
+
+    static u32 PreviousBoneBase(const SkelUpload& u, const BoneMap& previous)
+    {
+        const auto it = previous.find(u.K);
+        if (it != previous.end() && it->second.second == (u32)u.boneCount)
+            return it->second.first;
+        return u.baseBone;
+    }
+
     struct SkinFrame {
         xr_vector<SkelUpload>      uploads;        // world dynamics
         xr_vector<SkelUpload>      uploadsHud;     // first-person HUD (never casts)
         xr_vector<SkelUpload>      uploadsRT; // off-screen only, never submitted for raster
+        xr_vector<SkelUpload>      uploadsSelf; // the player's body when nothing else brought it (PlayerBody)
         xr_vector<SkelUpload>      uploadsShadow;  // casters the colour pass must not see (see ShadowOnlyVisuals())
         xr_vector<CharacterBounds> characters;     // see Skinned_CharacterBounds
         BoneMap curBoneMap, prevBoneMap, curBoneMapHud, prevBoneMapHud;
         u32 uploadFrame = u32(-1);
+        u32 uploadSeq = u32(-1);
         std::unordered_map<const void*, u32> psMap;   // leaf visual -> first vertex in the pool
-        xr_vector<PreSkinRtLeaf> psRtLeaves;
+        xr_vector<PreSkinRtLeaf> psRtLeaves, psRtSelf;
         xr_vector<PreSkinJob> psJobs;
         u32 psFrame = u32(-1);
         u32 identityBone = 0;                      // bone slot holding IDENTITY for this frame's region
+        bool ubo = false;                          // r_skin_ubo with its pipelines built: every pass of a frame takes one route
     };
     RT::PerSlot<SkinFrame> s_skinSlots;
     inline SkinFrame& SF() { return s_skinSlots.cur(); }
+
+    struct BoneRoute { u32 key; u32 baseBone; u32 win; };
+    // Which bones a draw reads: the UBO window when r_skin_ubo is on, the pass has its twin and the skeleton fits,
+    // else the SSBO. `key` = the stride (| kUboKey) for the pipeline getter, `baseBone` = what the push carries.
+    static BoneRoute RouteBones(u32 stride, u32 baseBone, u32 boneCount, VkShaderModule twin)
+    {
+        if (SF().ubo && twin != VK_NULL_HANDLE) {
+            const u32 win = (baseBone / kBoneWinStep) * kBoneWinStep;
+            if (baseBone - win + boneCount <= kBoneWin) return { stride | kUboKey, baseBone - win, win };
+        }
+        return { stride, baseBone, kNoWin };
+    }
+
     // (SF().psMap / SF().psRtLeaves / SF().psJobs / psFrame / identityBone live in SkinFrame below)
-    u32 s_psLeaves = 0, s_psVerts = 0, s_psPeak = 0, s_psOverflow = 0;
+    u32 s_psLeaves = 0, s_psVerts = 0, s_psPeak = 0, s_psOverflow = 0, s_psBodiesOut = 0, s_psBodyVerts = 0;
     u32 s_psSkipped1W = 0, s_psMaxBones = 0;   // diag: how prop-heavy is this scene?
 
     // Where a leaf's vertices come from THIS frame. Pre-skinned leaves are drawn
@@ -262,6 +301,12 @@ namespace {
     // in compute); everything else keeps the real bones and its own vertHW stride.
     struct DrawSrc { VkBuffer vb; s32 firstVertex; u32 stride; u32 skinMode; u32 baseBone; u32 boneCount; };
 
+    // The leaf's own bind-pose vertices, skinned in the vertex shader.
+    static DrawSrc SourceDraw(const VK_Render_Mesh* mesh, u16 rmode, u32 baseBone, u32 boneCount)
+    {
+        return { mesh->p_rm_Vertices->GetHandle(), (s32)mesh->vBase, mesh->vStride,
+                 (rmode <= 2u) ? 1u : (u32(rmode) - 1u), baseBone, boneCount };
+    }
     static DrawSrc ResolveDrawSrc(const void* leaf, const VK_Render_Mesh* mesh, u16 rmode,
                                   u32 baseBone, u32 boneCount)
     {
@@ -274,14 +319,13 @@ namespace {
             if (it != SF().psMap.end())
                 return { s_psBuf.GetHandle(), (s32)it->second, kPsStride, 1u, SF().identityBone, 1u };
         }
-        return { mesh->p_rm_Vertices->GetHandle(), (s32)mesh->vBase, mesh->vStride,
-                 (rmode <= 2u) ? 1u : (u32(rmode) - 1u), baseBone, boneCount };
+        return SourceDraw(mesh, rmode, baseBone, boneCount);
     }
     // Set 2 (per-frame sun/hemi/ambient) is the shared EnvLight set â€” see vk_env_light.{h,cpp}.
 
     // Push block â€” must match skinned.{vert,frag}.glsl PushConstants. hudMode (read
     // by the fragment) flags first-person HUD so it gets sun-direction-independent light.
-    struct SkinPush { Fmatrix mvp; u32 skinMode; u32 baseBone; u32 boneCount; float hudMode; float hemi; };
+    struct SkinPush { Fmatrix mvp; u32 skinMode; u32 baseBone; u32 boneCount; float hudMode; float hemi; SkinSurface surface; };
 
     // The current VP is the exact raster matrix used for colour. Only
     // the varying used to compute velocity has the jitter removed.
@@ -311,12 +355,9 @@ namespace {
         }
     }
 
-    VkShaderModule s_glassDistFS = VK_NULL_HANDLE;   // glass_distort_skinned.frag (variant 3)
-
     // Pipeline variants: 0 = lit opaque, 1 = additive unlit (collimator marks),
     // 2 = GLASS (lit, src-alpha blend, no depth write â€” kinematics furniture/door
-    // panes; the opaque path rendered them as solid texture), 3 = GLASS DISTORT
-    // (same panes re-drawn into the heat-haze RT = refraction, r_glass_refr), 4 = LATE
+    // panes; the opaque path rendered them as solid texture), 4 = LATE
     // GLASS (variant 2 for the "Glass" pass scope: BeginOverlayRendering has one colour
     // attachment, no RR guides and no shading-rate image). Variant 5 is the
     // additive equivalent for world selflight leaves in that same scope.
@@ -325,76 +366,68 @@ namespace {
     // (NPCs, props) or the first-person HUD half (hands/weapon) -- each pipeline compiles
     // only its half, so neither pays the other's registers. specBits = WS_IBL|WS_DEBUG|
     // WS_LAMPSH of the frame.
-    static VkPipeline CreatePipeline(u32 key, u32 variant, u8 specBits, bool hud)
+    static VkPipeline CreatePipeline(u32 key, u32 variant, u8 specBits, bool hud, bool guides)
     {
         const bool ubo      = (key & kUboKey) != 0;   // r_skin_ubo twin
         const u32  stride   = key & ~kUboKey;
         const bool additive = (variant == 1u || variant == 5u);
         const bool late     = (variant == 4u || variant == 5u);
         const bool glass    = (variant == 2u || variant == 4u);
-        const bool distort  = (variant == 3u);
-        if (distort && s_glassDistFS == VK_NULL_HANDLE) {
-            s_glassDistFS = g_ShaderManager->Load("glass_distort_skinned.frag.spv");
-            if (s_glassDistFS == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-        }
         VkVertexInputBindingDescription   binding{};
         VkVertexInputAttributeDescription attrs[6]{};
         BuildSkinnedVI(stride, binding, attrs);
 
-        // Variant 3 renders into the particle heat-haze RT (RGBA8), not the scene.
         VK::GfxPipelineBuilder b(s_layout);
         VkBool32                 specVals[PipelineCache::kWorldSpecCount + 1];
         VkSpecializationMapEntry specEntries[PipelineCache::kWorldSpecCount + 1];
         VkSpecializationInfo     specInfo{};
-        if (!distort) {
+        {
             // RR guides are written by the lit opaque variant only (PipelineTargets below).
-            PipelineCache::FillWorldSpecInfo(specBits, variant == 0u && VK::RRGuide::Ready(), specVals, specEntries, specInfo);
+            PipelineCache::FillWorldSpecInfo(specBits, variant == 0u && guides, specVals, specEntries, specInfo);
             const u32 n = PipelineCache::kWorldSpecCount;
             specVals[n]    = hud ? 2u : 1u;   // SPEC_SKIN_PATH (int): 1 = world, 2 = HUD
             specEntries[n] = { 9u, n * (u32)sizeof(VkBool32), sizeof(VkBool32) };
             specInfo.mapEntryCount = n + 1;
             specInfo.dataSize      = (n + 1) * sizeof(VkBool32);
         }
-        b.Vert(ubo ? s_vsUbo : s_vs).Frag(distort ? s_glassDistFS : s_fs, distort ? nullptr : &specInfo)
+        b.Vert(ubo ? s_vsUbo : s_vs).Frag(s_fs, &specInfo)
          .Bindings(&binding, 1).Attrs(attrs, 6)
          .Cull(VK_CULL_MODE_NONE)
          // marks/glass don't write depth (R4 zb(true,false))
-         .Depth(true, !(additive || glass || distort))
-         .Color(distort ? VK_FORMAT_R8G8B8A8_UNORM : VK::SceneColor::Format());
+         .Depth(true, !(additive || glass))
+         .Color(VK::SceneColor::Format());
         // Variants 0/1/2 draw INSIDE the world colour scope, so when Ray
         // Reconstruction is on that scope carries four attachments and these
         // pipelines have to declare all four. write=false for now: the skinned FS
         // has not been converted to emit guides yet, so NPC pixels keep the
-        // frame-start default. Variant 3 renders into the haze RT — untouched.
+        // frame-start default.
         // ⭐Variant 0 (lit opaque) now WRITES the guides: NPCs and — far more
         // numerous indoors — every kinematics prop go through it. Variants 1
         // (additive collimator marks) and 2 (glass) only declare the formats with a
         // zero write mask: both composite ON TOP of an already-shaded pixel, so
         // their colour is not the material RR has to demodulate.
-        if (!distort && !late) VK::RRGuide::PipelineTargets(b, variant == 0u);
+        if (!late) VK::RRGuide::PipelineTargets(b, variant == 0u, guides);
         b.DepthTarget(Swapchain.m_DepthFormat);
         if (additive) {
             // Collimator marks (R4 hud_reddotsight: blend(srcalpha, one)) â€”
             // the dot ADDS light over the sight glass.
             b.BlendAdd();
         }
-        if (glass || distort) {
-            // Translucent pane over whatever is behind (lit output, capped
-            // alpha comes from the fragment â€” skinMode bit 32). The distort
-            // variant blends the wobble over the haze RT's neutral 0.5.
+        if (glass) {
+            // Translucent pane over whatever is behind (lit output, coverage
+            // comes from the fragment, shaders/glass.glsl — skinMode bit 32).
             b.BlendAlpha();
         }
 
         // VRS: variants 0/1/2 draw inside the world-color pass with the SRI
         // attached — STATIC {1x1, KEEP, REPLACE} state so distant NPCs coarse-
         // shade with the world (static, not dynamic: see vk_pipeline_cache.cpp —
-        // a dynamic rate gets invalidated by unrelated binds). The distort
-        // variant renders into the haze RT (no SRI) and stays full-rate.
+        // a dynamic rate gets invalidated by unrelated binds).
         VkPipelineFragmentShadingRateStateCreateInfoKHR fsrState{ VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR };
         fsrState.fragmentSize   = { 1, 1 };
         fsrState.combinerOps[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
         fsrState.combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR;   // SRI attachment wins
-        if (VulkanHW.m_bVRSSupported && !distort && !late)
+        if (VulkanHW.m_bVRSSupported && !late)
             b.RenderingNext(&fsrState).CreateFlags(VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR);
 
         VkPipeline h = b.Build("Skinned stride=%u variant=%u ubo=%d", stride, variant, ubo ? 1 : 0);
@@ -406,35 +439,67 @@ namespace {
         return h;
     }
 
+    // Key of s_pipelines: stride | kUboKey | variant << 16 | the bits below.
+    constexpr u32 kGuideKey = 1u << 24, kIblKey = 1u << 26, kDebugKey = 1u << 27, kLampKey = 1u << 28, kHudKey = 1u << 29;
+    constexpr u8  kLitGated = PipelineCache::WS_IBL | PipelineCache::WS_LAMPSH;
+
+    static u32 WithBits(u32 key, u8 bits)
+    {
+        using namespace PipelineCache;
+        return (key & ~(kIblKey | kDebugKey | kLampKey)) | ((bits & WS_IBL) ? kIblKey : 0u)
+             | ((bits & WS_DEBUG) ? kDebugKey : 0u) | ((bits & WS_LAMPSH) ? kLampKey : 0u);
+    }
+
+    // + WS_LAMPSH whenever a lamp has a map or cookie: the frame mask drops it while the world reads the torch from
+    // the sun mask (r_flash_mask), which NPCs -- outside the prepass it is built from -- cannot.
+    static u8 LitBits()
+    {
+        using namespace PipelineCache;
+        return u8((GetFrameSpecMask() | (EnvLight::SkinnedLampShadows() ? WS_LAMPSH : 0u)) & (WS_IBL | WS_DEBUG | WS_LAMPSH));
+    }
+
+    static VkPipeline CreateLit(u32 key)
+    {
+        using namespace PipelineCache;
+        const u8 bits = u8(((key & kIblKey) ? WS_IBL : 0u) | ((key & kDebugKey) ? WS_DEBUG : 0u) | ((key & kLampKey) ? WS_LAMPSH : 0u));
+        return CreatePipeline(key & (0xFFFFu | kUboKey), (key >> 16) & 0xFFu, bits, (key & kHudKey) != 0, (key & kGuideKey) != 0);
+    }
+
+    enum PipeSet : u32 { kLit, kShadow, kPrepass, kNormal };
+
+    // Under s_litMx.
+    static void QueuePipeline(PipeSet set, std::unordered_map<u32, VkPipeline>& built, u32 key, VkPipeline (*create)(u32))
+    {
+        if (const u32 stops = PipelineCache::BuildStops(); stops != s_queuedStops) {
+            s_queuedStops = stops;
+            s_queued.clear();   // a level unload dropped the queue: those keys were never built
+        }
+        if (!s_queued.insert((u64(set) << 32) | key).second) return;
+        PipelineCache::QueueBuild([&built, key, create] {
+            VkPipeline p = create(key);
+            std::lock_guard<std::mutex> done(s_litMx);
+            if (!built.emplace(key, p).second && p) vkDestroyPipeline(VulkanHW.m_Device, p, nullptr);
+        });
+    }
+    static void QueueLit(u32 key) { QueuePipeline(kLit, s_pipelines, key, &CreateLit); }
+
     // `stride` may carry kUboKey (RouteBones): the r_skin_ubo twin, cached beside the SSBO one.
     // hud = the draw is the first-person HUD (hands/weapon) -> the HUD half of the FS.
     static VkPipeline GetPipeline(u32 stride, u32 variant = 0u, bool hud = false)
     {
         // Bit 24 = RR guide attachments (see PipelineCache::Key::rrGuides) — the
         // attachment list differs, so a cached pipeline from the other state is invalid.
-        const bool distort = variant == 3u;           // glass_distort_skinned.frag: no variants
-        using namespace PipelineCache;
-        // + WS_LAMPSH whenever a lamp has a map or cookie: the frame mask drops it while the world reads the torch from
-        // the sun mask (r_flash_mask), which NPCs -- outside the prepass it is built from -- cannot.
-        const u8 frame = u8(GetFrameSpecMask() | (EnvLight::SkinnedLampShadows() ? WS_LAMPSH : 0u));
-        const bool hudPath = hud && !distort;
-        // The HUD half reads neither IBL nor lamps: only the debug bit can change its code.
-        const u8 bits  = distort ? u8(0) : u8(frame & (hudPath ? WS_DEBUG : (WS_IBL | WS_DEBUG | WS_LAMPSH)));
-        const u32 key = stride | (variant << 16) | (VK::RRGuide::Ready() ? (1u << 24) : 0u)
-                      | ((bits & WS_IBL) ? (1u << 26) : 0u) | ((bits & WS_DEBUG) ? (1u << 27) : 0u)
-                      | ((bits & WS_LAMPSH) ? (1u << 28) : 0u) | (hudPath ? (1u << 29) : 0u);
-        auto it = s_pipelines.find(key);
-        if (it != s_pipelines.end()) return it->second;
-        VkPipeline p = CreatePipeline(stride, variant, bits, hudPath);
-        s_pipelines.emplace(key, p);
-        // The torch going on flips WS_LAMPSH: build that twin now, with this one, so the first
-        // click of the flashlight near an NPC doesn't compile a skinned pipeline mid-game.
-        if (!distort && !hudPath) {
-            const u32 twin = key ^ (1u << 28);
-            if (s_pipelines.find(twin) == s_pipelines.end())
-                s_pipelines.emplace(twin, CreatePipeline(stride, variant, u8(bits ^ WS_LAMPSH), false));
-        }
-        return p;
+        const u8  bits = LitBits();
+        const u32 base = stride | (variant << 16) | (VK::RRGuide::Ready() ? kGuideKey : 0u) | (hud ? kHudKey : 0u);
+        std::lock_guard<std::mutex> lk(s_litMx);
+        if (auto it = s_pipelines.find(WithBits(base, bits)); it != s_pipelines.end()) return it->second;
+        return PipelineCache::BuiltOrQueue(bits, kLitGated,
+            [&](u8 b) {
+                const auto it = s_pipelines.find(WithBits(base, b));
+                return it != s_pipelines.end() ? it->second : VkPipeline(VK_NULL_HANDLE);
+            },
+            [&](u8 b) { QueueLit(WithBits(base, b)); },
+            [&](u8 b) { const u32 key = WithBits(base, b); return s_pipelines.emplace(key, CreateLit(key)).first->second; });
     }
 
     static bool Init()
@@ -528,21 +593,17 @@ namespace {
         }
 
         // Bone SSBO (host-visible, persistently mapped â€” Create sets HOST_ACCESS+MAPPED for STORAGE).
-        // Sized FRAMES_IN_FLIGHT Ã— kMaxBones: each in-flight frame owns region
-        // [slot*kMaxBones, (slot+1)*kMaxBones). Frame S only writes its region after
-        // WaitForFence(S) in CRender::Begin proved the GPU finished the previous frame-S
-        // submission that read it, so the regions still in flight (S+1/S+2) are never
-        // clobbered. baseBone push-constant absolutely-indexes the whole buffer, so the
-        // single VK_WHOLE_SIZE descriptor below needs no per-frame rebind.
+        // Pose N is also read by N+1. Reuse it after waiting for N+1.
+        // Absolute bone indices cover all regions through one descriptor.
         // + one kBoneWin of padding: the window that starts in the last slot region reaches past it (r_skin_ubo),
         // and a dynamic UBO's offset + range must stay inside the buffer. Nothing is ever written there.
-        s_boneSSBO.Create(VkDeviceSize(kMaxBones * kFramesInFlight + kBoneWin) * sizeof(Fmatrix),
+        s_boneSSBO.Create(VkDeviceSize(kMaxBones * kBoneRegions + kBoneWin) * sizeof(Fmatrix),
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
         s_boneMapped = static_cast<Fmatrix*>(s_boneSSBO.Map());
         if (!s_boneMapped) { Msg("![VK Skinned] bone SSBO map failed"); s_failed = true; return false; }
 
         VK::DescriptorWriter(s_set)
-            .StorageBuffer(0, s_boneSSBO.GetHandle(), VkDeviceSize(kMaxBones) * kFramesInFlight * sizeof(Fmatrix))
+            .StorageBuffer(0, s_boneSSBO.GetHandle(), VkDeviceSize(kMaxBones) * kBoneRegions * sizeof(Fmatrix))
             .Buffer(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, { s_boneSSBO.GetHandle(), 0, VkDeviceSize(kBoneWin) * sizeof(Fmatrix) })
             .Flush();
         VK::DynSets::Register(s_set, 1);   // binds that pass no offset (the MV passes) get 0
@@ -578,6 +639,7 @@ namespace {
 
     static VkPipeline GetShadowPipeline(u32 stride)
     {
+        std::lock_guard<std::mutex> lk(s_litMx);
         auto it = s_shadowPipelines.find(stride);
         if (it != s_shadowPipelines.end()) return it->second;
         VkPipeline p = CreateShadowPipeline(stride);
@@ -618,12 +680,16 @@ namespace {
     // pipeline chooser as a plain function pointer, and a hidden mode variable read
     // from inside it is exactly the kind of implicit state this pass has been bitten
     // by before. The MV twin keys on stride | bit31, sharing the map + teardown.
+    constexpr u32 kPrepassMvKey = 0x80000000u;
+    static VkPipeline CreatePrepass(u32 key) { return CreatePrepassPipeline(key & ~kPrepassMvKey, (key & kPrepassMvKey) != 0); }
+
     static VkPipeline GetPrepassPipelineKeyed(u32 stride, bool mv)
     {
-        const u32 key = stride | (mv ? 0x80000000u : 0u);
+        const u32 key = stride | (mv ? kPrepassMvKey : 0u);
+        std::lock_guard<std::mutex> lk(s_litMx);
         auto it = s_prepassPipelines.find(key);
         if (it != s_prepassPipelines.end()) return it->second;
-        VkPipeline p = CreatePrepassPipeline(stride, mv);
+        VkPipeline p = CreatePrepass(key);
         s_prepassPipelines.emplace(key, p);
         return p;
     }
@@ -657,6 +723,7 @@ namespace {
 
     static VkPipeline GetNormalPipeline(u32 stride)
     {
+        std::lock_guard<std::mutex> lk(s_litMx);
         auto it = s_normalPipelines.find(stride);
         if (it != s_normalPipelines.end()) return it->second;
         VkPipeline p = CreateNormalPipeline(stride);
@@ -755,6 +822,22 @@ namespace {
         else return false;
         return mesh->p_rm_Vertices && mesh->p_rm_Indices && mesh->iCount != 0;
     }
+    // The same for a leaf that has something to show: the parts of a weapon that are
+    // not fitted hang on hidden bones alone.
+    template <class TChild>
+    static const u64* SkinBoneMask(const TChild* child)
+    {
+        if (const auto* st = dynamic_cast<const vkSkeletonX_ST*>(child)) return st->boneMask;
+        if (const auto* pm = dynamic_cast<const vkSkeletonX_PM*>(child)) return pm->boneMask;
+        return nullptr;
+    }
+    template <class TChild>
+    static bool ResolveShownLeaf(const SkelUpload& u, TChild* child, VK_Render_Mesh*& mesh, u16& rmode)
+    {
+        if (!ResolveSkinnedLeaf(child, mesh, rmode)) return false;
+        const u64* bones = SkinBoneMask(child);
+        return (bones[0] & ~u.hidden[0]) || (bones[1] & ~u.hidden[1]);
+    }
 
     // nfs4: R4's per-leaf geometry LOD for progressive skeletons. Every skinned pass drew sliding window 0 (full
     // detail) at any range -- vkSkeletonX_PM::Load pins m_mesh there -- and on the Switch the 40-60 NPCs of the
@@ -799,11 +882,11 @@ namespace {
     // range. False = none (yet): the leaf's other windows. v306: the distance is scaled by the size of the whole model (its
     // radius over 1 m, a stalker's): a rifle in NPC hands (wpn_ak74: 26 leaves, ~100k triangles) is half a body's size on
     // screen and drops at half the distance, an artefact at 0.3 of it; a body, a mutant or a vehicle as before.
-    static bool SkinBgWindow(const vkSkinLodWin* w, const CKinematics* K, const Fvector& centre, const Fmatrix& xform, SkinDraw& d)
+    static bool SkinBgWindow(const vkSkinLodWin* w, float radius, const Fvector& centre, const Fmatrix& xform, SkinDraw& d)
     {
         if (ps_r_skin_lod_bg <= 0.f || !w || !w->live(RV().frameIndex))
             return false;
-        const float size = K ? clampr(K->vis.sphere.R, .3f, 1.f) : 1.f;
+        const float size = clampr(radius, .3f, 1.f);
         // 10-10 r_skin_lod_wpn (Switch 1): a weapon's own ladder -- 50% from 1 m, then 25 / 12 / 6 / 3% at 2 / 4 / 8 / 16 m.
         // A gun is far denser than a body of its size: by the body's ladder a winchester1300 (radius 1, a stalker's) drew all
         // its 111k triangles to 6 m, and its coarsest window was still 13k.
@@ -814,8 +897,9 @@ namespace {
         return true;
     }
     template <class TChild>
-    static SkinDraw SkinLeafDraw(TChild* child, const VK_Render_Mesh* mesh, const Fmatrix& xform, bool hud)
+    static SkinDraw SkinLeafDraw(TChild* child, const VK_Render_Mesh* mesh, const SkelUpload& u, bool hud)
     {
+        const Fmatrix& xform = u.xform;
         SkinDraw d{mesh->p_rm_Indices->GetHandle(), mesh->iBase, mesh->iCount};
         if (hud)
         {
@@ -841,7 +925,7 @@ namespace {
             return d;
         if (const vkSkeletonX_PM* pm = dynamic_cast<const vkSkeletonX_PM*>(child))
         {
-            if (SkinBgWindow(pm->skinLod.get(), pm->Parent, pm->vis.sphere.P, xform, d))
+            if (SkinBgWindow(pm->skinLod.get(), u.sphere.R, pm->vis.sphere.P, xform, d))
                 return d;
             const vkSkeletonX_PM* r4;
             const u32 id = SkinLeafWindowPM(child, xform, r4);
@@ -857,7 +941,7 @@ namespace {
                 d = {d.ib, mesh->iBase - st->st_lod_off[0] + st->st_lod_off[id], st->st_lod_cnt[id]};
             }
             else
-                SkinBgWindow(st->skinLod.get(), st->Parent, st->vis.sphere.P, xform, d);
+                SkinBgWindow(st->skinLod.get(), u.sphere.R, st->vis.sphere.P, xform, d);
         }
         return d;
     }
@@ -886,9 +970,9 @@ namespace {
         return u32(id);
     }
     template <class TChild>
-    static u32 SkinLeafCount(TChild* child, const VK_Render_Mesh* mesh, const Fmatrix& xform, bool hud)
+    static u32 SkinLeafCount(TChild* child, const VK_Render_Mesh* mesh, const SkelUpload& u, bool hud)
     {
-        return SkinLeafDraw(child, mesh, xform, hud).count;
+        return SkinLeafDraw(child, mesh, u, hud).count;
     }
 
     // GLASS leaves of the world list (OGF "models\window": cabinet/vehicle panes and the
@@ -918,19 +1002,37 @@ namespace {
             {
                 VK_Render_Mesh* mesh = nullptr;
                 u16 rmode = 0;
-                if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+                if (!ResolveShownLeaf(u, child, mesh, rmode)) {
+                    // A hidden carrier must retire its persistent light even without a draw.
+                    if (mesh && glassMode == kGlassDefer && (child->emitters || child->m_SynthBeams.count))
+                        SynthCones::Revoke(child);
+                    continue;
+                }
 
                 // Collimator/red-dot marks: additive unlit pipeline (R4
                 // hud_reddotsight). Glass panes (kinematics furniture/doors,
                 // OGF "glass" shader / glas\ texture): lit blended, no z-write.
                 // Lightplanes leaves are never drawn — they only register their
                 // synthesized beam (Pass_LightCones draws the real cone).
-                const bool emissive = child->m_bEmissiveAdd;
+                const bool diffuser = u.fixture != FixtureState::State::Unbound && child->m_bLitBlend &&
+                    child->bulbArea > 0.f && !child->m_SynthBeams.count;
+                const bool emissive = child->m_bEmissiveAdd || diffuser;
                 const bool glass    = child->m_bModelGlass;
-                const bool litblend = child->m_bLitBlend;
+                const bool litblend = child->m_bLitBlend && !diffuser;
                 // Selflight has no depth write. Drawing it inline lets later opaque
                 // models behind the bulb paint over it (posters, window frames).
                 const bool lateGlass = (glass || emissive) && !litblend;
+                // Bound fixtures already own a light. Only decorative
+                // emitters need a derived source. Suppress the additive
+                // overlay when off, leaving the underlying glass intact.
+                if (emissive && u.fixture == FixtureState::State::Off) continue;
+                if (child->emitters && u.fixture == FixtureState::State::Unbound && glassMode != kGlassOnly && hudMode < 0.5f)
+                    for (const BeamBone& bb : u.beams)
+                        if (bb.child == child) {
+                            if (bb.visible) SynthCones::Submit(child, bb.xf);
+                            else SynthCones::Revoke(child);
+                            break;
+                        }
                 if (glassMode == kGlassOnly && !lateGlass) continue;
                 if (glassMode == kGlassDefer && lateGlass) { s_glassDeferred = true; continue; }
                 if (litblend)
@@ -947,14 +1049,18 @@ namespace {
                         Fmatrix xf      = u.xform;
                         for (const BeamBone& bb : u.beams)
                             if (bb.child == (const void*)child) { visible = bb.visible; xf = bb.xf; break; }
-                        if (visible) SynthCones::Submit(child, xf);
-                        else         SynthCones::Revoke(child);   // torch off — kill the beam now
+                        if (visible && u.fixture != FixtureState::State::Off) SynthCones::Submit(child, xf);
+                        else SynthCones::Revoke(child);   // torch off — kill the beam now
                     }
                     // The fake sheets themselves are never drawn — Pass_LightCones
                     // draws the REAL volumetric cone from the synthesized light.
                     continue;
                 }
-                const DrawSrc ds = ResolveDrawSrc(child, mesh, rmode, u.baseBone, u.boneCount);
+                DrawSrc ds = ResolveDrawSrc(child, mesh, rmode, u.baseBone, u.boneCount);
+                // The dirt on glass is laid in the bind pose, which a pre-skinned vertex no longer
+                // has. Floating litter keeps its twin: only that pass animates it.
+                if (glass && !(mesh->surface.kind == 2 && mesh->surface.profile == 5))
+                    ds = SourceDraw(mesh, rmode, u.baseBone, u.boneCount);
                 const BoneRoute br = RouteBones(ds.stride, ds.baseBone, ds.boneCount, s_vsUbo);
                 const bool late = glassMode == kGlassOnly;
                 const u32 variant = emissive ? (late ? 5u : 1u) : glass ? (late ? 4u : 2u) : 0u;
@@ -989,12 +1095,47 @@ namespace {
                 u32 skinMode = ds.skinMode;
                 if (emissive) skinMode |= 16u;
                 if (glass)    skinMode |= 32u;
+                // People (NPC bodies and heads, first-person arms) shade as skin and
+                // cloth; NPC gear atlases also take their folds from the bump map.
+                // On glass bit 64 only says "a visor or a cloak": it takes no window dirt.
+                if (!emissive && (mat->nameTraits & VK::NameTraits::TexCharacter))
+                    skinMode |= 64u | (!glass && hudMode == 0.f && mat->hasBumpN && (mat->nameTraits & VK::NameTraits::TexCloth) ? 128u : 0u);
+                // Without bit 64: a lens, polished whatever its gloss map says.
+                else if (!emissive && !glass && child->m_bLens)
+                    skinMode |= 128u;
+                // Bits 8..31 hold feedback slot + 1. Zero disables feedback on older builds.
+                if (ps_r_txstream && mat->streamID != 0xFFFFFFFFu)
+                    skinMode |= (mat->streamID + 1u) << 8;
                 SkinPush pc{ viewProj, skinMode, br.baseBone, ds.boneCount, hudMode, u.hemi };
+                if (!emissive && hudMode == 0.f && (!glass || mesh->surface.profile == 6))
+                    pc.surface = mesh->surface;
+                // An ordinary leaf has no profile: the slot carries its surface kind.
+                if (pc.surface.kind == 0 && !(skinMode & (16u | 32u | 64u | 128u)))
+                    pc.surface.profile = mat->ShaderMaterial() >> 8;
+                // Ceramic whose texture is glazed tile (the HD stove fronts): one rule with the walls.
+                else if (pc.surface.kind == 1 && pc.surface.profile == 5 && (mat->ShaderMaterial() >> 8) == 2)
+                    pc.surface.profile = 14;
+                if (emissive && u.fixture == FixtureState::State::On) {
+                    // Ordinary selflight has no decal projection. Reuse its payload.
+                    pc.surface.scaleU = u.tint.r;
+                    pc.surface.scaleV = u.tint.g;
+                    pc.surface.offsetU = u.tint.b;
+                    VK::ColorSpace::Linearize(pc.surface.scaleU, pc.surface.scaleV, pc.surface.offsetU);
+                    // Mean projected area of a closed diffuser is A/4 (pi*r*r for a bulb).
+                    const float area = child->bulbArea * 0.25f;
+                    if (area > 0.f && u.lampRange > 0.f) {
+                        const float radiance = FixtureState::kLampSlope * u.lampRange / area;
+                        pc.surface.scaleU *= radiance;
+                        pc.surface.scaleV *= radiance;
+                        pc.surface.offsetU *= radiance;
+                    }
+                    pc.surface.offsetV = -1.f;
+                }
                 vkCmdPushConstants(cmd, s_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 
                 VkDeviceSize vbOff = 0;
                 vkCmdBindVertexBuffers(cmd, 0, 1, &ds.vb, &vbOff);
-                const SkinDraw skd = SkinLeafDraw(child, mesh, u.xform, hudMode > 0.5f);
+                const SkinDraw skd = SkinLeafDraw(child, mesh, u, hudMode > 0.5f);
                 vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
                 vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, ds.firstVertex, 0);
                 ++nDraw;
@@ -1011,41 +1152,6 @@ namespace {
         vkCmdSetViewport(cmd, 0, 1, &vp);
     }
 }  // anon namespace
-
-// GLASS refraction, kinematics half: re-draw this frame's glass leaves (cabinet
-// panes etc.) into the ALREADY-BEGUN heat-haze distortion pass with the variant-3
-// pipeline (GPU skinning + procedural wobble). Called by Pass_Particles phase 3;
-// SF().uploads (bones incl.) is still this frame's data there. strength rides the
-// SkinPush hemi slot. HUD list excluded (no world positions, never refracts).
-void Skinned_RenderGlassDistort(VkCommandBuffer cmd, const Fmatrix& viewProj, float strength)
-{
-    if (SF().uploads.empty() || s_set == VK_NULL_HANDLE) return;
-    VkPipeline lastPipe = VK_NULL_HANDLE;
-    for (const SkelUpload& u : SF().uploads)
-    {
-        for (auto* child : u.K->children)
-        {
-            VK_Render_Mesh* mesh = nullptr; u16 rmode = 0;
-            if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
-            if (!child->m_bModelGlass) continue;
-            const DrawSrc ds = ResolveDrawSrc(child, mesh, rmode, u.baseBone, u.boneCount);
-            VkPipeline pipe = GetPipeline(ds.stride, 3u);
-            if (pipe == VK_NULL_HANDLE) continue;
-            if (pipe != lastPipe) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &s_set, 0, nullptr);   // set0 = bones
-                lastPipe = pipe;
-            }
-            SkinPush pc{ viewProj, ds.skinMode, ds.baseBone, ds.boneCount, 0.0f, strength };
-            vkCmdPushConstants(cmd, s_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-            VkDeviceSize vbOff = 0;
-            vkCmdBindVertexBuffers(cmd, 0, 1, &ds.vb, &vbOff);
-            const SkinDraw skd = SkinLeafDraw(child, mesh, u.xform, false);
-            vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
-            vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, ds.firstVertex, 0);
-        }
-    }
-}
 
 // The world glass leaves Pass_Skinned held back this frame, drawn by Pass_WorldGlass
 // inside its overlay scope (LOAD colour+depth, test, no write) after the whole opaque
@@ -1138,12 +1244,125 @@ static bool BonesLodSkip(const DynVisual& d, CKinematics* K)
 
 static float DynamicAOReach()
 {
+    if (!ps_r_rtao && !LampRays::Active() && SurfaceRays::Active()) return SurfaceRays::BodyReach();
     const float radius = ps_r_rtao_multiscale ? _max(ps_r_rtao_radius, _min(5.f, 2.f * ps_r_rtao_radius)) : ps_r_rtao_radius;
     return _min(ps_r_rtao_dist, ps_r_rtao_dyn_dist) + radius + 4.f;
 }
 
-// Main-thread extraction only. Do not call renderable_Render on hidden objects:
-// it also submits attachments, particles and HUD geometry to the colour pass.
+// What the ray scene needs of the skeletons: those an AO ray may reach, and with
+// lamp rays everyone whose shadow from some lamp may lie in view.
+constexpr float kLampCasterDist = 60.f;
+static bool ReachedByRays(const Fvector& c, float radius)
+{
+    const float dist = c.distance_to(RV().vCameraPosition);
+    if (dist <= DynamicAOReach()) return true;
+    if (!LampRays::Active() || dist > kLampCasterDist + radius || radius < 0.02f * dist) return false;
+    const auto& lamps = Lights::CollectFrame(RV().vCameraPosition);
+    for (u32 i = 0; i < lamps.count; ++i) {
+        const float range = lamps.srcRange[i], apart = lamps.srcPos[i].distance_to(c);
+        if (apart > range + radius) continue;
+        if (apart < 2.f * radius) return true;
+        const float* spot = lamps.gpu[i].dir;   // direction, cosine of the half angle
+        if (lamps.gpu[i].color[3] > 0.5f) {
+            Fvector to; to.sub(c, lamps.srcPos[i]);
+            const float along = to.x * spot[0] + to.y * spot[1] + to.z * spot[2];
+            const float off = sqrtf(_max(0.f, apart * apart - along * along));
+            // Distance to the cone's side: positive outside.
+            if (off * spot[3] - along * sqrtf(_max(0.f, 1.f - spot[3] * spot[3])) > radius) continue;
+        }
+        // The shadow is a cone from the caster to the lamp's reach: spheres along it.
+        for (float at = apart; at <= range + radius; at *= 1.5f) {
+            Fvector p;
+            p.lerp(lamps.srcPos[i], c, at / apart);
+            if (ViewFrustum().testSphere_dirty(p, radius * at / apart + 0.25f * at)) return true;
+        }
+    }
+    return false;
+}
+
+// The same with a second of patience: a fire's reach flickers and torches swing, and
+// every change of the set is a full build of the ray scene instead of a refit.
+static bool WantedByRays(const CKinematics* who, const Fvector& c, float radius)
+{
+    if (!LampRays::Active()) return ReachedByRays(c, radius);
+    struct Seen { u32 frame = 0, reached = 0; bool wanted = false; };
+    static std::unordered_map<const CKinematics*, Seen> seen;
+    static u32 pruned = 0;
+    const u32 frame = RV().frameIndex, now = RV().dwTimeContinual;
+    if (frame - pruned > 600) {
+        pruned = frame;
+        for (auto it = seen.begin(); it != seen.end();) it = frame - it->second.frame > 600 ? seen.erase(it) : std::next(it);
+    }
+    Seen& s = seen[who];
+    if (s.frame == frame) return s.wanted;
+    const bool fresh = frame - s.frame > 1;
+    s.frame = frame;
+    if (ReachedByRays(c, radius)) { s.reached = now; s.wanted = true; }
+    else s.wanted = s.wanted && !fresh && now - s.reached < 1000 && c.distance_to(RV().vCameraPosition) <= kLampCasterDist + radius;
+    return s.wanted;
+}
+
+// A solid part that turns light away: rigid, opaque and showing at least 0.2 m2. Judged by
+// its size and not by its name, so a hatch or a crate counts as much as a door.
+template <class TChild>
+static bool TurnsLight(TChild* child)
+{
+    VK_Render_Mesh* mesh = nullptr;
+    u16 rmode = 0;
+    if (child->m_bLitBlend || child->m_bModelGlass || child->m_bEmissiveAdd || child->emitters || child->m_fAlphaRef > 0.f ||
+        !child->m_pWorldMaterial || !ResolveSkinnedLeaf(child, mesh, rmode) || rmode > 2u) return false;
+    Fvector e;
+    child->vis.box.getsize(e);
+    return _max(e.x * e.y, _max(e.y * e.z, e.z * e.x)) >= 0.2f;
+}
+
+// Such a prop is in the GI rays for as far as the walls around it are, on screen or not:
+// a door that leaves them lets the daylight through.
+static bool WantedByGI(const CKinematics* k, const Fvector& c, float radius)
+{
+    using namespace VK::NameTraits;
+    if (!RTDyn::WantedByGI() || (k->m_nameTraits & (ModelCharacter | ModelHud | ModelWeapon)) ||
+        c.distance_to(RV().vCameraPosition) > ps_r_rtao_range + radius) return false;
+    return std::any_of(k->children.begin(), k->children.end(), [](auto* child) { return TurnsLight(child); });
+}
+
+// A number that changes when the model has moved by more than 2 mm since it last did. An
+// awake hinge trembles by less, and that is no reason to rebuild anything.
+static u32 PoseStamp(CKinematics* k, const Fmatrix& xform, u16 bones)
+{
+    struct Pose { xr_vector<Fmatrix> at; u32 stamp = 0, frame = 0; };
+    static std::unordered_map<const CKinematics*, Pose> poses;
+    static xr_vector<Fmatrix> now;
+    static u32 stamps = 0, pruned = 0;
+    const u32 frame = RV().frameIndex;
+    if (frame - pruned > 600) {
+        pruned = frame;
+        for (auto it = poses.begin(); it != poses.end();) it = frame - it->second.frame > 600 ? poses.erase(it) : std::next(it);
+    }
+    Pose& p = poses[k];
+    p.frame = frame;
+    const Fbox& box = k->vis.box;
+    bool still = p.at.size() == bones;
+    now.resize(bones);
+    for (u16 b = 0; b < bones; ++b) {
+        Fmatrix& m = now[b];
+        m.mul_43(xform, k->LL_GetTransform_R(b));
+        if (!still) continue;
+        const Fmatrix& was = p.at[b];
+        for (u32 c = 0; c < 8 && still; ++c) {   // no vertex moves further than some corner of the box
+            const Fvector corner = { c & 1 ? box.max.x : box.min.x, c & 2 ? box.max.y : box.min.y, c & 4 ? box.max.z : box.min.z };
+            Fvector to, from;
+            m.transform_tiny(to, corner);
+            was.transform_tiny(from, corner);
+            still = to.distance_to(from) < 0.002f;
+        }
+    }
+    if (!still) { p.at = now; p.stamp = ++stamps; }
+    return p.stamp;
+}
+
+// Main-thread extraction only. renderable_Render on a hidden object also submits
+// attachments, particles and HUD geometry to the colour pass, unless collect_rays is set.
 static const xr_vector<DynVisual>& NearbyRTVisuals()
 {
     static xr_vector<ISpatial*> candidates;
@@ -1152,7 +1371,9 @@ static const xr_vector<DynVisual>& NearbyRTVisuals()
     candidates.clear();
     extra.clear();
     seen.clear();
-    const float reach = DynamicAOReach();
+    const bool every = RTDyn::Wanted();
+    float reach = !every ? 0.f : LampRays::Active() ? _max(DynamicAOReach(), kLampCasterDist) : DynamicAOReach();
+    if (RTDyn::WantedByGI()) reach = _max(reach, ps_r_rtao_range);
     const auto& eye = RV().vCameraPosition;
     g_SpatialSpace->q_sphere(candidates, 0, STYPE_RENDERABLE, eye, reach);
     for (auto* list : { &DynamicVisuals(), &HudVisuals(), &ShadowOnlyVisuals() })
@@ -1163,14 +1384,76 @@ static const xr_vector<DynVisual>& NearbyRTVisuals()
             obj->getDestroy() || !obj->getVisible()) continue;
         auto* r = sp->dcast_Renderable();
         if (!r || r->renderable_HUD() || r->renderable_Invisible() || !r->renderable.visual ||
-            r->renderable.xform.c.distance_to_sqr(eye) > reach * reach ||
-            !seen.insert(r->renderable.visual).second) continue;
-        if (auto* k = dynamic_cast<CKinematics*>(r->renderable.visual))
-            extra.push_back({k, r->renderable.xform, 1.f});
+            seen.count(r->renderable.visual)) continue;
+        auto* k = dynamic_cast<CKinematics*>(r->renderable.visual);
+        if (!k) continue;
+        const bool wanted = every && WantedByRays(k, r->renderable.xform.c, k->vis.sphere.R);
+        if (!wanted && !WantedByGI(k, r->renderable.xform.c, k->vis.sphere.R)) continue;
+        seen.insert(r->renderable.visual);
+        if (!wanted) extra.push_back({k, r->renderable.xform, 1.f});
+        else if (LampRays::Active() || r->renderable.xform.c.distance_to(eye) < SurfaceRays::BodyReach()) {
+            // With what he holds and wears.
+            const size_t first = extra.size();
+            RImplementation.collect_rays = &extra;
+            r->renderable_Render(0u, r);
+            RImplementation.collect_rays = nullptr;
+            // An item in his hands is also found on its own, and some come twice.
+            for (size_t i = first; i < extra.size();) {
+                const DynVisual& d = extra[i];
+                if (d.vis == r->renderable.visual ? i == first : seen.insert(d.vis).second) ++i;
+                else extra.erase(extra.begin() + i);
+            }
+        } else extra.push_back({k, r->renderable.xform, 1.f});
     }
+    // The pre-skin pool is finite: the nearest first.
+    if (LampRays::Active())
+        std::sort(extra.begin(), extra.end(), [&eye](const DynVisual& a, const DynVisual& b) {
+            return a.xform.c.distance_to_sqr(eye) < b.xform.c.distance_to_sqr(eye);
+        });
     static u32 pulse = 0;
     if (++pulse % 300 == 1) Msg("[VK RT360] spatial=%zu extra skeletons=%zu", candidates.size(), extra.size());
     return extra;
+}
+
+// In first person the player's model is not collected, or only as a shadow caster, and not
+// even that with his torch on. A mirror needs it all the same.
+static const xr_vector<DynVisual>& PlayerBody()
+{
+    static xr_vector<DynVisual> body;
+    body.clear();
+    CObject* who = g_pGameLevel->CurrentViewEntity();
+    IRenderable* r = who ? who->dcast_Renderable() : nullptr;
+    if (!r || who->getDestroy() || who->getVisible() || !r->renderable.visual || !ShadowOnlyVisuals().empty()) return body;
+    RImplementation.collect_rays = &body;
+    r->renderable_Render(0u, r);
+    RImplementation.collect_rays = nullptr;
+    return body;
+}
+
+// r_skin_ubo takes effect once the twin of every pipeline in use is built: until then the
+// characters keep the bone route whose pipelines exist, instead of waiting for the new ones.
+static bool BoneRouteReady(bool ubo)
+{
+    if (!ps_r_prewarm_async || PipelineCache::LoadScreen()) return true;
+    if (RRGuide::Preparing()) return false;   // the attachments are about to change too: twins for the new ones
+    const u8 bits = LitBits();
+    std::lock_guard<std::mutex> lk(s_litMx);
+    bool ready = true;
+    const auto twins = [&](PipeSet set, std::unordered_map<u32, VkPipeline>& built, VkPipeline (*create)(u32), VkShaderModule twin) {
+        if (ubo && twin == VK_NULL_HANDLE) return;
+        for (const auto& [key, pipe] : built) {
+            if (((key & kUboKey) != 0) == ubo) continue;
+            if (set == kLit && ((key & kGuideKey) != 0) != RRGuide::Ready()) continue;
+            const u32 k = key ^ kUboKey;
+            for (const u32 v : { set == kLit ? WithBits(k, bits) : k, set == kLit ? WithBits(k, u8(bits | kLitGated)) : k })
+                if (!built.count(v)) { QueuePipeline(set, built, v, create); ready = false; }
+        }
+    };
+    twins(kLit,     s_pipelines,        &CreateLit,            s_vsUbo);
+    twins(kShadow,  s_shadowPipelines,  &CreateShadowPipeline, s_shadowVSUbo);
+    twins(kPrepass, s_prepassPipelines, &CreatePrepass,        s_prepassVSUbo);
+    twins(kNormal,  s_normalPipelines,  &CreateNormalPipeline, s_normalVSUbo);
+    return ready;
 }
 
 void Skinned_UploadBones()
@@ -1187,6 +1470,10 @@ void Skinned_UploadBones()
         return;
     }
     SF().uploadFrame = RV().frameIndex;
+    SF().uploadSeq = RV().frameSeq;
+    static bool s_ubo = false;   // the route of the last extracted frame
+    if (s_ubo != (ps_r_skin_ubo != 0) && BoneRouteReady(ps_r_skin_ubo != 0)) s_ubo = ps_r_skin_ubo != 0;
+    SF().ubo = s_ubo;
     // PM windows the skin worker finished: live from the NEXT frame, so a pass of this one recorded before this point
     // (a record-side fallback call) cannot pick another window than the rest of the frame
     vkSkinLodWin_Publish(RV().frameIndex + 1);
@@ -1197,6 +1484,7 @@ void Skinned_UploadBones()
     SF().uploadsHud.clear();
     SF().uploadsShadow.clear();
     SF().uploadsRT.clear();
+    SF().uploadsSelf.clear();
 
     // Roll the bone-slot records: this frame's map becomes "previous" for the MV
     // pass (its SSBO regions are still live), and we rebuild "current" below.
@@ -1204,8 +1492,13 @@ void Skinned_UploadBones()
     // still reads it -- so this slot takes a copy and owns it.
     {
         const SkinFrame& prev = s_skinSlots.at(RT::Slot() + 1);
-        SF().prevBoneMap = prev.curBoneMap;
-        SF().prevBoneMapHud = prev.curBoneMapHud;
+        if (prev.uploadSeq + 1u == RV().frameSeq) {
+            SF().prevBoneMap = prev.curBoneMap;
+            SF().prevBoneMapHud = prev.curBoneMapHud;
+        } else {
+            SF().prevBoneMap.clear();
+            SF().prevBoneMapHud.clear();
+        }
     }
     SF().curBoneMap.clear();
     SF().curBoneMapHud.clear();
@@ -1341,9 +1634,7 @@ void Skinned_UploadBones()
     // приписывает работу не тому, кто её сделал, хуже отсутствующего.
     if (ubMeasure) { const u64 n = UbCycles(); s_ubPre += n - ubMark; ubMark = n; }
 
-    // Pick THIS frame's bone-SSBO region by the fence-guarded in-flight slot, so the
-    // CPU never writes matrices a still-in-flight frame's GPU may be reading.
-    const u32 slot  = RV().ringSlot;
+    const u32 slot = RV().frameSeq % kBoneRegions;
     u32 cursor      = slot * kMaxBones;
     const u32 limit = cursor + kMaxBones;
 
@@ -1417,8 +1708,57 @@ void Skinned_UploadBones()
             // space, the main pass pushes plain viewProj, the shadow pass plain
             // lightVP, and normals get the object rotation they previously missed.
             const u32 base = cursor;
-            for (u16 i = 0; i < bc; ++i)
-                s_boneMapped[cursor + i].mul(d.xform, K->LL_GetTransform_R(i));
+            u64 hidden[2]{};
+            for (u16 i = 0; i < bc; ++i) {
+                const Fmatrix& m = K->LL_GetTransform_R(i);
+                s_boneMapped[cursor + i].mul(d.xform, m);
+                if (i < 128 && m.i.square_magnitude() + m.j.square_magnitude() + m.k.square_magnitude() < 1e-12f)
+                    hidden[i >> 6] |= 1ull << (i & 63);
+            }
+            // The HD Wolf exporter verifies that no stock leaf uses slot 11.
+            // Only change the render palette. Gameplay bones stay untouched.
+            if ((K->m_nameTraits & VK::NameTraits::ModelWolf) && bc == 45 && K->children.size() == 5 &&
+                !(hidden[0] & (1ull << 10))) {
+                struct Swing {
+                    CKinematics* owner = nullptr;
+                    u32 stamp = 0;
+                    Fvector last{}, lag{}, speed{};
+                };
+                static Swing swing;
+                const Fmatrix& torso = s_boneMapped[base + 10];
+                Fvector anchor;
+                anchor.set(0.f, 1.31f, -.157f);
+                Fvector world;
+                torso.transform_tiny(world, anchor);
+                const u32 now = RV().dwTimeGlobal;
+                const u32 elapsed = now - swing.stamp;
+                if (swing.owner != K || elapsed > 120 || swing.last.distance_to_sqr(world) > .25f) {
+                    swing.owner = K;
+                    swing.speed.set(0,0,0);
+                    swing.lag.set(0,0,0);
+                } else if (elapsed) {
+                    Fvector delta;
+                    delta.sub(swing.last, world);
+                    swing.lag.mad(delta, .28f);
+                    for (u32 t = 0; t < elapsed; t += 5) {
+                        float dt = float(_min(5u, elapsed-t)) * .001f;
+                        swing.speed.mad(swing.lag, -235.f*dt);
+                        swing.speed.mul(1.f-14.f*dt);
+                        swing.lag.mad(swing.speed, dt);
+                    }
+                }
+                swing.stamp = now;
+                swing.last = world;
+                Fmatrix tilt, local;
+                tilt.rotateX(std::clamp(-swing.lag.dotproduct(torso.k)*6.f,-.11f,.19f));
+                local.rotateZ(std::clamp(swing.lag.dotproduct(torso.i)*6.f,-.16f,.16f));
+                Fmatrix rot;
+                rot.mul_43(tilt, local);
+                Fvector moved;
+                rot.transform_tiny(moved,anchor);
+                rot.c.sub(anchor,moved);
+                s_boneMapped[base+11].mul_43(torso,rot);
+            }
             if (ubMeasure) { const u64 n = UbCycles(); s_ubMul += n - ubMark; ubMark = n; s_ubBones += bc; }
 
             // diag: sample skeletons round-robin -- if a
@@ -1426,12 +1766,9 @@ void Skinned_UploadBones()
             // garbage matrices), the mesh "draws" but collapses off-screen.
             // blends: are the PlayCycle'd loops actually attached to this visual?
             {
+#ifndef __SWITCH__   // v104: 650 log lines a run on the console's SD card; the PC keeps the probe
                 static u32 s_boneDiag = 0;
-#ifdef __SWITCH__
-                if (false)   // v104: 650 log lines a run on the console's SD card; the PC keeps the probe
-#else
-                if (++s_boneDiag % 501 == 1)
-#endif
+                if (ubMeasure && ++s_boneDiag % 501 == 1)
                 {
                     const Fmatrix& b0 = s_boneMapped[base];
                     const Fmatrix& bl = s_boneMapped[base + bc - 1];
@@ -1444,6 +1781,7 @@ void Skinned_UploadBones()
                     Msg("[VK Skinned] up-diag: bones=%u blends=%u vis=0x%llx/0x%llx mT0=(%.2f,%.2f,%.2f) xform=(%.1f,%.1f,%.1f) bone0=(%.1f,%.1f,%.1f) boneN=(%.1f,%.1f,%.1f)",
                         bc, nBlends, vm._visimask.flags, vm._visimask_ex.flags, VPUSH(mT0), VPUSH(d.xform.c), VPUSH(b0.c), VPUSH(bl.c));
                 }
+#endif
 
                 // ⭐⭐⭐WHICH SKINNED VISUAL PUTS VERTICES IN THE SKY.
                 //
@@ -1539,16 +1877,21 @@ void Skinned_UploadBones()
             {
                 SkelUpload su{ K, d.xform, base, bc, d.hemi, d.noShadow };
                 su.sphere = K->vis.sphere;
+                su.hidden[0] = hidden[0]; su.hidden[1] = hidden[1];
+                su.fixture = FixtureState::Get(d.vis, su.tint, &su.lampRange);
                 if (&out != &SF().uploadsHud)   // beams are not registered for the HUD (a camera-apex beam is milk)
                     for (auto* child : K->children)
                     {
-                        if (!child->m_bLitBlend || !child->m_SynthBeams.count) continue;
+                        if (!child->bulbArea && !child->m_bEmissiveAdd && !child->emitters && (!child->m_bLitBlend || !child->m_SynthBeams.count)) continue;
                         u32 boneId = u32(-1);
                         if (auto* st = dynamic_cast<vkSkeletonX_ST*>(child)) {
                             if (st->RenderMode == vkSkeletonX_ST::RM_SINGLE) boneId = st->RMS_boneid;
                         } else if (auto* pm = dynamic_cast<vkSkeletonX_PM*>(child)) {
                             if (pm->RenderMode == vkSkeletonX_PM::RM_SINGLE) boneId = pm->RMS_boneid;
                         }
+                        // Centre the source on the whole diffuser, not the largest UV island.
+                        if (su.fixture != FixtureState::State::Unbound && child->bulbArea > 0.f && !child->m_SynthBeams.count)
+                            FixtureState::Remember(d.vis, child->bulbCenter, boneId, sqrtf(child->bulbArea/PI));
                         BeamBone bb{ child, true, d.xform };
                         if (boneId != u32(-1)) {
                             bb.visible = !!K->LL_GetBoneVisible((u16)boneId);
@@ -1561,32 +1904,49 @@ void Skinned_UploadBones()
         }
     };
     SF().characters.clear();
-    for (const DynVisual& d : DynamicVisuals())
-        if (CKinematics* K = d.vis ? dynamic_cast<CKinematics*>(d.vis) : nullptr)
-        {
-            // A skeleton of glass/marks only casts nothing (Skinned_RenderShadow's rule) -- the invisible
-            // bloodsucker (models\window body + selflight eyes) kept its capsule shadow (r_shadow_lite) here.
-            bool opaque = false;
-            for (auto* child : K->children)
-                if (!child->m_bModelGlass && !child->m_bEmissiveAdd && !child->m_bLitBlend) { opaque = true; break; }
-            SF().characters.push_back({ d.vis, d.xform, d.vis->vis.box, d.noShadow || !opaque });
-        }
+    if (CapsuleShadows_Enabled()) {
+        for (const DynVisual& d : DynamicVisuals())
+            if (CKinematics* K = d.vis ? dynamic_cast<CKinematics*>(d.vis) : nullptr)
+            {
+                // A skeleton of glass/marks only casts nothing (Skinned_RenderShadow's rule) -- the invisible
+                // bloodsucker (models\window body + selflight eyes) kept its capsule shadow (r_shadow_lite) here.
+                bool opaque = false;
+                for (auto* child : K->children)
+                    if (!child->m_bModelGlass && !child->m_bEmissiveAdd && !child->m_bLitBlend) { opaque = true; break; }
+                SF().characters.push_back({ d.vis, d.xform, d.vis->vis.box, d.noShadow || !opaque });
+            }
+    }
     uploadList(DynamicVisuals(),   SF().uploads, true);
     uploadList(HudVisuals(),       SF().uploadsHud, false);
     uploadList(ShadowOnlyVisuals(), SF().uploadsShadow, true);
+    if (SurfaceRays::AsksForPeople() && g_pGameLevel && g_SpatialSpace) {
+        static xr_vector<ISpatial*> around;
+        around.clear();
+        g_SpatialSpace->q_sphere(around, 0, STYPE_RENDERABLE, RV().vCameraPosition, 6.f);
+        SurfaceRays::PeopleNear(std::any_of(around.begin(), around.end(), [](ISpatial* sp) {
+            CObject* obj = sp ? sp->dcast_CObject() : nullptr;
+            if (!obj || !(sp->spatial.type & STYPE_VISIBLEFORAI) || obj == g_pGameLevel->CurrentViewEntity() || obj == g_pGameLevel->CurrentEntity() || obj->getDestroy() || !obj->getVisible()) return false;
+            auto* r = sp->dcast_Renderable();
+            auto* k = r ? dynamic_cast<CKinematics*>(r->renderable.visual) : nullptr;
+            return k && k->LL_BoneCount() > 20;     // people and beasts, not doors and lamps
+        }));
+    }
     // Visible meshes keep priority in both the bone ring and pre-skin pool.
-    if (ps_r_rtao_360 && RTDyn::Wanted() && g_pGameLevel && g_SpatialSpace)
+    if ((((ps_r_rtao_360 || LampRays::Active() || SurfaceRays::BodyReach() > 0.f) && RTDyn::Wanted()) || RTDyn::WantedByGI()) && g_pGameLevel && g_SpatialSpace) {
         uploadList(NearbyRTVisuals(), SF().uploadsRT, true);
+        if (SurfaceRays::NeedsPlayer()) uploadList(PlayerBody(), SF().uploadsSelf, true);
+    }
 
     // Record this frame's world-skeleton slots so NEXT frame's MV pass can find the
     // previous pose (HUD excluded â€” it never enters the MV pass).
     for (const SkelUpload& u : SF().uploads)
         SF().curBoneMap[u.K] = { u.baseBone, (u32)u.boneCount };
     // HUD weapon now has its own MV overlay (Skinned_RenderMotionHud), so track
-    // its prev poses too — last frame's SSBO region stays live (FRAMES_IN_FLIGHT>=2).
+    // previous pose is in the extra region.
     for (const SkelUpload& u : SF().uploadsHud)
         SF().curBoneMapHud[u.K] = { u.baseBone, (u32)u.boneCount };
 
+    s_boneSSBO.Flush();
     if (ubMeasure) UbMaybeLog();
 }
 
@@ -1615,6 +1975,11 @@ static bool PreSkinInit()
         s_psFailed = true; return false;
     }
 
+    if (VulkanHW.m_bRayQuerySupported) {
+        s_psBytesSlot = 24u << 20;
+        s_psVertsSlot = s_psBytesSlot / kPsStride;
+    }
+
     // gpuOnly=TRUE is mandatory: a STORAGE buffer without it gets
     // HOST_ACCESS_SEQUENTIAL_WRITE, so VMA puts it in the BAR heap or plain
     // system RAM and every read rides PCIe (see vk_buffer.h's warning and the
@@ -1622,7 +1987,9 @@ static bool PreSkinInit()
     // DEVICE_ADDRESS + AS_BUILD_INPUT: the dynamic BLAS (vk_rt_dyn) is built
     // straight out of this pool — the world-space vertices the raster draws are
     // exactly what a ray should hit, with no second copy.
-    s_psBuf.Create(VkDeviceSize(kPsBytesSlot) * kFramesInFlight,
+    // A BLAS build over leaves that end where the buffer ends hung the GPU, though no
+    // index passes its leaf. Room for all a 16-bit index can reach from the last one.
+    s_psBuf.Create(VkDeviceSize(s_psBytesSlot) * kFramesInFlight + 65536u * kPsStride,
                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
@@ -1631,7 +1998,7 @@ static bool PreSkinInit()
     Prof::NameBuffer(s_psBuf.GetHandle(), "PreSkinPool");
     s_psPoolAddr = s_psBuf.GetDeviceAddress();
 
-    s_psPrevBuf.Create(VkDeviceSize(kPsPrevBytesSlot) * kFramesInFlight,
+    s_psPrevBuf.Create(VkDeviceSize((s_psVertsSlot * kPsPrevStride)) * kFramesInFlight,
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, /*gpuOnly*/ true);
     if (!s_psPrevBuf.IsValid()) { Msg("![VK PreSkin] prev-pose pool alloc failed"); s_psFailed = true; return false; }
@@ -1650,7 +2017,7 @@ static bool PreSkinInit()
     if (s_psPipe == VK_NULL_HANDLE) { s_psFailed = true; return false; }
 
     Msg("[VK PreSkin] init OK (pool %u MB/slot x%u = %u verts/slot, stride %u)",
-        kPsBytesSlot >> 20, kFramesInFlight, kPsVertsSlot, kPsStride);
+        s_psBytesSlot >> 20, kFramesInFlight, s_psVertsSlot, kPsStride);
     return true;
 }
 
@@ -1676,6 +2043,7 @@ void Skinned_PreSkinPrepare()
 
     SF().psMap.clear();
     SF().psRtLeaves.clear();
+    SF().psRtSelf.clear();
     SF().psJobs.clear();
     s_psLeaves = s_psVerts = s_psOverflow = s_psSkipped1W = s_psMaxBones = 0;
     if (!ps_r_preskin) return;                             // A/B: fall back to per-pass skinning
@@ -1685,40 +2053,64 @@ void Skinned_PreSkinPrepare()
     VK_CPU_PROBE("cpu:PreSkin");
 
     const u32 slot   = RV().ringSlot;
-    u32       cursor = slot * kPsVertsSlot;
-    const u32 limit  = cursor + kPsVertsSlot;
+    u32       cursor = slot * s_psVertsSlot;
+    const u32 limit  = cursor + s_psVertsSlot;
 
     // r_rt_dyn: the dynamic BLAS is built from this pool, so when a ray may hit
     // the skeletons EVERY leaf goes through here — the 1-weight skip below is a
     // raster economy, and a door or a crate has to be in the BVH to occlude.
     const bool rtWant = RTDyn::Wanted();
-    const float rtLimit = DynamicAOReach();
+    const bool standIn = LampRays::Active() && !SF().uploadsShadow.empty();   // see Skinned_RenderShadow
+    // Lamp rays: a body without a place throws no shadow, so all bodies a ray may meet
+    // go before weapons, gear and props. A body bends (2+ weights per vertex), those do
+    // not. Bodies here for the raster alone come last: it can skin them itself.
+    enum class Part { All, Bodies, Rest, Raster };
+    const auto partOf = [](const SkelUpload& u) {
+        for (auto* child : u.K->children) {
+            VK_Render_Mesh* mesh = nullptr;
+            u16 rmode = 0;
+            if (ResolveSkinnedLeaf(child, mesh, rmode) && rmode > 2u)
+                return WantedByRays(u.K, u.xform.c, u.sphere.R) ? Part::Bodies : Part::Raster;
+        }
+        return Part::Rest;
+    };
+    s_psBodiesOut = s_psBodyVerts = 0;
+    const bool mirrors = rtWant && SurfaceRays::NeedsPlayer();
+    const bool mirrorsOnly = !ps_r_rtao && !LampRays::Active();     // the ray scene is there for the reflections alone
     auto skinList = [&](const xr_vector<SkelUpload>& list,
                         const std::unordered_map<CKinematics*, std::pair<u32, u32>>& prevMap,
-                        bool forRt) {
+                        bool forRt, Part part = Part::All, bool self = false) {
+        static thread_local xr_vector<const SkelUpload*> order;   // nearest first
+        order.clear();
         for (const SkelUpload& u : list)
+            if (part == Part::All || partOf(u) == part) order.push_back(&u);
+        if (LampRays::Active())
+            std::stable_sort(order.begin(), order.end(), [](const SkelUpload* a, const SkelUpload* b) {
+                return a->xform.c.distance_to_sqr(RV().vCameraPosition) < b->xform.c.distance_to_sqr(RV().vCameraPosition);
+            });
+        for (const SkelUpload* up : order)
         {
+            const SkelUpload& u = *up;
             if (u.boneCount > s_psMaxBones) s_psMaxBones = u.boneCount;
             // Where this skeleton's bones sat LAST frame — the previous pose the
             // shader also skins into the parallel pool. A skeleton not seen last
             // frame (or whose bone count changed) falls back to this frame's base:
             // previous == current == zero motion, the right answer for a spawn.
-            u32 prevBase = u.baseBone;
-            {
-                auto pit = prevMap.find(u.K);
-                if (pit != prevMap.end() && pit->second.second == (u32)u.boneCount)
-                    prevBase = pit->second.first;
-            }
+            const u32 prevBase = PreviousBoneBase(u, prevMap);
             // A ray never reaches a skeleton past the RTAO cutoff (+ the ray length),
             // so the far ones stay out of the BLAS — the first Cordon build took
             // every skeleton in the frustum: 414 k triangles, 1.1 ms a frame.
-            const bool rtNear = rtWant && forRt &&
-                u.xform.c.distance_to_sqr(RV().vCameraPosition) <= rtLimit * rtLimit;
+            const bool rtNear = self || (rtWant && forRt && !(u.noShadow && standIn) &&
+                WantedByRays(u.K, u.xform.c, u.sphere.R));
+            const float dist = u.xform.c.distance_to(RV().vCameraPosition);
+            const bool rtFar = rtNear && dist > DynamicAOReach();
+            const bool giNear = forRt && !(u.noShadow && standIn) && WantedByGI(u.K, u.xform.c, u.sphere.R);
+            u32 pose = 0;
             for (auto* child : u.K->children)
             {
                 VK_Render_Mesh* mesh = nullptr;
                 u16 rmode = 0;
-                if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+                if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
                 // Lightplanes fans are never drawn (Pass_LightCones renders the
                 // synthesized cone instead) - skinning them would be pure waste.
                 if (child->m_bLitBlend) continue;
@@ -1734,21 +2126,49 @@ void Skinned_PreSkinPrepare()
                 // net negative. Only a real multi-bone blend (2W/3W/4W — NPCs) has
                 // anything to save.
                 const u32 skinMode = (rmode <= 2u) ? 1u : (u32(rmode) - 1u);
-                const bool rtLeaf = rtNear && !child->m_bModelGlass && !child->m_bEmissiveAdd && mesh->iAddr != 0 && mesh->iCount >= 3;
-                if (skinMode < 2u && !rtLeaf) { ++s_psSkipped1W; continue; }
+                const bool rtLeaf = rtNear && !child->m_bLitBlend && !child->m_bModelGlass && !child->m_bEmissiveAdd && !child->emitters && mesh->iAddr != 0 && mesh->iCount >= 3 &&
+                    !(part == Part::Rest && child->vis.sphere.R < 0.002f * dist) &&   // a couple of pixels
+                    !(mirrorsOnly && skinMode < 2u && child->vis.sphere.R < 0.35f);   // a mug nobody finds in a tile
+                const bool drifting = mesh->surface.kind == 2 && mesh->surface.profile == 5;
+                const bool giLeaf = giNear && mesh->iAddr != 0 && mesh->iCount >= 3 && TurnsLight(child);
+                const bool sun = ps_r_sun_rays && VSM::Wanted() && dist <= VSM::SunRadius + u.sphere.R;
+                if (skinMode < 2u && !rtLeaf && !giLeaf && !drifting && !sun) { ++s_psSkipped1W; continue; }
 
                 const u32 vc = mesh->vCount;
+                if (part == Part::Bodies) s_psBodyVerts += vc;
                 if (!vc || !mesh->vAddr) continue;         // not addressable -> classic path
-                if (cursor + vc > limit) { ++s_psOverflow; continue; }   // pool full -> classic path
+                if (cursor + vc > limit) { ++s_psOverflow; if (part == Part::Bodies) ++s_psBodiesOut; continue; }   // pool full -> classic path
 
-                if (rtLeaf) {
+                if (rtLeaf || giLeaf) {
                     PreSkinRtLeaf L{};
                     L.poolFirst  = cursor;
                     L.vertCount  = vc;
                     L.ibAddr     = mesh->iAddr + VkDeviceSize(mesh->iBase) * (mesh->iType == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
                     L.indexCount = mesh->iCount;
+                    if (!rtLeaf || rtFar || mirrorsOnly) {
+                        // Only lamps or GI see it: the detail it is drawn with is enough.
+                        const SkinDraw lod = SkinLeafDraw(child, mesh, u, false);
+                        if (lod.ib == mesh->p_rm_Indices->GetHandle() && lod.count >= 3) {
+                            L.ibAddr     = mesh->iAddr + VkDeviceSize(lod.first) * (mesh->iType == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
+                            L.indexCount = lod.count;
+                        }
+                    }
                     L.iType      = mesh->iType;
-                    SF().psRtLeaves.push_back(L);
+                    L.owner      = child;
+                    const u64* bones = SkinBoneMask(child);
+                    for (int k = 0; k < 2; ++k) L.hidden[k] = bones[k] & u.hidden[k];
+                    // Opaque fixture shells use the same pre-skinned geometry as raster shadows.
+                    if (child->m_pWorldMaterial && !child->m_bLitBlend &&
+                        (giLeaf || (rtLeaf && u.fixture != FixtureState::State::Unbound)))
+                        L.giMaterial = child->m_pWorldMaterial;
+                    L.material = child->m_pWorldMaterial;
+                    L.giOnly = !rtLeaf;
+                    L.giSize = child->vis.sphere.R / _max(dist, 1.f);
+                    if (L.giMaterial && !pose && RTDyn::WantedByGI())
+                        pose = PoseStamp(u.K, u.xform, u.boneCount);
+                    L.pose = pose;
+                    if (forRt) SF().psRtLeaves.push_back(L);
+                    if (self)  SF().psRtSelf.push_back(L);
                 }
 
                 PreSkinPush pc{};
@@ -1760,19 +2180,46 @@ void Skinned_PreSkinPrepare()
                 pc.baseBone    = u.baseBone;
                 pc.boneCount   = (u32)u.boneCount;
                 pc.prevBase    = prevBase;
+                if (drifting)
+                {
+                    // Animate once for colour, depth, shadow and near ray geometry.
+                    pc.skinMode |= 16u;
+                    pc.time = fmodf(RV().fTimeGlobal, 6283.185f);
+                    pc.dt = prevBase == u.baseBone ? 0.f : RV().fTimeDelta;
+                    pc.originU = mesh->surface.u;
+                    pc.x = mesh->surface.x;
+                    pc.y = mesh->surface.y;
+                    pc.z = mesh->surface.z;
+                }
                 SF().psJobs.push_back({ pc, (vc + 63u) / 64u });
 
-                SF().psMap[(const void*)child] = cursor;
+                // Keep the ray copy, but rasterize masked rigid meshes from
+                // bind data: pre-skin rotates T/B and loses local coordinates.
+                if (mesh->surface.kind < 2 || drifting)
+                    SF().psMap[(const void*)child] = cursor;
                 cursor += vc;
                 ++s_psLeaves;
             }
         }
     };
-    skinList(SF().uploads,       SF().prevBoneMap,    true);
+    if (LampRays::Active()) {
+        skinList(SF().uploadsShadow, SF().prevBoneMap, standIn, Part::All, mirrors);
+        skinList(SF().uploads,       SF().prevBoneMap, true, Part::Bodies);
+        skinList(SF().uploadsRT,     SF().prevBoneMap, true, Part::Bodies);
+    } else {
+        skinList(SF().uploads,       SF().prevBoneMap, true);
+    }
     skinList(SF().uploadsHud,    SF().prevBoneMapHud, false);   // never a ray target: the HUD would occlude the whole near field
-    skinList(SF().uploadsShadow, SF().prevBoneMap,    false);   // shadow-only casters skin here too, or they draw in bind pose
+    if (!LampRays::Active()) skinList(SF().uploadsShadow, SF().prevBoneMap, false, Part::All, mirrors);   // shadow-only casters skin here too, or they draw in bind pose
 
-    skinList(SF().uploadsRT, SF().prevBoneMap, true);
+    if (LampRays::Active()) {
+        skinList(SF().uploads,   SF().prevBoneMap, true, Part::Rest);
+        skinList(SF().uploadsRT, SF().prevBoneMap, true, Part::Rest);
+        skinList(SF().uploads,   SF().prevBoneMap, true, Part::Raster);
+    } else {
+        skinList(SF().uploadsRT, SF().prevBoneMap, true);
+    }
+    skinList(SF().uploadsSelf, SF().prevBoneMap, false, Part::All, mirrors);
     // Moving through the frustum boundary changes the source list, not
     // the index streams. Keep geometry order stable for BLAS updates.
     auto& leaves = SF().psRtLeaves;
@@ -1781,9 +2228,10 @@ void Skinned_PreSkinPrepare()
             if (a.ibAddr != b.ibAddr) return a.ibAddr < b.ibAddr;
             if (a.indexCount != b.indexCount) return a.indexCount < b.indexCount;
             if (a.vertCount != b.vertCount) return a.vertCount < b.vertCount;
-            return a.iType < b.iType;
+            if (a.iType != b.iType) return a.iType < b.iType;
+            return a.owner < b.owner;
         });
-    s_psVerts = cursor - slot * kPsVertsSlot;
+    s_psVerts = cursor - slot * s_psVertsSlot;
     if (s_psVerts > s_psPeak) s_psPeak = s_psVerts;
 
     if (!s_psLeaves) {
@@ -1806,7 +2254,7 @@ void Skinned_PreSkinPrepare()
 void Skinned_PreSkin(VkCommandBuffer cmd)
 {
     // (The leaf walk and the job list were built by the PREPARE phase "PreSkin/leaves" -- extract side.)
-    if (SF().psJobs.empty()) return;
+    if (SF().psFrame != RV().frameIndex || SF().psJobs.empty()) return;
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_psPipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_psLayout, 0, 1, &s_psSet, 0, nullptr);
@@ -1826,11 +2274,11 @@ void Skinned_PreSkin(VkCommandBuffer cmd)
     static bool s_first = false;
     if (!s_first) { s_first = true;
         Msg("[VK PreSkin] first dispatch: leaves=%u verts=%u (%u%% of slot) skeletons=%zu+%zu",
-            s_psLeaves, s_psVerts, (s_psVerts * 100u) / kPsVertsSlot, SF().uploads.size(), SF().uploadsHud.size()); }
+            s_psLeaves, s_psVerts, (s_psVerts * 100u) / s_psVertsSlot, SF().uploads.size(), SF().uploadsHud.size()); }
     static u32 s_pulse = 0;
     if (++s_pulse % 601 == 1)
-        Msg("[VK PreSkin] leaves=%u verts=%u peak=%u/%u overflow=%u | skipped1W=%u maxBones=%u",
-            s_psLeaves, s_psVerts, s_psPeak, kPsVertsSlot, s_psOverflow, s_psSkipped1W, s_psMaxBones);
+        Msg("[VK PreSkin] leaves=%u verts=%u peak=%u/%u overflow=%u (bodies %u, they need %u) | skipped1W=%u maxBones=%u",
+            s_psLeaves, s_psVerts, s_psPeak, s_psVertsSlot, s_psOverflow, s_psBodiesOut, s_psBodyVerts, s_psSkipped1W, s_psMaxBones);
 }
 
 // The dynamic BLAS inputs (vk_rt_dyn). The list is THIS frame's — the frame
@@ -1843,9 +2291,15 @@ const xr_vector<PreSkinRtLeaf>& Skinned_PreSkinRtLeaves()
     return (SF().psFrame == RV().frameIndex) ? SF().psRtLeaves : s_none;
 }
 
+const xr_vector<PreSkinRtLeaf>& Skinned_PreSkinRtSelf()
+{
+    static const xr_vector<PreSkinRtLeaf> s_none;
+    return (SF().psFrame == RV().frameIndex) ? SF().psRtSelf : s_none;
+}
+
 void Skinned_CollectFeet(xr_vector<Fvector>& out, u32 maxFeet)
 {
-    out.clear();
+    if (out.size() >= maxFeet) return;
     if (!s_inited || !s_boneMapped) return;
     // STALKER human bipeds: feet = bip01_l_foot / bip01_r_foot (fallback l_foot/r_foot).
     // s_boneMapped[baseBone+id] is already model->WORLD, so .c is the world foot pos.
@@ -2025,7 +2479,7 @@ void Skinned_RenderShadow(VkCommandBuffer cmd, const Fmatrix& lightVP,
         {
             VK_Render_Mesh* mesh = nullptr;
             u16 rmode = 0;
-            if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+            if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
             if (child->m_bEmissiveAdd || child->m_bModelGlass || child->m_bLitBlend) continue;   // marks/glass don't cast shadows
 
             const DrawSrc ds = ResolveDrawSrc(child, mesh, rmode, u.baseBone, u.boneCount);
@@ -2048,7 +2502,7 @@ void Skinned_RenderShadow(VkCommandBuffer cmd, const Fmatrix& lightVP,
 
             VkDeviceSize vbOff = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &ds.vb, &vbOff);
-            const SkinDraw skd = SkinLeafDraw(child, mesh, u.xform, false);
+            const SkinDraw skd = SkinLeafDraw(child, mesh, u, false);
             vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
             vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, ds.firstVertex, 0);
             ++nDraw;
@@ -2096,7 +2550,7 @@ static void RenderSkinnedCasters(VkCommandBuffer cmd, const Fmatrix& viewProj, V
         {
             VK_Render_Mesh* mesh = nullptr;
             u16 rmode = 0;
-            if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+            if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
             if (child->m_bEmissiveAdd || child->m_bModelGlass || child->m_bLitBlend) continue;   // marks/glass: blended, no depth
 
             const DrawSrc ds = ResolveDrawSrc(child, mesh, rmode, u.baseBone, u.boneCount);
@@ -2129,7 +2583,7 @@ static void RenderSkinnedCasters(VkCommandBuffer cmd, const Fmatrix& viewProj, V
 
             VkDeviceSize vbOff = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &ds.vb, &vbOff);
-            const SkinDraw skd = SkinLeafDraw(child, mesh, u.xform, hud);
+            const SkinDraw skd = SkinLeafDraw(child, mesh, u, hud);
             vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
             vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, ds.firstVertex, 0);
         }
@@ -2175,18 +2629,13 @@ static bool RenderSkinnedMotionPrepass(VkCommandBuffer cmd, const Fmatrix& curVP
 
         // Previous pose for the CLASSIC (not pre-skinned) leaves; the pre-skinned ones
         // get theirs as a vertex stream preskin.comp already wrote.
-        u32 prevBase = u.baseBone;
-        {
-            auto it = SF().prevBoneMap.find(u.K);
-            if (it != SF().prevBoneMap.end() && it->second.second == (u32)u.boneCount)
-                prevBase = it->second.first;
-        }
+        const u32 prevBase = PreviousBoneBase(u, SF().prevBoneMap);
 
         for (auto* child : u.K->children)
         {
             VK_Render_Mesh* mesh = nullptr;
             u16 rmode = 0;
-            if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+            if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
             if (child->m_bEmissiveAdd || child->m_bModelGlass || child->m_bLitBlend) continue;   // marks/glass: blended, no depth
 
             const DrawSrc ds = ResolveDrawSrc(child, mesh, rmode, u.baseBone, u.boneCount);
@@ -2220,7 +2669,7 @@ static bool RenderSkinnedMotionPrepass(VkCommandBuffer cmd, const Fmatrix& curVP
             VkBuffer     vbs[2] = { ds.vb, s_psPrevBuf.GetHandle() };
             VkDeviceSize offs[2] = { 0, 0 };
             vkCmdBindVertexBuffers(cmd, 0, preskinned ? 2u : 1u, vbs, offs);
-            const SkinDraw skd = SkinLeafDraw(child, mesh, u.xform, false);
+            const SkinDraw skd = SkinLeafDraw(child, mesh, u, false);
             vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
             vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, ds.firstVertex, 0);
             ++nDraw;
@@ -2317,16 +2766,13 @@ void Skinned_RenderMotion(VkCommandBuffer cmd, const Fmatrix& curVP, const Fmatr
         // Previous pose: same skeleton last frame. Its SSBO region is still live
         // (FRAMES_IN_FLIGHTâ‰¥2). New skeletons (not seen last frame, or whose bone
         // count changed) fall back to the current base â†’ camera-only motion.
-        u32 prevBase = u.baseBone;
-        auto it = SF().prevBoneMap.find(u.K);
-        if (it != SF().prevBoneMap.end() && it->second.second == (u32)u.boneCount)
-            prevBase = it->second.first;
+        const u32 prevBase = PreviousBoneBase(u, SF().prevBoneMap);
 
         for (auto* child : u.K->children)
         {
             VK_Render_Mesh* mesh = nullptr;
             u16 rmode = 0;
-            if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+            if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
             if (child->m_bEmissiveAdd || child->m_bModelGlass || child->m_bLitBlend) continue;   // marks/glass: no depth, skip
 
             VkPipeline pipe = GetMotionPipeline(mesh->vStride);
@@ -2356,7 +2802,7 @@ void Skinned_RenderMotion(VkCommandBuffer cmd, const Fmatrix& curVP, const Fmatr
             VkBuffer vb = mesh->p_rm_Vertices->GetHandle();
             VkDeviceSize vbOff = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOff);
-            const SkinDraw skd = SkinLeafDraw(child, mesh, u.xform, false);
+            const SkinDraw skd = SkinLeafDraw(child, mesh, u, false);
             vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
             vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, (s32)mesh->vBase, 0);
             ++nDraw;
@@ -2392,16 +2838,13 @@ void Skinned_RenderMotionHud(VkCommandBuffer cmd, const VkExtent2D& ext,
     for (const SkelUpload& u : SF().uploadsHud)
     {
         // Previous pose: same HUD skeleton last frame (SSBO region still live).
-        u32 prevBase = u.baseBone;
-        auto it = SF().prevBoneMapHud.find(u.K);
-        if (it != SF().prevBoneMapHud.end() && it->second.second == (u32)u.boneCount)
-            prevBase = it->second.first;
+        const u32 prevBase = PreviousBoneBase(u, SF().prevBoneMapHud);
 
         for (auto* child : u.K->children)
         {
             VK_Render_Mesh* mesh = nullptr;
             u16 rmode = 0;
-            if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+            if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
             if (child->m_bEmissiveAdd || child->m_bModelGlass || child->m_bLitBlend) continue;   // marks/glass: skip
 
             VkPipeline pipe = GetMotionPipeline(mesh->vStride);
@@ -2430,7 +2873,7 @@ void Skinned_RenderMotionHud(VkCommandBuffer cmd, const VkExtent2D& ext,
             VkBuffer vb = mesh->p_rm_Vertices->GetHandle();
             VkDeviceSize vbOff = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOff);
-            const SkinDraw skd = SkinLeafDraw(child, mesh, u.xform, true);
+            const SkinDraw skd = SkinLeafDraw(child, mesh, u, true);
             vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
             vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, (s32)mesh->vBase, 0);
             ++nDraw;
@@ -2481,12 +2924,25 @@ void Skinned_CollectCasters(xr_vector<VsmSkinnedCaster>& out)
         for (auto* child : u.K->children)
         {
             VK_Render_Mesh* mesh = nullptr; u16 rmode = 0;
-            if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+            if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
             // Same rule as Skinned_RenderShadow: marks, glass and light sheets don't cast. Glass
             // did here -- the invisible bloodsucker (models\window body) threw a full VSM shadow.
             if (child->m_bEmissiveAdd || child->m_bModelGlass || child->m_bLitBlend) continue;
             const DrawSrc ds = ResolveDrawSrc(child, mesh, rmode, u.baseBone, u.boneCount);
             VsmSkinnedCaster sc{};
+            sc.owner = u.K;
+            if (ps_r_sun_rays && ds.vb == s_psBuf.GetHandle() && mesh->iAddr && mesh->iCount >= 3 &&
+                RV().vCameraPosition.distance_to_sqr(c) < VSM::SunRadius * VSM::SunRadius) {
+                auto& leaf = sc.sun;
+                leaf.owner = child;
+                leaf.poolFirst = u32(ds.firstVertex);
+                leaf.vertCount = mesh->vCount;
+                leaf.iType = mesh->iType;
+                leaf.indexCount = mesh->iCount;
+                leaf.ibAddr = mesh->iAddr + VkDeviceSize(mesh->iBase) * (mesh->iType == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
+                const u64* mask = SkinBoneMask(child);
+                for (int i = 0; i < 2; ++i) leaf.hidden[i] = mask[i] & u.hidden[i];
+            }
             sc.sphere_P     = c;            sc.sphere_R = r;
             sc.index_count  = mesh->iCount; sc.ib_first = mesh->iBase; sc.first_vertex = ds.firstVertex;
             sc.vb           = ds.vb;
@@ -2511,6 +2967,17 @@ void Skinned_BuildVertexInput(u32 stride, VkVertexInputBindingDescription& bindi
                               VkVertexInputAttributeDescription attrs[6])
 {
     BuildSkinnedVI(stride, binding, attrs);
+}
+
+void Skinned_RequestPipelines()
+{
+    if (!Init()) return;
+    // r_preskin turns every leaf into the 1-weight layout; without it each keeps its own.
+    for (const u32 stride : { 36u, 40u, 44u }) {
+        if (stride != kPsStride && ps_r_preskin) continue;
+        const u32 key = stride | (ps_r_skin_ubo && s_vsUbo ? kUboKey : 0u);
+        for (const bool hud : { false, true }) GetPipeline(key, 0u, hud);
+    }
 }
 
 void Pass_Skinned(FrameContext& ctx)
@@ -2539,11 +3006,16 @@ void Pass_Skinned(FrameContext& ctx)
     // World dynamics: bones are world-space â†’ push plain viewProj. Glass leaves wait for the
     // late Glass pass (Skinned_RenderGlassLate); the HUD keeps its own inline below.
     s_glassDeferred = false;
+    const bool profileSkin = ps_r_profiler >= 2;
+    const int skinZone = profileSkin ? Prof::ZoneBegin(cmd, "Skin/World") : -1;
     DrawSkinnedList(cmd, SF().uploads, *ctx.viewProj, nDraw, lastPipe, lastMatSet, lastWin, lightSet, 0.0f, kGlassDefer);
+    if (profileSkin) Prof::ZoneEnd(cmd, skinZone);
 
     // First-person HUD: HUD-FOV projection (camera at origin) + near depth range so
     // hands/weapon render on top of the world. Restore the normal range afterwards.
-    // hudMode=1 â†’ fragment uses flat, sun-direction-independent lighting (view-space bones).
+    // hudMode 1 = hands/weapon, bones relative to the camera: the same light model as NPCs
+    // (skinned.frag adds the eye back), no screen-space AO/SSIL. 2 = and the sun shadow per
+    // vertex (r_hud_vsun).
     if (!SF().uploadsHud.empty()) {
         // Switch diagnostics for "the weapon/hands are not visible" (hudDraws > 0 yet nothing on screen). args2.txt: -nx_hud N
         //   1 = full depth range 0..1, 2 = world lighting path (hudMode 0), 3 = world viewProj instead of the HUD-FOV one
@@ -2553,10 +3025,12 @@ void Pass_Skinned(FrameContext& ctx)
             if (const char* q = strstr(Core.Params, "-nx_hud ")) s_hudTest = atoi(q + 8);
             if (s_hudTest) Msg("[VK Skinned] HUD test mode %d", s_hudTest);
         }
+        const int hudZone = profileSkin ? Prof::ZoneBegin(cmd, "Skin/HUD") : -1;
         SetViewportDepth(cmd, ctx.extent, 0.0f, s_hudTest == 1 ? 1.0f : 0.02f);
         DrawSkinnedList(cmd, SF().uploadsHud, s_hudTest == 3 ? *ctx.viewProj : RV().mFullTransform_hud, nHud, lastPipe, lastMatSet, lastWin, lightSet,
                         s_hudTest == 2 ? 0.0f : (ps_r_hud_vsun ? 2.0f : 1.0f));   // 10-10: 2 = r_hud_vsun (the sun shadow per vertex)
         SetViewportDepth(cmd, ctx.extent, 0.0f, 1.0f);
+        if (profileSkin) Prof::ZoneEnd(cmd, hudZone);
 #ifdef __SWITCH__
         static u32 s_hudLog = 0;
         if (++s_hudLog % 127 == 1) {
@@ -2597,9 +3071,9 @@ void Pass_Skinned(FrameContext& ctx)
             {
                 VK_Render_Mesh* mesh = nullptr;
                 u16 rmode = 0;
-                if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+                if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
                 triFull += mesh->iCount / 3;
-                triLod += SkinLeafCount(child, mesh, u.xform, false) / 3;
+                triLod += SkinLeafCount(child, mesh, u, false) / 3;
             }
         // 10-10: + the first-person hands/weapon (the A/B in hudwpn_v321: holstering the rifle took w.skinned 1.28 -> 0.12)
         u64 hudFull = 0, hudDrawn = 0;
@@ -2608,9 +3082,9 @@ void Pass_Skinned(FrameContext& ctx)
             {
                 VK_Render_Mesh* mesh = nullptr;
                 u16 rmode = 0;
-                if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+                if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
                 hudFull += mesh->iCount / 3;
-                hudDrawn += SkinLeafCount(child, mesh, u.xform, true) / 3;
+                hudDrawn += SkinLeafCount(child, mesh, u, true) / 3;
             }
         Msg("[VK Skinned] triangles: full %llu | drawn %llu (lod %s) | HUD full %llu drawn %llu", (unsigned long long)triFull,
             (unsigned long long)triLod, SkinLodOn() ? "on" : "OFF", (unsigned long long)hudFull, (unsigned long long)hudDrawn);
@@ -2638,17 +3112,17 @@ void Pass_Skinned(FrameContext& ctx)
             {
                 VK_Render_Mesh* mesh = nullptr;
                 u16 rmode = 0;
-                if (!ResolveSkinnedLeaf(child, mesh, rmode)) continue;
+                if (!ResolveShownLeaf(u, child, mesh, rmode)) continue;
                 const char* nm = child->dbg_name.c_str() ? child->dbg_name.c_str() : "?";
                 char kind = '?';
                 if (auto* pm = dynamic_cast<vkSkeletonX_PM*>(child)) kind = (pm->skinLod && pm->skinLod->live(RV().frameIndex)) ? 'P' : 'p';
                 else if (auto* st = dynamic_cast<vkSkeletonX_ST*>(child)) kind = (st->st_lod_count >= 2 || (st->skinLod && st->skinLod->live(RV().frameIndex))) ? 'S' : 's';
                 auto it = std::find_if(top.begin(), top.end(), [&](const TopLeaf& t) { return t.name == nm; });
-                if (it == top.end()) { top.push_back({nm, kind, 0, 0, 0, u.K->vis.sphere.R, 1e9f}); it = top.end() - 1; }
+                if (it == top.end()) { top.push_back({nm, kind, 0, 0, 0, u.sphere.R, 1e9f}); it = top.end() - 1; }
                 it->dmin = _min(it->dmin, RV().vCameraPosition.distance_to(u.xform.c));
                 ++it->n;
                 it->full += mesh->iCount / 3;
-                it->drawn += SkinLeafCount(child, mesh, u.xform, false) / 3;
+                it->drawn += SkinLeafCount(child, mesh, u, false) / 3;
             }
         std::sort(top.begin(), top.end(), [](const TopLeaf& a, const TopLeaf& b) { return a.drawn > b.drawn; });
         string2048 line = "";
@@ -2664,13 +3138,30 @@ void Pass_Skinned(FrameContext& ctx)
     }
 }
 
+bool Skinned_PrepareGuides(bool guides)
+{
+    if (!ps_r_prewarm_async || PipelineCache::LoadScreen()) return true;
+    const u8 bits = LitBits();
+    std::lock_guard<std::mutex> lk(s_litMx);
+    bool ready = true;
+    for (const auto& [key, pipe] : s_pipelines) {
+        if (((key & kGuideKey) != 0) == guides) continue;
+        for (const u8 b : { bits, u8(bits | kLitGated) }) {
+            const u32 v = WithBits(key ^ kGuideKey, b);
+            if (!s_pipelines.count(v)) { QueueLit(v); ready = false; }
+        }
+    }
+    return ready;
+}
+
 void Skinned_Destroy()
 {
     s_footTracks.clear();   // keys are IKinematics* â€” drop before pointers recycle
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
+    PipelineCache::StopBuilds();   // a worker may be building one of these
     for (auto& kv : s_pipelines) if (kv.second) vkDestroyPipeline(VulkanHW.m_Device, kv.second, nullptr);
     s_pipelines.clear();
-    s_glassDistFS = VK_NULL_HANDLE;   // module owned by g_ShaderManager
+    s_queued.clear();
     for (auto& kv : s_shadowPipelines) if (kv.second) vkDestroyPipeline(VulkanHW.m_Device, kv.second, nullptr);
     s_shadowPipelines.clear();
     for (auto& kv : s_prepassPipelines) if (kv.second) vkDestroyPipeline(VulkanHW.m_Device, kv.second, nullptr);

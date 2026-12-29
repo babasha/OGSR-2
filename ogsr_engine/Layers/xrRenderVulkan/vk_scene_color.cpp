@@ -36,6 +36,7 @@ namespace {
     VkImageView   s_sampleView[kMaxImages] = {};  // full chain (tonemap sampling)
     u32           s_count  = 0;
     u32           s_mips   = 1;
+    bool          s_hasMips[kMaxImages] = {};
     VkExtent2D    s_extent = {};
     u32           s_generation = 0;
 
@@ -135,6 +136,7 @@ void EnsureSize(VkExtent2D extent, u32 count)
                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;    // blit src (mip-gen for avg luminance)
         d.name   = "SceneColor.HDR";
         if (!VK::CreateImage(d, s_image[i], s_alloc[i])) { s_count = i; return; }
+        s_hasMips[i] = false;
 
         // mip-0 view (render attachment).
         s_view[i] = VK::CreateImageView(s_image[i], fmt, VK_IMAGE_VIEW_TYPE_2D,
@@ -159,9 +161,12 @@ void EnsureSize(VkExtent2D extent, u32 count)
         Msg("[VK SceneColor]   img[%u]=%p", i, (void*)s_image[i]);
 }
 
+bool HasMips(u32 index) { return index < s_count && s_hasMips[index]; }
+
 void GenerateMips(VkCommandBuffer cmd, u32 index)
 {
     if (index >= s_count || s_mips <= 1) return;
+    s_hasMips[index] = true;
     VkImage img = s_image[index];
 
     auto barrier = [&](u32 baseMip, u32 mipCount, VkImageLayout oldL, VkImageLayout newL,

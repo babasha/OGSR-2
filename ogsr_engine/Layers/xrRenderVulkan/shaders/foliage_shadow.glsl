@@ -1,3 +1,4 @@
+#include "light_atten.glsl"
 // xrRenderVulkan — cheap 1-tap dynamic-light shadows for FOLIAGE (grass/trees).
 // Foliage is dense/overdrawn, so it samples the spot atlas / point cube ONCE
 // (no 3x3 PCF — that lives in shadow_common.glsl for opaque receivers). This
@@ -9,6 +10,8 @@
 #define FOLIAGE_SHADOW_GLSL
 
 #include "window_spill.glsl"
+#include "cluster_lights.glsl"
+#include "lamp_receiver.glsl"
 
 float spotShadow1(vec3 wp, float range, int tile)
 {
@@ -20,25 +23,15 @@ float spotShadow1(vec3 wp, float range, int tile)
     const vec2 kTileScale = vec2(0.25, 0.5);       // 4 cols, 2 rows
     vec2  tBase = vec2(float(tile & 3), float(tile >> 2)) * kTileScale;
     float tScale = abs(L.spot_flash.w) > 0.01 ? abs(L.spot_flash.w) : 1.0;   // r_spot_scale (shadow_common.glsl)
-    vec2  auv   = tBase + clamp(uv, 0.0, 1.0) * (kTileScale * tScale);
-    float f = max(range, 1.0); const float n = 0.5;
-    float zRef = n * f / max(f - ndc.z * (f - n), 1e-4) - 0.08;
-    float zMap = texture(uSpotShadow, auv).r;
-    zMap = n * f / max(f - zMap * (f - n), 1e-4);
+    vec2 halfTexel = 0.5 / vec2(textureSize(uSpotShadow, 0));
+    vec2 extent = kTileScale * tScale;
+    vec2 auv = tBase + clamp(uv * extent, halfTexel, extent - halfTexel);
+    float f = max(range, 1.0);
+    float zRef = lampShadowRef(spotLinZ(ndc.z, f), 0.02);
+    float zMap = spotLinZ(textureLod(uSpotShadow, auv, 0.0).r, f);
     return (zRef <= zMap) ? 1.0 : 0.0;
 }
-float pointShadow1(vec3 wp, vec3 lp, float range, int cube)
-{
-    // LINEAR-depth compare, world epsilon (same fix as the spot pool) — the old
-    // 0.01 NDC bias grew to metres at the range edge and ate far NPC shadows.
-    vec3 d = wp - lp;
-    float z = max(max(abs(d.x), abs(d.y)), abs(d.z));
-    const float n = 0.1;                 // kPointNear
-    float f = max(range, 1.0);
-    float zMap = texture(uPointShadow, vec4(d, float(cube))).r;
-    zMap = n * f / max(f - zMap * (f - n), 1e-4);
-    return (z - 0.08 <= zMap) ? 1.0 : 0.0;
-}
+#include "point_shadow1.glsl"   // pointShadow1
 // One dynamic light's shadow factor for foliage (spot tile OR point cube).
 float foliageLightShadow(int i, vec3 wp)
 {
@@ -47,6 +40,7 @@ float foliageLightShadow(int i, vec3 wp)
         return (tile >= 0) ? spotShadow1(wp, L.lights[i].pos.w, tile) : 1.0;
     }
     int cube = pointCubeOf(i);
+    setPointNear(L.lights[i].color.w);
     return (cube >= 0) ? pointShadow1(wp, L.lights[i].pos.xyz, L.lights[i].pos.w, cube) : 1.0;
 }
 
@@ -66,6 +60,7 @@ vec4 foliagePointDebug(vec3 wp)
         float r  = L.lights[i].pos.w;
         if (dot(dv, dv) >= r * r) continue;
         reach = 1.0;
+        setPointNear(L.lights[i].color.w);
         shadow = min(shadow, pointShadow1(wp, L.lights[i].pos.xyz, r, cube));
     }
     if (reach < 0.5) return vec4(0.0);
@@ -77,45 +72,49 @@ vec4 foliagePointDebug(vec3 wp)
 // above. The opaque receivers use light_shade.glsl::dynLights instead; the beam
 // falloff/cone maths is kept in step with it deliberately.
 
-// Foliage variant: leaves have no per-pixel normal -> attenuation-only.
-vec3 dynLightsFoliage(vec3 wp)
+// Pass a zero normal for leaves and blades. Trunks and rigid props sharing
+// the tree pass have a real surface, so they take the cosine like the world.
+vec3 dynLightsFoliage(vec3 wp, vec3 N)
 {
+    bool solid = dot(N, N) > 0.0;
     vec3 acc = vec3(0.0);
+    if (lampRays()) {
+        ivec2 pixel = lampPixel();
+        int ci = clusterOfFragment(wp, L.eye_pos.xyz, L.cam_dir.xyz, gl_FragCoord.xy, L.ao_params.xy, L.cluster_params, L.cluster_params2);
+        int count = int(clusterGrid[ci]);
+        for (int k = 0; k < count; ++k) {
+            int i = int(clusterIndex[ci * int(L.cluster_params2.w) + k]);
+            float factor = lampFactor(i, pixel);
+            if (factor == 0.0) continue;
+            ClusterLight lamp = clusterLights[i];
+            vec3 ld; float d, ndl;
+            float att = dynLightAtten(lamp.pos, lamp.color, lamp.dir, wp, N, ld, d, ndl) * factor;
+            vec3 tint = lamp.color.rgb;
+            if (lamp.color.w > 0.5) tint *= lampBeam(i, lamp.pos, lamp.dir, wp);
+            acc += tint * (att * (solid ? max(ndl, 0.0) : 0.7));
+        }
+        return max(acc, vec3(0.0));
+    }
     int n = int(L.counts.x + 0.5);
     for (int i = 0; i < n; ++i) {
-        vec3  dv = L.lights[i].pos.xyz - wp;
-        float r  = L.lights[i].pos.w;
-        float d2 = dot(dv, dv);
-        if (d2 >= r * r) continue;
-        float d   = sqrt(max(d2, 1e-6));
-        // Narrow beams: windowed falloff (far half still lights) — light_shade.glsl.
-        float att;
-        if (L.lights[i].color.w > 0.5 && L.lights[i].dir.w > 0.87) {
-            att = 1.0 - (d2 / (r * r));
-            att *= att;
-        } else {
-            att = 1.0 - d / r;
-            att *= att;
-        }
-        if (L.lights[i].color.w > 0.5) {
-            // Narrow beams: full inside the cone + spill to 2x the angle — see
-            // light_shade.glsl (axis-peaked ramp left beam-lit foliage dark).
-            float ca = dot(-dv / d, L.lights[i].dir.xyz);
-            float ci = L.lights[i].dir.w;
-            if (ci > 0.87) {
-                float co = 2.0 * ci * ci - 1.0;
-                att *= clamp((ca - co) / max(ci - co, 1e-3), 0.0, 1.0);
-            } else
-                att *= clamp((ca - ci) / max(1.0 - ci, 1e-3), 0.0, 1.0);
-        }
+        vec3 ld; float d, ndl;
+        float att = dynLightAtten(L.lights[i].pos, L.lights[i].color, L.lights[i].dir,
+                                  wp, N, ld, d, ndl);
+        if (solid) att *= max(ndl, 0.0);
+        if (att <= 0.0) continue;
         // Dynamic shadow (spot tile / point cube): NPCs/props around a campfire or
         // under a lamp cast onto the foliage, not just the terrain.
         att *= foliageLightShadow(i, wp);
         int cube = pointCubeOf(i);
-        if (cube >= 0) att += windowSpillF(wp, L.lights[i].pos, cube, d, winLamp[i].z, L.rain_vp, L.hemi_color.rgb + 0.25 * L.sun_color.rgb);
-        acc += L.lights[i].color.rgb * (att * 0.7);
+        setPointNear(L.lights[i].color.w);
+        if (cube >= 0 && L.sun_color.w == 0.0) att += windowSpillF(wp, L.lights[i].pos, cube, d, winLamp[i].z, L.rain_vp, L.hemi_color.rgb + 0.25 * L.sun_color.rgb);
+        vec3 tint = L.lights[i].color.rgb;
+        if (L.lights[i].color.w > 0.5) tint *= spotCookie(i, wp);
+        acc += tint * (solid ? att : att * 0.7);
     }
     return acc;
 }
+
+vec3 dynLightsFoliage(vec3 wp) { return dynLightsFoliage(wp, vec3(0.0)); }
 
 #endif // FOLIAGE_SHADOW_GLSL

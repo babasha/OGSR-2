@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "vol_integral.glsl"
 // ===========================================================================
 //  xrRenderVulkan — GI PIXEL DEBUGGER (r_gi_probe): one thread, one dispatch,
 //  a full numeric breakdown of the GI answer under the crosshair, read back to
@@ -103,8 +104,8 @@ void samplePost(vec2 uv, float zview)
     vec4 vol = vec4(0.0, 0.0, 0.0, 1.0);
     if (pc.post.y > 0.0) {
         const float zc = clamp(zview, pc.post.y, pc.post.z);
-        const float vw = clamp(log2(zc / pc.post.y) / max(pc.post.w, 1e-4), 0.0, 1.0);
-        vol = textureLod(uVolume, vec3(uv, vw), 0.0);
+        vec2 coord = volIntegralCoord(zc, pc.post.y, pc.post.w, float(textureSize(uVolume, 0).z));
+        vol = mix(vec4(0, 0, 0, 1), textureLod(uVolume, vec3(uv, coord.x), 0.0), coord.y);
     }
     // The baked hemi under the crosshair — same decode the gather runs (the
     // normal tag carries 0.30 + hemi*0.45 for statics; see world_normal.frag).
@@ -217,8 +218,7 @@ void main()
         const ivec3 off  = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
         const ivec3 absC = baseAbs + off;
 
-        const ivec3 rel = absC - ddgi.base[c].xyz;
-        if (any(lessThan(rel, ivec3(0))) || any(greaterThanEqual(rel, ddgi.dims.xyz))) {
+        if (!ddgiResident(absC, c)) {
             o.oProbeW[i] = vec4(0.0);
             o.oProbeI[i] = vec4(0.0);
             o.oProbeP[i] = vec4(ddgiLatticePos(absC, c), 1.0);   // 1 = outside the window

@@ -4,6 +4,7 @@
 #define ENV_SET 2                  // EnvLight UBO + samplers live at set 2
 #include "vsm_sample.glsl"         // vsmSunShadow (set 2 b14)
 #include "light_ubo.glsl"          // DynLight + Lighting UBO (set 2 b0) + samplers (set 2 b1..13)
+#define CLUSTER_SET 2
 #include "foliage_shadow.glsl"     // foliageLightShadow — foliage receives spot/point pool shadows
 #include "surface_class.glsl"      // SC_* classification + snow (foliage)
 #include "shore_wet.glsl"
@@ -48,31 +49,7 @@ float cascSample1(sampler2D smap, mat4 vp, vec3 wp, float bias_)
 // private point-sampled copy.
 #include "sky_ambient.glsl"
 
-// Sky specular sheen for the canopy (r_ibl). Leaves have no normal, so a real
-// reflection is meaningless — instead give the crown a soft view-dependent sky
-// sheen (up-reflected, high roughness = blurry), gated by per-tree sky openness
-// (vHemi) and boosted when wet. Karis EnvBRDFApprox → common_math.glsl.
-// ⚠wetF is passed IN, not looked up here. This function used to call shoreWet(wp)
-// itself while main() called it again eight lines later — two independent lookups
-// of the same answer at the same position, and shoreWet is up to five texture taps
-// (one level-water + four hand-filtered tile taps). On a fill-bound pass that is
-// the cheapest kind of waste there is: pure duplication, no picture attached.
-vec3 canopySkySheen(vec3 wp, float openness, float wetF, float leafWet)
-{
-    if (L.ibl_params.x < 0.004) return vec3(0.0);
-    const vec3 up = vec3(0.0, 1.0, 0.0);
-    vec3  V   = normalize(L.eye_pos.xyz - wp);
-    float NoV = clamp(dot(up, V), 0.0, 1.0);
-    vec3  R   = reflect(-V, up);
-    // Cards lack individual leaf normals. Average the grazing response over
-    // a spread of orientations, or a whole wet hedge shines like one plane.
-    NoV = mix(NoV, 0.35 + 0.65 * NoV, leafWet);
-    float rough = mix(0.7, 0.5, wetF) + 0.14 * leafWet;
-    vec3  pref  = textureLod(uSkySpec, R, rough * L.ibl_params.z).rgb;
-    // Subtle when dry, glistens when wet; × canopy openness so inner/shaded leaves stay matte.
-    return pref * EnvBRDFApprox(vec3(0.04), rough, NoV)
-         * (L.ibl_params.x * L.ibl_params.y * openness * (0.12 + 0.88 * wetF - 0.58 * leafWet));
-}
+#include "foliage_sheen.glsl"
 
 // dynLightsFoliage → foliage_shadow.glsl (shared with the other foliage pass).
 
@@ -142,6 +119,7 @@ float shadeTier(float dist)
 // interpolating it computed a weighted average of three copies of one number.
 layout(location = 0) in vec2 vUV;
 layout(location = 1) flat in float vHemi;   // per-tree baked sky openness (c_scale+c_bias)
+layout(location = 6) in float vCrownHeight;
 layout(location = 5) flat in uint vTreeClass;
 layout(location = 2) in vec3 vWPos;
 // The probe field, sampled per VERTEX (tree.vert) and interpolated here. See
@@ -149,6 +127,7 @@ layout(location = 2) in vec3 vWPos;
 layout(location = 3) in vec4 vGI;
 layout(location = 4) flat in float vLodFade;   // R1 crossfade: the billboard's share of this crown (tree.vert)
 layout(location = 0) out vec4 outColor;
+#include "rr_guides.glsl"
 
 #include "lod_dither.glsl"
 
@@ -169,12 +148,18 @@ float sunShadow1(vec3 worldPos)
     return (ndc.z - 0.0015 <= texture(uShadow, uv).r) ? 1.0 : 0.0;
 }
 
+#include "leaf_transmission.glsl"
 #include "foliage_light.glsl"
 #include "bark_light.glsl"
 
 void main()
 {
     vec4 diff = texture(uDiffuse, vUV, L.spot_flash.z);   // DLSS mip bias (0 native)
+    // Near edge-on foliage projects to long, narrow footprints. Filter
+    // along the major derivative while retaining the same depth cutout.
+    vec3 posDx = dFdx(vWPos), posDy = dFdy(vWPos);
+    vec3 leafPlane = cross(posDx, posDy);
+    vec2 leafDx=dFdx(vUV), leafDy=dFdy(vUV);
     // Alpha stays UNBIASED: the sharper (biased) alpha mip shrinks the cutout
     // coverage at the alphaRef threshold → black holes onto the dark crown
     // interior at distance («чёрные пятна на листве» under DLSS upscaling).
@@ -188,20 +173,6 @@ void main()
         discard;
     if (vLodFade > 0.0 && lodDither() < vLodFade)   // R1 crossfade: these pixels are the billboard's
         discard;
-
-#ifdef TREE_FLAT
-    // r_tree_flat probe (tree_flat.frag.spv, compile_all.bat :onedef). Everything
-    // above this line — the diffuse fetch, the DLSS alpha refetch, the discard —
-    // is identical to the shipping shader, and everything below it is gone. The
-    // question this exists to answer: Trees/Mesh sits at ~4.7 ms and does not
-    // respond to zwrite, alphaRef, or a 17% cut in surviving fragments — so is
-    // the cost in THIS shader's shading work (then deferred texturing / VRS have
-    // something to win), or is it the raster + alpha fetch floor (then no shading
-    // architecture can touch it)? Flat green so a live probe cannot be mistaken
-    // for a real frame.
-    outColor = vec4(0.05, 0.30, 0.08, 1.0);
-    return;
-#endif
 
     // ⚠⚠⚠ A VISIBLE-TREE BITSET USED TO BE MARKED HERE WITH AN atomicOr, AND IT IS
     // GONE ON PURPOSE — read this before reinstating anything like it. A storage-buffer
@@ -238,8 +209,38 @@ void main()
     // per-leaf normal -> treat as up; the canopy is sky-exposed.
     float barkSun = 1.0;
     float barkCavity = 1.0;
+    uint field=floatBitsToUint(L.lamp_terrain.w);
+    if (field!=0u && vTreeClass==2u) {
+        vec2 corner=vec2(field&1023u,(field>>10u)&1023u)-512.;
+        vec2 extent=vec2((field>>20u)&31u,((field>>25u)&15u)|((field>>27u)&16u));
+        vec2 inset=extent-abs(vWPos.xz-corner-extent);
+        float local=smoothstep(0.,2.,min(inset.x,inset.y));
+        float canopy=smoothstep(.45,2.4,vCrownHeight);
+        float major=max(length(leafDx),length(leafDy));
+        float ratio=major*major/max(abs(leafDx.x*leafDy.y-leafDx.y*leafDy.x),1e-10);
+        if(local>0. && ratio>3.) {
+            vec2 axis=length(leafDx)>length(leafDy)?leafDx:leafDy;
+            float mip=max(0.,log2(major*float(textureSize(uDiffuse,0).x)*.25));
+            vec4 taps=vec4(0.);
+            for(int j=0;j<4;++j){
+                vec4 d=textureLod(uDiffuse,vUV+(float(j)-1.5)*.25*axis,mip);
+                taps+=vec4(d.rgb*d.a,d.a);
+            }
+            if(taps.a>.1) diff.rgb=mix(diff.rgb,taps.rgb/taps.a,local*smoothstep(3.,9.,ratio));
+        }
+        float leafY=dot(diff.rgb,vec3(.213,.715,.072));
+        vec3 olive=mix(diff.rgb,vec3(.88,1.,.56)*leafY,.56);
+        diff.rgb=mix(diff.rgb,olive*mix(.67,.97,canopy),local);
+    }
+    vec3 solidN = vec3(0.0);   // leaves have no surface normal
     if (vTreeClass == 1u)
-        barkResponse(vWPos, vUV, diff.rgb, barkSun, barkCavity);
+        barkResponse(vWPos, vUV, diff.rgb, posDx, posDy, leafDx, leafDy, solidN, barkSun, barkCavity);
+    else if (vTreeClass == 0u && dot(leafPlane,leafPlane) > 1e-20) {
+        // Sandbags and other rigid props are opaque surfaces, not crowns.
+        solidN = normalize(leafPlane);
+        if (dot(solidN, L.eye_pos.xyz-vWPos) < 0.0) solidN = -solidN;
+        barkSun = max(dot(solidN, -L.sun_dir.xyz), 0.0);
+    }
 
     float snow = TERMQ(T_SNOW, SC_SnowAmount(SC_Refine(SC_FOLIAGE, vec3(0.0, 1.0, 0.0)), vec3(0.0, 1.0, 0.0), 1.0) * clamp(L.sf_params.w, 0.0, 1.0), 0.0);
     if (vTreeClass == 1u) snow *= 0.18;
@@ -251,14 +252,17 @@ void main()
     // multiplies per fragment against three interpolants held for the whole shader.
     // ⚠ Keep in step with tree.vert's ×0.88 — that factor is the tuned crown level
     // (foliage ran ×1.1 against the world's ×1.25), not an arbitrary constant.
-    vec3 sunPart = pc.vSunColor.rgb * vHemi * 0.88;
+    vec3 sunPart = (L.sun_color.w > 0.0 ? L.sun_color.rgb : pc.vSunColor.rgb) * vHemi * 0.88;
     if (dot(sunPart, sunPart) > 0.0) {
         // VSM screen-space mask (r_vsm) vs the 1-tap cascade - gated by shadow_params.w.
         // puddle_geo.w > 0.5: no sun shadow maps this frame (r_sun_shadows 0 only clears them) -> lit, without the read.
         float sunSh = TERMQ(T_SUN, (L.puddle_geo.w > 0.5) ? 1.0
                                  : (L.shadow_params.w > 0.5) ? vsmSunShadow(gl_FragCoord.xy * L.ao_params.xy)
                                                             : sunShadow1(vWPos), 1.0);
-        vec3 response = (vTreeClass == 2u) ? foliageSun(diff.rgb, vWPos, snow, 0.0) : vec3(barkSun);
+        vec3 response = vec3(barkSun);
+        if (vTreeClass == 2u)
+            response = dot(leafPlane,leafPlane) > 1e-20 ? crownSun(diff.rgb, vWPos, normalize(L.eye_pos.xyz-vWPos), normalize(leafPlane), snow)
+                                                        : foliageSun(diff.rgb, vWPos, snow, 0.0);
         sunPart *= sunSh * response;
     }
 
@@ -302,33 +306,12 @@ void main()
 #else
     const vec3  skyFillT = TERMQ(T_SKY, skyAmbientUp(), vec3(1.0)) * (vHemi * L.sky_params.y);
 #endif
-#ifdef TREE_NO_GATHER
-    // r_tree_gather 0 (tree_nogather.frag.spv) — ddgiAmbientFromField WITHOUT its
-    // screen-space gather blend, i.e. the canopy is lit by the probe field it
-    // already looked up per vertex. Byte-for-byte the same arithmetic as the call
-    // below minus the one textureLod, and identical in form to what the cube tier
-    // already does (tree_vox.vert): "the gather is a screen-space GI buffer
-    // resolved at prepass depth, so for this tier it is wrong… dropping it is a
-    // correction, not a shortcut". The crown has no normal in the G-buffer either,
-    // so that tap traces from a normal reconstructed off alpha-tested leaf noise.
-    //
-    // ⚠ THIS EXISTS AS A SEPARATE .spv AND NOT AS A UNIFORM, AND THAT IS THE WHOLE
-    // POINT. Measured 26-08: r_gather_light 0 already skips this tap at runtime and
-    // Trees/Mesh does not move (1.42 vs 1.44) — while compiling the term out drops
-    // it to 0.89. What costs is the tap's PRESENCE in the pipeline, not its
-    // execution, so a cvar multiplier inside the function would fix the hiss and
-    // return none of the milliseconds.
-    const vec3  ambFillT = TERMQ(T_GI, (vGI.w <= 0.0) ? skyFillT
-                                     : mix(skyFillT, vGI.rgb * mix(1.0, vHemi, L.ddgi_params.y), vGI.w),
-                                 skyFillT) * kTreeAmb;
-#else
     // The view depth handed to the gather's bilateral — dot, not distance(): the
     // gather's own .a is a VIEW depth, and camDist below is Euclidean, so reusing
     // it would make the weight fail off-axis where the two diverge most.
     const vec3  ambFillT = TERMQ(T_GI, ddgiAmbientFromField(skyFillT, vGI, vHemi,
                                            dot(vWPos - L.eye_pos.xyz, L.cam_dir.xyz)),
                                  skyFillT) * kTreeAmb;
-#endif
     // r_gi_flat in step with the ground and the grass — one factor for all three,
     // or the forest floor darkens away from what grows out of it.
     // ⚠ Per-pixel, for the reason spelled out in world_frag_body: the field
@@ -355,8 +338,8 @@ void main()
 
     // Rain OR standing water — a fallen trunk lying in a river is soaked where it lies.
     float wetF  = max(clamp(L.rain_params.y, 0.0, 1.0), sw);
-    vec3  sheen = TERMQ(T_SHEEN, near_ ? canopySkySheen(vWPos, vHemi, wetF, vTreeClass == 1u ? 0.0 : wetF) * tier : vec3(0.0), vec3(0.0));   // sky specular sheen (r_ibl)
-    vec3  dynl  = TERMQ(T_DYN,   near_ ? dynLightsFoliage(vWPos) * tier : vec3(0.0),   vec3(0.0));               // point/spot walk + 1-tap shadows
+    vec3  sheen = TERMQ(T_SHEEN, near_ ? foliageSkySheen(vWPos, vHemi, wetF, 0.7, 0.12) * tier : vec3(0.0), vec3(0.0));   // sky specular sheen (r_ibl)
+    vec3  dynl  = TERMQ(T_DYN,   near_ ? dynLightsFoliage(vWPos, solidN) * tier : vec3(0.0),   vec3(0.0));               // point/spot walk + 1-tap shadows
     if (vTreeClass == 1u) {
         ambient *= barkCavity;
         sheen *= mix(0.28, 0.72, wetF) * barkCavity;
@@ -374,5 +357,10 @@ void main()
     // per-wave cost, which is why it got a bit of its own before the split existed.
     vec4 ptdbg = TERMQ(T_PTDBG, foliagePointDebug(vWPos), vec4(0.0));
     if (ptdbg.a > 0.5) { outColor = vec4(ptdbg.rgb, 1.0); return; }
+    vec3 guideV = normalize(L.eye_pos.xyz-vWPos);
+    vec3 guideN = dot(leafPlane,leafPlane)>1e-20 ? normalize(leafPlane) : vec3(0,1,0);
+    if (dot(guideN,guideV)<0.) guideN=-guideN;
+    float guideRough = .7-.06*wetF;
+    rrWriteGuides(guideN,guideRough,diff.rgb*(1.-.65*sw),vec3(.04),guideV);
     outColor = vec4(col, 1.0);
 }

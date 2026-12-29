@@ -7,6 +7,7 @@
 
 #include "stdafx.h"
 #include "vk_render_view.h"
+#include "vk_hd_decor.h"
 #include "vk_texture_stream.h"
 #include "HW_Vulkan.h"
 #include "vk_command_buffer.h"
@@ -40,6 +41,8 @@ namespace VK {
 // streamer must size mip chains without touching the private texture members).
 // ---------------------------------------------------------------------------
 namespace {
+    struct HDResidency { u32 group, minBase; };
+    std::unordered_map<CVulkanTexture*,HDResidency> hdResidency;
     std::mutex s_Mutex;   // guards the singleton's map + byte counters
 
     bool IsCompressed(VkFormat f)
@@ -85,12 +88,14 @@ namespace {
 
     // Largest base mip a texture may be demoted to while keeping the base
     // dimension >= floorDim (and at least one mip resident).
-    u32 MaxBaseForDims(u32 fullW, u32 fullH, u32 fullMips, u32 floorDim)
+    u32 MaxBaseForDims(u32 fullW, u32 fullH, u32 fullMips, u32 floorDim, VkFormat format)
     {
+        const u32 minSide = IsCompressed(format) ? 4u : 1u;
         u32 mb = 0, w = fullW, h = fullH;
         for (u32 b = 0; b + 1 < fullMips; ++b) {
             u32 nw = (w > 1) ? (w >> 1) : 1, nh = (h > 1) ? (h >> 1) : 1;
-            if ((nw > nh ? nw : nh) < floorDim) break;
+            // Match the BC base-mip restriction in loadDDSFromMemory.
+            if (nw < minSide || nh < minSide || (nw > nh ? nw : nh) < floorDim) break;
             mb = b + 1; w = nw; h = nh;
         }
         return mb;
@@ -214,6 +219,7 @@ void TextureStreamer::Unregister(CVulkanTexture* tex)
     }
     if (m_TrackedBytes >= it->second.residentBytes) m_TrackedBytes -= it->second.residentBytes;
     else                                            m_TrackedBytes = 0;
+    hdResidency.erase(tex);
     m_Tex.erase(it);
 }
 
@@ -295,7 +301,7 @@ void TextureStreamer::EnsureMinResidencyBatch(CVulkanTexture* const* texs, size_
             if (it == m_Tex.end()) continue;
             StreamTexture& s = it->second;
             if (s.file.size() == 0 || s.fullMips <= 1) continue;
-            const u32 floorB = MaxBaseForDims(s.fullW, s.fullH, s.fullMips, minDim);
+            const u32 floorB = MaxBaseForDims(s.fullW, s.fullH, s.fullMips, minDim, s.format);
             if (s.residentBase <= floorB) continue;   // already at or above the floor
             // Two materials can share one texture — a second plan entry would build
             // and swap the same image twice.
@@ -440,7 +446,7 @@ void TextureStreamer::ReadFeedback(u32 frameSlot)
         if (now - s.lastSwapFrame <= CVulkanCommandManager::FRAMES_IN_FLIGHT + 1) continue;
         const float rel   = DecodeFbLod(enc);
         const int   want  = (int)s.residentBase + (int)std::lround(rel);
-        const u32   maxB  = MaxBaseForDims(s.fullW, s.fullH, s.fullMips, kMinResidentDim);
+        const u32   maxB  = MaxBaseForDims(s.fullW, s.fullH, s.fullMips, kMinResidentDim, s.format);
         s.fbWantedBase    = (u32)std::clamp(want, 0, (int)maxB);
     }
 }
@@ -505,18 +511,7 @@ u32 TextureStreamer::PlanSkipUnaccounted(u32 fullW, u32 fullH, u32 fullMips, VkF
 
     // Largest skip that keeps the base mip >= kMinResidentDim (never shrink tiny
     // textures; never leave < 1 mip).
-    u32 maxSkip = 0;
-    {
-        u32 w = fullW, h = fullH;
-        for (u32 s = 0; s + 1 < fullMips; ++s) {
-            u32 nw = (w > 1) ? (w >> 1) : 1;
-            u32 nh = (h > 1) ? (h >> 1) : 1;
-            // would dropping mip `s` (making mip s+1 the base) keep base >= floor?
-            if (std::max(nw, nh) < kMinResidentDim) break;
-            maxSkip = s + 1;
-            w = nw; h = nh;
-        }
-    }
+    const u32 maxSkip = MaxBaseForDims(fullW, fullH, fullMips, kMinResidentDim, fmt);
     if (maxSkip == 0) return 0;
 
     // Classes that may be shrunk to fit. Diffuse can also heal later (feedback-driven);
@@ -749,8 +744,96 @@ void TextureStreamer::GetMemoryUsage(u32& outBytes, u32& outCount) const
     outCount = (u32)m_Tex.size();
 }
 
+void TextureStreamer::ResetHD()
+{
+    std::lock_guard<std::mutex> lk(s_Mutex);
+    hdResidency.clear();
+}
+
+void TextureStreamer::TrackHD(CVulkanTexture* tex,u32 group)
+{
+    if(!tex) return;
+    std::lock_guard<std::mutex> lk(s_Mutex);
+    if(m_Tex.count(tex)) hdResidency.try_emplace(tex,HDResidency{group,0});
+}
+
+void TextureStreamer::DumpHD() const
+{
+    std::lock_guard<std::mutex> lk(s_Mutex);
+    if(hdResidency.empty() && !HDDecor::houseMemory[0].raster) return;
+    static const bool audit=GetEnvironmentVariableA("XROS_HD_MAPS",nullptr,0)>1;
+    VkDeviceSize groups[32]={},sum=0;
+    for(auto& [tex,row]:hdResidency) {
+        auto it=m_Tex.find(tex);
+        if(it==m_Tex.end()) continue;
+        u32 group=0;
+        for(u32 bit=row.group;bit;bit>>=1) ++group;
+        if(audit) Msg("[HD resident] base=%u floor=%u bytes=%llu file=%s", it->second.residentBase,
+                      row.minBase, (unsigned long long)it->second.residentBytes, it->second.file.c_str());
+        groups[group]+=it->second.residentBytes;
+        sum+=it->second.residentBytes;
+    }
+    u64 total=sum;
+    for(u32 i=0;i<32;++i) {
+        const auto& h=HDDecor::houseMemory[i];
+        const auto bytes=h.raster+h.sky+h.blas+h.hits;
+        total+=bytes;
+        if(bytes || groups[i]) Msg("[HD memory] house=%u raster=%llu sky=%llu blas=%llu hits=%llu textures=%llu",i,
+            (unsigned long long)h.raster,(unsigned long long)h.sky,(unsigned long long)h.blas,
+            (unsigned long long)h.hits,(unsigned long long)groups[i]);
+    }
+    Msg("[HD memory] tracked payload=%llu (excludes shared world AS and transient buffers)",(unsigned long long)total);
+    Msg("[HD memory] textures=%u bytes=%llu",u32(hdResidency.size()),(unsigned long long)sum);
+}
+
+// Level-load only. Assign each image a finest allowed mip. The normal
+// feedback algorithm can evict/promote inside that range without unbinding it.
+void TextureStreamer::FitHD(VkDeviceSize available)
+{
+    std::vector<std::pair<StreamTexture*,u32>> plan;
+    {
+        std::lock_guard<std::mutex> lk(s_Mutex);
+        VkDeviceSize total=0;
+        auto size=[](const StreamTexture& x,u32 base) {
+            return MipChainBytes(x.fullW,x.fullH,x.fullMips,base,x.format);
+        };
+        for(auto& [tex,row]:hdResidency) {
+            auto& x=m_Tex.at(tex);
+            row.minBase=x.streamable ? 0 : x.residentBase;
+            total+=size(x,row.minBase);
+        }
+        while(total>available) {
+            VkDeviceSize saving=0;
+            HDResidency* chosen=nullptr;
+            for(auto& [tex,row]:hdResidency) {
+                auto& x=m_Tex.at(tex);
+                if(!x.streamable || row.minBase>=MaxBaseForDims(x.fullW,x.fullH,x.fullMips,kMinResidentDim, x.format)) continue;
+                auto delta=size(x,row.minBase)-size(x,row.minBase+1);
+                if(delta>saving) {saving=delta;chosen=&row;}
+            }
+            if(!chosen) { Msg("! [HD memory] minimum mip set exceeds texture allowance"); break; }
+            ++chosen->minBase;
+            total-=saving;
+        }
+        const bool audit=GetEnvironmentVariableA("XROS_HD_MAPS",nullptr,0)>1;
+        for(auto& [tex,row]:hdResidency) {
+            auto& x=m_Tex.at(tex);
+            if(audit) Msg("[HD map] bytes=%llu mip=%u file=%s",(unsigned long long)size(x,row.minBase),row.minBase,x.file.c_str());
+            if(x.residentBase<row.minBase) {
+                x.wantedBase=row.minBase;
+                plan.emplace_back(&x,row.minBase);
+            }
+        }
+        Msg("[HD memory] allowed=%llu mip_ceiling=%llu demotions=%u",(unsigned long long)available,
+            (unsigned long long)total,u32(plan.size()));
+    }
+    if(!plan.empty()) ApplyResidencyPlan(plan);
+    DumpHD();
+}
+
 void TextureStreamer::DumpStats() const
 {
+    DumpHD();
     std::lock_guard<std::mutex> lk(s_Mutex);
 
     VkDeviceSize usage = 0, budget = 0;
@@ -864,6 +947,22 @@ void TextureStreamer::Touch(CVulkanTexture* tex)
 void TextureStreamer::Frame()
 {
     VK_CPU_PROBE("TexStream");
+    // Opt-in per-frame QA trace. Read the coarse driver budget only once
+    // per second in the external sampler, never in this hot path.
+    struct StreamTiming {
+        u64 start;
+        ~StreamTiming() {
+            if(!start) return;
+            static u64 previous=0;
+            const auto end=CPU::GetCLK();
+            const auto step=previous ? start-previous : 0;
+            previous=start;
+            Msg("[HD stream] frame=%llu dt=%.4f cpu=%.4f",(unsigned long long)RV().frameIndex,
+                double(step)*VK::ClkToMs(),double(end-start)*VK::ClkToMs());
+        }
+    };
+    static const bool trace=GetEnvironmentVariableA("XROS_HD_STREAM_STATS",nullptr,0)>1;
+    StreamTiming timing{trace ? CPU::GetCLK() : 0};
     // Retired residencies age out every frame regardless of the streaming mode —
     // EnforceLoadReserve also retires through this ring.
     TickRetire();
@@ -941,7 +1040,7 @@ void TextureStreamer::StreamStep()
                 if (cit == m_Tex.end()) continue;
                 StreamTexture& c = cit->second;
                 if (!c.streamable) continue;
-                const u32 cMax = MaxBaseForDims(c.fullW, c.fullH, c.fullMips, kMinResidentDim);
+                const u32 cMax = MaxBaseForDims(c.fullW, c.fullH, c.fullMips, kMinResidentDim, c.format);
                 u32 want = 0;
                 while (want < cMax && (std::max(c.fullW, c.fullH) >> want) > baseDim) ++want;
                 const bool fresh = (c.fbSeenFrame != now);
@@ -962,7 +1061,7 @@ void TextureStreamer::StreamStep()
             StreamTexture& s = kv.second;
             if (!s.streamable) continue;
             if (s.ioPending) continue;   // a read for this texture is already in flight
-            const u32 maxB = MaxBaseForDims(s.fullW, s.fullH, s.fullMips, kMinResidentDim);
+            const u32 maxB = MaxBaseForDims(s.fullW, s.fullH, s.fullMips, kMinResidentDim, s.format);
             const bool seen = s.fbSeenFrame != 0 && (now - s.fbSeenFrame) < 60;
 
             if (seen && s.fbWantedBase != 0xFFFFFFFFu) {
@@ -970,9 +1069,13 @@ void TextureStreamer::StreamStep()
                 // bias) and the 256px PERCEPTUAL FLOOR: whatever the budget says, an
                 // on-screen surface below 256px reads as broken, not as "streaming"
                 // (the +6-bias run demoted the whole world to 64px mush — never again).
-                const u32 floorB = MaxBaseForDims(s.fullW, s.fullH, s.fullMips, kVisibleFloorDim);
-                const u32 want   = std::min(floorB,
-                                   std::clamp(std::max(s.fbWantedBase + bias, idealBase), 0u, maxB));
+                // Apply the HD ceiling before ranking. Filtering only at
+                // enqueue used to spend the promote quota on impossible mips.
+                const auto hd=hdResidency.find(s.tex);
+                const u32 baseLimit=hd==hdResidency.end() ? 0u : hd->second.minBase;
+                const u32 floorB=std::max(baseLimit,MaxBaseForDims(s.fullW,s.fullH,s.fullMips,kVisibleFloorDim, s.format));
+                const u32 want=std::min(floorB,
+                    std::clamp(std::max(s.fbWantedBase+bias,idealBase),baseLimit,maxB));
                 if (want < s.residentBase) {
                     s.demoteTicks = 0;
                     if (s.residentBase > floorB)   // below 256px on screen → rescue to the floor now;
@@ -1002,7 +1105,7 @@ void TextureStreamer::StreamStep()
                 if (longUnseen) {
                     const u32 target = (tracked > budget)
                                      ? maxB
-                                     : MaxBaseForDims(s.fullW, s.fullH, s.fullMips, kVisibleFloorDim);
+                                     : MaxBaseForDims(s.fullW, s.fullH, s.fullMips, kVisibleFloorDim, s.format);
                     if (s.residentBase < target) {
                         const VkDeviceSize after =
                             MipChainBytes(s.fullW, s.fullH, s.fullMips, target, s.format);
@@ -1186,13 +1289,7 @@ void TextureStreamer::StreamStepLRU()
         // kMinResidentDim, matching the load-time plan so residency accounting and the
         // actual built image never disagree.
         auto maxBaseFor = [](const StreamTexture* s) -> u32 {
-            u32 mb = 0, w = s->fullW, h = s->fullH;
-            for (u32 b = 0; b + 1 < s->fullMips; ++b) {
-                u32 nw = (w > 1) ? (w >> 1) : 1, nh = (h > 1) ? (h >> 1) : 1;
-                if ((nw > nh ? nw : nh) < kMinResidentDim) break;
-                mb = b + 1; w = nw; h = nh;
-            }
-            return mb;
+            return MaxBaseForDims(s->fullW, s->fullH, s->fullMips, kMinResidentDim, s->format);
         };
 
         // Under pressure → demote least-recently-used first (raise base mip by 1).
@@ -1216,6 +1313,8 @@ void TextureStreamer::StreamStepLRU()
                 StreamTexture* s = *it;
                 if (plan.size() >= kMaxSwapsPerTick) break;
                 if (s->residentBase <= idealBase) continue;             // already at ideal
+                const auto hd=hdResidency.find(s->tex);
+                if(hd!=hdResidency.end() && s->residentBase<=hd->second.minBase) continue;
                 u32 nb = s->residentBase - 1;
                 VkDeviceSize before = s->residentBytes;
                 VkDeviceSize after  = MipChainBytes(s->fullW, s->fullH, s->fullMips, nb, s->format);
@@ -1259,15 +1358,45 @@ float g_lastResidencyOpenMs = 0.f, g_lastResidencyRepackMs = 0.f,
       g_lastResidencyCreateMs = 0.f, g_lastResidencyUploadMs = 0.f, g_lastResidencyCloseMs = 0.f;
 float g_lastResidencyReadMs = 0.f;   // the parallel pre-read, when it runs
 
+void TextureStreamer::CommitSwaps(std::vector<PendingSwap>& pend)
+{
+    {
+        std::lock_guard<std::mutex> lk(s_Mutex);
+        for (auto& p : pend) {
+            // The live texture object keeps its identity + registration; only its GPU
+            // handles + the sampled view change. Old handles migrate into p.built.
+            p.st->tex->SwapContents(*p.built);
+            if (m_Rebind) m_Rebind(p.st->tex);
+
+            if (m_TrackedBytes >= p.st->residentBytes) m_TrackedBytes -= p.st->residentBytes;
+            p.st->residentBase  = p.newBase;
+            p.st->residentBytes = MipChainBytes(p.st->fullW, p.st->fullH, p.st->fullMips, p.newBase, p.st->format);
+            p.st->lastSwapFrame = RV().frameIndex;
+            p.st->demoteTicks   = 0;
+            m_TrackedBytes += p.st->residentBytes;
+        }
+    }
+
+    // Old images (inside the built holders) stay alive until the fence horizon
+    // passes — in-flight frames may still sample their views through the OLD
+    // descriptor sets (retired on the material side with the same horizon).
+    m_Retired.reserve(m_Retired.size() + pend.size());
+    for (auto& p : pend)
+        m_Retired.push_back({ RV().frameIndex, p.built });
+}
+
 void TextureStreamer::ApplyResidencyPlan(std::vector<std::pair<StreamTexture*, u32>>& plan)
 {
     g_lastResidencyBuildMs = g_lastResidencyFlushMs = g_lastResidencySwapMs = 0.f;
     g_lastResidencyReadMs = 0.f;
     g_lastResidencyBuilt = 0;
     if (plan.empty()) return;
+    for(auto& [x,base]:plan) {
+        auto it=hdResidency.find(x->tex);
+        if(it!=hdResidency.end()) base=std::max(base,it->second.minBase);
+    }
 
-    struct Pending { StreamTexture* st; CVulkanTexture* built; u32 newBase; };
-    std::vector<Pending> pend;
+    std::vector<PendingSwap> pend;
     pend.reserve(plan.size());
 
     // Read the .dds files first, on helper threads. Measured on the tree path:
@@ -1320,7 +1449,10 @@ void TextureStreamer::ApplyResidencyPlan(std::vector<std::pair<StreamTexture*, u
         for (size_t k = base; k < hi; ++k) {
             auto& pr = plan[k];
             if (!pr.first || !pr.first->tex) continue;
-            if (pr.second == pr.first->residentBase) continue;   // nothing to change
+            auto hit=hdResidency.find(pr.first->tex);
+            const u32 target=hit==hdResidency.end() ? pr.second : std::max(pr.second,hit->second.minBase);
+            pr.first->wantedBase=target;
+            if (target == pr.first->residentBase) continue;   // nothing to change
             CVulkanTexture* nt = xr_new<CVulkanTexture>();
             // Same build either way; the blob path just skips the read a worker
             // already did. A worker that failed to read falls back to the file.
@@ -1351,29 +1483,7 @@ void TextureStreamer::ApplyResidencyPlan(std::vector<std::pair<StreamTexture*, u
     g_lastResidencyFlushMs = VK::ClkToMs() * float(CPU::GetCLK() - _cFlush);
 
     const u64 _cSwap = CPU::GetCLK();
-    {
-        std::lock_guard<std::mutex> lk(s_Mutex);
-        for (auto& p : pend) {
-            // The live texture object keeps its identity + registration; only its GPU
-            // handles + the sampled view change. Old handles migrate into p.built.
-            p.st->tex->SwapContents(*p.built);
-            if (m_Rebind) m_Rebind(p.st->tex);
-
-            if (m_TrackedBytes >= p.st->residentBytes) m_TrackedBytes -= p.st->residentBytes;
-            p.st->residentBase  = p.newBase;
-            p.st->residentBytes = MipChainBytes(p.st->fullW, p.st->fullH, p.st->fullMips, p.newBase, p.st->format);
-            p.st->lastSwapFrame = RV().frameIndex;
-            p.st->demoteTicks   = 0;
-            m_TrackedBytes += p.st->residentBytes;
-        }
-    }
-
-    // Old images (inside the built holders) stay alive until the fence horizon
-    // passes — in-flight frames may still sample their views through the OLD
-    // descriptor sets (retired on the material side with the same horizon).
-    m_Retired.reserve(m_Retired.size() + pend.size());
-    for (auto& p : pend)
-        m_Retired.push_back({ RV().frameIndex, p.built });
+    CommitSwaps(pend);
 
     g_lastResidencySwapMs = VK::ClkToMs() * float(CPU::GetCLK() - _cSwap);
 }
@@ -1466,10 +1576,13 @@ void TextureStreamer::EnqueuePlanIo(const std::vector<std::pair<StreamTexture*, 
     {
         std::lock_guard<std::mutex> lk(s_Mutex);
         for (auto& pr : plan) {
-            if (!pr.first || !pr.first->tex) continue;
-            if (pr.second == pr.first->residentBase) continue;
+            if (!pr.first || !pr.first->tex || !pr.first->streamable) continue;
+            auto hit=hdResidency.find(pr.first->tex);
+            const u32 target=hit==hdResidency.end() ? pr.second : std::max(pr.second,hit->second.minBase);
+            pr.first->wantedBase=target;
+            if (target == pr.first->residentBase) continue;
             pr.first->ioPending = true;
-            jobs.push_back({ pr.first->tex, pr.first->file, pr.second });
+            jobs.push_back({ pr.first->tex, pr.first->file, target });
         }
     }
     if (jobs.empty()) return;
@@ -1500,8 +1613,7 @@ void TextureStreamer::DrainIoCompletions()
         }
     }
 
-    struct Pending { StreamTexture* st; CVulkanTexture* built; u32 newBase; };
-    std::vector<Pending> pend;
+    std::vector<PendingSwap> pend;
     pend.reserve(batch.size());
 
     for (IoDone& d : batch) {
@@ -1514,7 +1626,8 @@ void TextureStreamer::DrainIoCompletions()
             // wantedBase checks turn a stale blob into a harmless drop.
             if (it != m_Tex.end() && it->second.file == d.file) {
                 it->second.ioPending = false;
-                if (d.blob && it->second.wantedBase == d.target && it->second.residentBase != d.target)
+                if (d.blob && it->second.streamable && it->second.wantedBase == d.target &&
+                    it->second.residentBase != d.target)
                     st = &it->second;
             }
         }
@@ -1535,24 +1648,7 @@ void TextureStreamer::DrainIoCompletions()
     }
     if (pend.empty()) return;
 
-    {
-        std::lock_guard<std::mutex> lk(s_Mutex);
-        for (auto& p : pend) {
-            p.st->tex->SwapContents(*p.built);
-            if (m_Rebind) m_Rebind(p.st->tex);
-
-            if (m_TrackedBytes >= p.st->residentBytes) m_TrackedBytes -= p.st->residentBytes;
-            p.st->residentBase  = p.newBase;
-            p.st->residentBytes = MipChainBytes(p.st->fullW, p.st->fullH, p.st->fullMips, p.newBase, p.st->format);
-            p.st->lastSwapFrame = RV().frameIndex;
-            p.st->demoteTicks   = 0;
-            m_TrackedBytes += p.st->residentBytes;
-        }
-    }
-
-    m_Retired.reserve(m_Retired.size() + pend.size());
-    for (auto& p : pend)
-        m_Retired.push_back({ RV().frameIndex, p.built });
+    CommitSwaps(pend);
 }
 
 void TextureStreamer::FreeDeviceVram(u32 mbNeeded)
@@ -1564,7 +1660,9 @@ void TextureStreamer::FreeDeviceVram(u32 mbNeeded)
     const VkDeviceSize need    = (VkDeviceSize)mbNeeded << 20;
     const VkDeviceSize freeRaw = (budget > usage) ? (budget - usage) : 0;
     if (freeRaw >= need) return;
-    const VkDeviceSize toFree = (need - freeRaw) + (need - freeRaw) / 4;   // +25% slack
+    // NGX needs headroom above the current usage, including any overshoot.
+    const VkDeviceSize deficit = need - freeRaw + (usage > budget ? usage - budget : 0);
+    const VkDeviceSize toFree = deficit + deficit / 4;   // +25% slack
 
     std::vector<std::pair<StreamTexture*, u32>> plan;
     VkDeviceSize planned = 0;
@@ -1577,7 +1675,7 @@ void TextureStreamer::FreeDeviceVram(u32 mbNeeded)
         for (auto& kv : m_Tex) {
             StreamTexture& s = kv.second;
             if (!s.streamable || s.ioPending) continue;
-            const u32 fb = MaxBaseForDims(s.fullW, s.fullH, s.fullMips, kVisibleFloorDim);
+            const u32 fb = MaxBaseForDims(s.fullW, s.fullH, s.fullMips, kVisibleFloorDim, s.format);
             if (s.residentBase >= fb) continue;
             const VkDeviceSize after = MipChainBytes(s.fullW, s.fullH, s.fullMips, fb, s.format);
             if (after >= s.residentBytes) continue;
@@ -1684,13 +1782,7 @@ bool TextureStreamer::EnforceLoadReserveRound(int round)
         // a 64px world at rest reads as "все текстуры мыльные", not as a perf feature.
         constexpr u32 kTrimFloorDim = 256;
         auto maxBaseFor = [](const StreamTexture* s) -> u32 {
-            u32 mb = 0, w = s->fullW, h = s->fullH;
-            for (u32 b = 0; b + 1 < s->fullMips; ++b) {
-                u32 nw = (w > 1) ? (w >> 1) : 1, nh = (h > 1) ? (h >> 1) : 1;
-                if ((nw > nh ? nw : nh) < kTrimFloorDim) break;
-                mb = b + 1; w = nw; h = nh;
-            }
-            return mb;
+            return MaxBaseForDims(s->fullW, s->fullH, s->fullMips, kTrimFloorDim, s->format);
         };
 
         // Working residency for each streamable; greedily demote the current-largest

@@ -46,4 +46,12 @@ vec3 ssilBoost()
     return vec3(1.0) + il / (1.0 + il);
 }
 
+// Visibility past moving objects alone (RTAO, r_rt_dyn), linear. The final
+// full-size AO bounds it, so the half-size tap cannot bleed over an outline.
+// 1 when RTAO is off: the black fallback is opaque.
+float movingVisibility(float visibility)
+{
+    return max(textureLod(uIL, gl_FragCoord.xy * L.ao_params.xy, 0.0).a, visibility);
+}
+
 #endif // AO_SAMPLED_GLSL

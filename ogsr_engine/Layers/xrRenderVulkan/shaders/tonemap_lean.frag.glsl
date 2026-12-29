@@ -70,7 +70,7 @@ void main()
 
     if (pc.p3.w > 0.0) {
         float dA = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-        float dB = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 23.14069, vec2(0.06711056, 0.00583715))));
+        float dB = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(-0.00583715, 0.06711056))));
         c += vec3((dA - dB) * (pc.p3.w / 255.0));
     }
     outColor = vec4(clamp(c, 0.0, 1.0), 1.0);

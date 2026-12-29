@@ -28,6 +28,7 @@ uint clampB(uint i) { return (pc.boneCount == 0u) ? 0u : min(i, pc.boneCount - 1
 // they skin the same vertex twice, once against this frame's pose and once against the
 // previous frame's, and both poses live simultaneously in the shared bone SSBO. Every
 // other pass wants pc.baseBone and calls skinMatrix() below.
+#include "wolf_cloth.glsl"
 mat4 skinMatrixAt(uint bb)
 {
     // Low 4 bits = skinning mode. The HIGH bits are fragment-side flags the colour
@@ -59,6 +60,7 @@ mat4 skinMatrixAt(uint bb)
           + bones[bb + clampB(dN(a_BoneIndices.b))] * w2
           + bones[bb + clampB(dN(a_BoneIndices.a))] * (1.0 - w0 - w1 - w2);
     }
+    wolfCloth(S,bb,a_Position.xyz,a_TexCoordExt.x);
     return S;
 }
 

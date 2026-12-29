@@ -21,6 +21,7 @@
 #include "vk_framegraph.h"         // SceneDepthToSampled/ToAttachment — tracked scene-depth invariant
 #include "vk_scene_color.h"        // HDR scene target format
 #include "vk_image.h"              // CreateImage2D / CreateImageView (the scene copy)
+#include "vk_glass_backdrop.h"     // the same copy for model and level glass
 #include "vk_shaders.h"            // g_ShaderManager (SPIR-V loader)
 #include "vk_buffer.h"           // CVulkanBuffer - the per-frame tuning UBO
 #include "vk_shadow.h"             // ShadowMap::GetSampler (clamped point sampler)
@@ -40,6 +41,7 @@
 #include "../../xr_3da/IGame_Level.h"      // g_pGameLevel - rebuild the level water map on level change
 #include "../../xr_3da/IGame_Persistent.h" // ES() - wind
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>   // std::memcmp / memcpy (identity-xform check, UBO upload)
 
@@ -98,10 +100,14 @@ extern float ps_r_wtr_fft_foam;    // whitewater gain on the Jacobian
 extern float ps_r_wtr_fft_fetch;   // body span (m) at which the spectral field reaches full strength
 extern float ps_r_wtr_fft_slope;   // slope gain — shading response, independent of displacement
 
+extern int ps_r_hd_glass, ps_r_hd_glass_reflect;
+extern float ps_r_glass_refr, ps_r_glass_opacity;
 namespace VK {
 
 namespace {
 ReflectionPass s_reflections;
+// While it is set, a worker owns the pass's pipes and failed flag.
+std::atomic<bool> s_buildingReflections{false};
 
 constexpr u32 kFramesInFlight = CVulkanCommandManager::FRAMES_IN_FLIGHT;
 
@@ -231,7 +237,7 @@ bool EnsureRefract(VkExtent2D scene)
     if (s_refImg != VK_NULL_HANDLE && want.width == s_refExt.width && want.height == s_refExt.height)
         return true;
     if (s_refView) { vkDestroyImageView(VulkanHW.m_Device, s_refView, nullptr); s_refView = VK_NULL_HANDLE; }
-    if (s_refImg)  { vmaDestroyImage(VulkanHW.m_Allocator, s_refImg, s_refAlloc); s_refImg = VK_NULL_HANDLE; }
+    if (s_refImg)  { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_refImg, s_refAlloc); s_refImg = VK_NULL_HANDLE; }
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (!CreateImage2D(VK::SceneColor::Format(), want, usage, s_refImg, s_refAlloc, "WaterRefract"))
         return false;
@@ -644,36 +650,30 @@ const void*   s_lvlLevel = nullptr;
 // never clear, and the map converges on the whole level as you walk it.
 }
 
+void Water_OnLevelUnload()
+{
+    s_lvlBuilt = false;
+    s_lvlLevel = nullptr;
+}
+
 VkImageView Water_LevelMapView()   { return s_lvlView; }
 float       Water_LevelMapOriginX(){ return s_lvlOX; }
 float       Water_LevelMapOriginZ(){ return s_lvlOZ; }
 float       Water_LevelMapSize()   { return s_lvlSize; }
 bool        Water_LevelMapReady()  { return s_lvlBuilt && s_lvlView != VK_NULL_HANDLE; }
 
-void Pass_Water(FrameContext& ctx)
+namespace {
+struct WaterFrame
 {
-    if (ps_r_wtr <= 0)                  return;
-    if (ctx.cmd == VK_NULL_HANDLE)      return;
-    if (!g_RenderQueue.HasWater())      return;
-    if (!Init())                        return;
+    bool maskOK, surfDrawn;
+    VkDescriptorSet envSetMask;
+    bool lean, refractBlit, refractOn;
+    u32 drawn, skippedXform;
+};
+}
 
-    // One item per visual: the CPU world walk double-submits hierarchy children,
-    // which for a BLENDED surface would stack alpha into an opaque sheet.
-    g_RenderQueue.DedupWater();
-    const auto& items = g_RenderQueue.WaterItems();
-    if (items.empty()) return;
-
-    VkCommandBuffer cmd = ctx.cmd;
-    // The preview pass comes later. With AO/GI off we are the first RT consumer.
-    if (ps_r_rt_reflections & 1) RTScene::Update(cmd, RV().vCameraPosition);
-    const int zone = VK::Prof::ZoneBegin(cmd, "Water");
-
-    // Hoisted above the pool mask, which now reads the tuning UBO for the wave.
-    // The UBO for THIS frame is filled further down but on the CPU, at record
-    // time - so by submission the mask draw sees this frame's numbers, not the
-    // previous frame's, and the wet line cannot lag the wave that made it.
-    const u32 slot = CommandManager.GetCurrentFrame() % kFramesInFlight;
-
+static void FeedWaterRipples(const xr_vector<DrawItem>& items)
+{
     // ---- feed the ripple sim ----------------------------------------------
     // Anything standing in the water writes into the heightfield. The waves
     // then propagate, reflect and interfere on their own - which is the whole
@@ -849,30 +849,15 @@ void Pass_Water(FrameContext& ctx)
             s_spLog = RV().fTimeGlobal;
         }
     }
-    // ---- spectral wave field -----------------------------------------------
-    // ⚠ BEFORE THE POOL MASK, and that ordering is load-bearing. The mask pass
-    // SAMPLES this field now (it writes the live surface the wetness and the sim's
-    // contact test read), and it is a render pass — so the compute has to be both
-    // recorded earlier and finished earlier. Left where it used to sit, after the
-    // mask, frame one would have sampled an image still in UNDEFINED layout that
-    // nothing had written: not a stale value, a genuinely undefined read.
-    //
-    // Outside any render pass on purpose. Its closing barrier is COMPUTE ->
-    // ALL_GRAPHICS, so it covers the mask draw as well as the water draw.
-    const int zFft = VK::Prof::ZoneBegin(cmd, "Wtr/FFT");
-    WaterFFT::Dispatch(cmd);
-    VK::Prof::ZoneEnd(cmd, zFft);
+}
 
-    const int zMask = VK::Prof::ZoneBegin(cmd, "Wtr/Mask");
-    // ---- pool mask ---------------------------------------------------------
-    // Draw the water surfaces from straight above into the sim's tile, so the
-    // wave equation knows where each body of water ENDS. Without it the field is
-    // one unbroken sheet: a splash in one puddle crossed the dry floor and came
-    // up in every other puddle within the tile.
-    bool maskOK = false, surfDrawn = false;
-    VkDescriptorSet envSetMask = EnvLight::GetCurrentSet();
+static void DrawWaterPoolMask(VkCommandBuffer cmd, u32 slot, const xr_vector<DrawItem>& items, WaterFrame& frame)
+{
+    frame.maskOK = false; frame.surfDrawn = false;
+    frame.envSetMask = EnvLight::GetCurrentSet();
     if (s_maskPipe != VK_NULL_HANDLE && ps_r_wtr_sim && ps_r_wtr_sim_pools) {
         WaterRipple::PrepareTile();          // settle the anchor BEFORE rasterizing into it
+        WaterRipple::EnsureFetchInitialized(cmd);
         const VkImage mimg = WaterRipple::MaskImage();
         const u32     mtex = WaterRipple::MaskTexels();
         // The second target only exists when its pipeline and its image both do;
@@ -917,8 +902,8 @@ void Pass_Water(FrameContext& ctx)
             vkCmdSetScissor(cmd, 0, 1, &msc);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, surfOn ? s_maskSurfPipe : s_maskPipe);
 
-            if (envSetMask != VK_NULL_HANDLE)
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_maskLayout, 1, 1, &envSetMask, 0, nullptr);
+            if (frame.envSetMask != VK_NULL_HANDLE)
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_maskLayout, 1, 1, &frame.envSetMask, 0, nullptr);
             if (s_maskUboSet[slot] != VK_NULL_HANDLE) {
                 // Point the local-fetch slot at the real map now that WaterRipple
                 // has certainly created it. Per frame in flight, so this set is
@@ -982,14 +967,17 @@ void Pass_Water(FrameContext& ctx)
             // that is the layout its descriptor was written with.
             if (surfOn)
                 ImageBarrier(cmd, simg, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-            maskOK    = true;
-            surfDrawn = surfOn;
+            frame.maskOK    = true;
+            frame.surfDrawn = surfOn;
             ImageBarrier(cmd, mimg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
         }
     }
-    WaterRipple::SetMaskValid(maskOK);
-    WaterRipple::SetSurfValid(maskOK && surfDrawn);
+    WaterRipple::SetMaskValid(frame.maskOK);
+    WaterRipple::SetSurfValid(frame.maskOK && frame.surfDrawn);
+}
 
+static void UpdateWaterLevelMap(VkCommandBuffer cmd, const xr_vector<DrawItem>& items, VkDescriptorSet envSetMask)
+{
     // ---- LEVEL-WIDE water height map, built once -------------------------
     if (s_maskPipe != VK_NULL_HANDLE && (const void*)g_pGameLevel != s_lvlLevel) {
         s_lvlLevel = (const void*)g_pGameLevel;
@@ -1043,7 +1031,15 @@ void Pass_Water(FrameContext& ctx)
                 ok = CreateImage2D(VK_FORMAT_R32_SFLOAT, { kLvlTexels, kLvlTexels },
                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                    s_lvl, s_lvlAlloc, "WaterLevelMap");
-                if (ok) { s_lvlView = CreateImageView(s_lvl, VK_FORMAT_R32_SFLOAT); ok = (s_lvlView != VK_NULL_HANDLE); }
+                if (ok) {
+                    s_lvlView = CreateImageView(s_lvl, VK_FORMAT_R32_SFLOAT);
+                    if (!s_lvlView) {
+                        Vram::DestroyImage(VulkanHW.m_Allocator, s_lvl, s_lvlAlloc);
+                        s_lvl = VK_NULL_HANDLE;
+                        s_lvlAlloc = nullptr;
+                        ok = false;
+                    }
+                }
             }
             if (ok) {
                 // CLEAR the first time, LOAD afterwards - the map accumulates.
@@ -1106,16 +1102,10 @@ void Pass_Water(FrameContext& ctx)
             }
         }
     }
+}
 
-    // OUTSIDE any render pass on purpose - this is a compute dispatch, and the
-    // graphics stages below sample what it writes.
-    // Stays HERE, unlike the spectral field above: this one CONSUMES the pool mask
-    // the pass has just rasterized, so it cannot move ahead of it.
-    VK::Prof::ZoneEnd(cmd, zMask);
-    const int zRip = VK::Prof::ZoneBegin(cmd, "Wtr/Ripple");
-    WaterRipple::Dispatch(cmd);
-    VK::Prof::ZoneEnd(cmd, zRip);
-
+static void LogWaterGeometry(const xr_vector<DrawItem>& items)
+{
     // One-shot census. Answers the question the next tier depends on: is there
     // enough geometry to displace real waves into, or must the surface stay a
     // per-pixel normal field? (Stock ponds are a few huge quads - hence the
@@ -1149,7 +1139,10 @@ void Pass_Water(FrameContext& ctx)
                 bb.max.x - bb.min.x, bb.max.z - bb.min.z, bb.min.y, BasinFetch(fv));
         }
     }
+}
 
+static void PrepareWaterRefraction(FrameContext& ctx, VkCommandBuffer cmd, u32 slot, WaterFrame& frame)
+{
     // ---- snapshot the bottom ----------------------------------------------
     // Everything opaque plus the sky is already in the HDR target; blit it down
     // to half res so the fragment stage can sample the riverbed at a bent UV.
@@ -1180,8 +1173,8 @@ void Pass_Water(FrameContext& ctx)
 
     const int zRef = VK::Prof::ZoneBegin(cmd, "Wtr/Refract");
     // The lean FS never samples the copy, so it never asks for one.
-    const bool lean = ps_r_wtr_lean && s_fsLean != VK_NULL_HANDLE;
-    const bool refractWanted = !lean && ps_r_wtr_refract > 0.0001f && EnsureRefract(ctx.extent);
+    frame.lean = ps_r_wtr_lean && s_fsLean != VK_NULL_HANDLE;
+    const bool refractWanted = !frame.lean && ps_r_wtr_refract > 0.0001f && EnsureRefract(ctx.extent);
     // r_wtr_occl 0 restores the unconditional snapshot - the A/B for this gate.
     const bool gateSkips = ps_r_wtr_occl != 0 && s_occlPool != VK_NULL_HANDLE && !s_waterSeen;
     // WARNING: TAKING a snapshot and HAVING one are different questions, and conflating
@@ -1193,8 +1186,8 @@ void Pass_Water(FrameContext& ctx)
     // pop the surface's whole look for it.
     // The FIRST frame after the target is created always blits: there is nothing
     // in it yet, and a black riverbed is not a stale one.
-    const bool refractBlit = refractWanted && (s_refFirst || !gateSkips);
-    if (refractBlit) {
+    frame.refractBlit = refractWanted && (s_refFirst || !gateSkips);
+    if (frame.refractBlit) {
         // The scene COLOUR leaves its frame-wide attachment layout here, and this is
         // the only place in the frame it does — so it goes through the tracker for
         // the same reason the depth flips do: the src scope becomes the real prior
@@ -1227,7 +1220,7 @@ void Pass_Water(FrameContext& ctx)
     // s_refFirst is cleared by the blit above, and the blit is unconditional on the
     // frame it would still be set - so this is exactly "the target holds a real
     // snapshot, this frame's or an earlier one's".
-    const bool refractOn = refractWanted && !s_refFirst;
+    frame.refractOn = refractWanted && !s_refFirst;
 
     // Scene depth: attachment â sampled for this pass, restored at the end. The
     // frame-wide invariant is DEPTH_ATTACHMENT_OPTIMAL, so both ends are ours.
@@ -1255,7 +1248,7 @@ void Pass_Water(FrameContext& ctx)
         bi.buffer = s_ubo[slot].GetHandle(); bi.offset = 0; bi.range = sizeof(WaterParams);
         VkDescriptorImageInfo fi{};
         fi.sampler     = s_refSamp ? s_refSamp : ShadowMap::GetSampler();
-        fi.imageView   = (refractOn && s_refView) ? s_refView : Swapchain.m_DepthView;
+        fi.imageView   = (frame.refractOn && s_refView) ? s_refView : Swapchain.m_DepthView;
         fi.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         // â FIVE, not four. The pool-mask descriptor (binding 4) was added below without
         // growing this array: `w[4] = w[3]` then wrote a whole VkWriteDescriptorSet past
@@ -1331,6 +1324,131 @@ void Pass_Water(FrameContext& ctx)
     // BeginFlipped = the same X-Ray D3D-style flipped viewport every other scene
     // pass uses.
     VK::Prof::ZoneEnd(cmd, zRef);
+}
+
+// The reflecting pipelines are built together, so the near grid and the level polygons
+// switch in one frame. Until then the plain ones draw.
+static bool PrepareReflections(VkCommandBuffer cmd)
+{
+    if (s_buildingReflections.load() ||
+        !s_reflections.Prepare(cmd, s_setLayout, EnvLight::GetSetLayout(), "water_rt.frag.spv", "water_rt_scalar.frag.spv")) return false;
+    if (!s_reflections.pipes[0])
+        PipelineCache::RequestBuild(s_buildingReflections, [] {
+            auto& p = s_reflections;
+            p.pipes[0] = BuildPipeline(24, false, false, true);
+            p.pipes[1] = BuildPipeline(28, false, false, true);
+            if (s_gridVS) p.pipes[2] = BuildPipeline(28, true, false, true);
+            p.failed = !p.pipes[0] || !p.pipes[1] || (s_gridVS && !p.pipes[2]);
+        });
+    return !s_buildingReflections.load() && !s_reflections.failed;
+}
+
+static void DrawWaterGeometry(FrameContext& ctx, VkCommandBuffer cmd, u32 slot, const xr_vector<DrawItem>& items,
+    bool gridOn, int gridN, float gridFetch, WaterFrame& frame)
+{
+    const bool rt = !frame.lean && (ps_r_rt_reflections & 1) && PrepareReflections(cmd);
+    WaterPush push{};
+
+    VkDescriptorSet envSet = EnvLight::GetCurrentSet();
+    VkPipeline lastPipe = VK_NULL_HANDLE;
+    VkBuffer   lastVB   = VK_NULL_HANDLE, lastIB = VK_NULL_HANDLE;
+    VkIndexType lastIT  = VK_INDEX_TYPE_MAX_ENUM;
+    frame.drawn = 0; frame.skippedXform = 0;
+
+    for (const DrawItem& it : items) {
+        auto* rv = it.vis;
+        if (!rv || (rv->Type != MT_NORMAL && rv->Type != MT_PROGRESSIVE)) continue;
+        auto* fv = static_cast<vkFVisual*>(rv);
+        if (!fv->m_mesh.IsValid() || !fv->m_mesh.p_rm_Vertices || !fv->m_mesh.p_rm_Indices) continue;
+        if (fv->m_mesh.vStride != 32) continue;   // world layouts only
+        // The VS treats the raw position as world space (level statics submit
+        // identity). A dynamic water visual would need its model rows pushed -
+        // no stock content has one, so count it rather than draw it wrong.
+        if (0 != std::memcmp(&it.xform, &Fidentity, sizeof(Fmatrix))) { ++frame.skippedXform; continue; }
+
+        const u32 s = (fv->m_mesh.tcOffset == 28) ? 1u : 0u;
+        VkPipeline* slotPipe = frame.lean ? &s_pipeLean[s] : &s_pipe[s];
+        if (*slotPipe == VK_NULL_HANDLE) *slotPipe = BuildPipeline(fv->m_mesh.tcOffset, false, frame.lean);
+        VkPipeline pipe = rt ? s_reflections.pipes[s] : *slotPipe;
+        if (pipe == VK_NULL_HANDLE) continue;
+
+        if (pipe != lastPipe) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            lastPipe = pipe; lastVB = lastIB = VK_NULL_HANDLE;
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &s_set[slot], 0, nullptr);
+            if (envSet != VK_NULL_HANDLE)
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 1, 1, &envSet, 0, nullptr);
+        }
+
+        // FETCH - per surface, which is why it rides the push and not the UBO.
+        // The wave field used to be a function of world XZ alone, so a flooded
+        // cellar got the same 28-metre swell as the Cordon pond and heaved like
+        // surf. A wave needs room: the shader keeps only the octaves whose
+        // wavelength fits in this span several times over.
+        push.mvp = *ctx.viewProj;
+        push.basin[0] = BasinFetch(fv);
+        push.basin[1] = 0.f;                          // these are the LEVEL polygons
+        // ...and they must get out of the near-field grid's way where it draws,
+        // or the two premultiplied layers stack and the near water comes out twice
+        // as opaque. See the cross-fade at the end of water.frag.
+        push.basin[3] = gridOn ? 1.f : 0.f;
+        vkCmdPushConstants(cmd, s_layout,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
+                           | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(WaterPush), &push);
+
+        VkBuffer vb = fv->m_mesh.p_rm_Vertices->GetHandle();
+        if (vb != lastVB) {
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off);
+            lastVB = vb;
+        }
+        VkBuffer    ib    = fv->m_mesh.p_rm_Indices->GetHandle();
+        VkIndexType iType = fv->m_mesh.iType;
+        if (ib != lastIB || iType != lastIT) {
+            vkCmdBindIndexBuffer(cmd, ib, 0, iType);
+            lastIB = ib; lastIT = iType;
+        }
+        const u32 firstIndex = it.iCountOverride ? it.iBaseOverride  : fv->m_mesh.iBase;
+        const u32 indexCount = it.iCountOverride ? it.iCountOverride : fv->m_mesh.iCount;
+        vkCmdDrawIndexed(cmd, indexCount, 1, firstIndex, (s32)fv->m_mesh.vBase, 0);
+        ++frame.drawn;
+    }
+
+    // ---- NEAR-FIELD GRID ---------------------------------------------------
+    // The mesh the level does not have. Everything above draws water whose
+    // triangles are up to two hundred metres across, which no amount of hardware
+    // tessellation (capped at 64 per edge) can subdivide below ~3 m - so the wave
+    // had nowhere to exist as geometry. This draws the near 64 m again on a grid
+    // fine enough to hold one, taking its height from the pool mask and displacing
+    // in the vertex stage. No buffers: every position comes out of gl_VertexIndex.
+    if (gridOn) {
+        if (s_gridPipe == VK_NULL_HANDLE) s_gridPipe = BuildPipeline(28, true);
+        VkPipeline grid = rt ? s_reflections.pipes[2] : s_gridPipe;
+        if (grid) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grid);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &s_set[slot], 0, nullptr);
+            if (envSet != VK_NULL_HANDLE)
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 1, 1, &envSet, 0, nullptr);
+            WaterPush gp{};
+            gp.mvp = *ctx.viewProj;
+            // The fetch of the body the camera is standing in - the grid is one
+            // draw over one tile, so it gets one basin, and the near one is the
+            // only one that can be under it.
+            gp.basin[0] = gridFetch;
+            gp.basin[1] = 1.f;                       // "I am the grid"
+            gp.basin[2] = float(gridN);              // quads per side
+            vkCmdPushConstants(cmd, s_layout,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
+                               | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(WaterPush), &gp);
+            vkCmdDraw(cmd, u32(gridN) * u32(gridN) * 6u, 1, 0, 0);
+        }
+    }
+}
+
+static void RenderWaterSurface(FrameContext& ctx, VkCommandBuffer cmd, u32 slot, const xr_vector<DrawItem>& items, WaterFrame& frame, int zone)
+{
     const int zDraw = VK::Prof::ZoneBegin(cmd, "Wtr/Draw");
     VK::RenderingBuilder(ctx.extent).Color(ctx.colorView).BeginFlipped(cmd);
     // Counts the fragments of the real surface (and of the near-field grid below
@@ -1410,8 +1528,8 @@ void Pass_Water(FrameContext& ctx)
             if (d < best) { best = d; gridRefY = bb.min.y; gridFetch = BasinFetch(fv); }
         }
     }
-    const bool gridOn = !lean && (ps_r_wtr_grid > 0) && (s_gridVS != VK_NULL_HANDLE)
-                     && maskOK && WaterRipple::Ready() && (gridRefY > -1e8f);
+    const bool gridOn = !frame.lean && (ps_r_wtr_grid > 0) && (s_gridVS != VK_NULL_HANDLE)
+                     && frame.maskOK && WaterRipple::Ready() && (gridRefY > -1e8f);
     if (gridOn) gridN = std::clamp(ps_r_wtr_grid, 16, 384);
 
     WaterParams up{};
@@ -1461,7 +1579,7 @@ void Pass_Water(FrameContext& ctx)
     up.p9[0] = ps_r_wtr_refract;
     up.p9[1] = ps_r_wtr_caustic;
     up.p9[2] = std::max(ps_r_wtr_caustic_p, 0.1f);
-    up.p9[3] = refractOn ? 1.f : 0.f;   // the shader's "do I have a bottom to sample" gate
+    up.p9[3] = frame.refractOn ? 1.f : 0.f;   // the shader's "do I have a bottom to sample" gate
     up.p10[0] = ps_r_wtr_swash;                     // METRES of run-up, not a gain
     up.p10[1] = ps_r_wtr_shelter;
     up.p10[2] = std::max(ps_r_wtr_murk_still, 1.f);
@@ -1482,7 +1600,7 @@ void Pass_Water(FrameContext& ctx)
     // So: p11.w = "the depth field is available, and here is the film thickness",
     // p11.y = "and this is how white the broken water gets", which may be zero.
     // The waterline still arrives and drains with r_wtr_surf 0; only the foam goes.
-    up.p11[3] = surfDrawn ? std::max(ps_r_wtr_film, 0.01f) : 0.f;
+    up.p11[3] = frame.surfDrawn ? std::max(ps_r_wtr_film, 0.01f) : 0.f;
 
     // SPECTRAL WAVES. The three cascade sizes come from the module rather than
     // being recomputed here — one owner for the number that decides where a tile
@@ -1505,114 +1623,7 @@ void Pass_Water(FrameContext& ctx)
     std::memcpy(up.rainVP, &ShadowMap::GetRainVP(), sizeof(up.rainVP));
     if (void* dst = s_ubo[slot].Map()) { std::memcpy(dst, &up, sizeof(up)); s_ubo[slot].Unmap(); }
 
-    const bool rt = !lean && (ps_r_rt_reflections & 1) &&
-        s_reflections.Prepare(cmd, s_setLayout, EnvLight::GetSetLayout(), "water_rt.frag.spv");
-    WaterPush push{};
-
-    VkDescriptorSet envSet = EnvLight::GetCurrentSet();
-    VkPipeline lastPipe = VK_NULL_HANDLE;
-    VkBuffer   lastVB   = VK_NULL_HANDLE, lastIB = VK_NULL_HANDLE;
-    VkIndexType lastIT  = VK_INDEX_TYPE_MAX_ENUM;
-    u32 drawn = 0, skippedXform = 0;
-
-    for (const DrawItem& it : items) {
-        auto* rv = it.vis;
-        if (!rv || (rv->Type != MT_NORMAL && rv->Type != MT_PROGRESSIVE)) continue;
-        auto* fv = static_cast<vkFVisual*>(rv);
-        if (!fv->m_mesh.IsValid() || !fv->m_mesh.p_rm_Vertices || !fv->m_mesh.p_rm_Indices) continue;
-        if (fv->m_mesh.vStride != 32) continue;   // world layouts only
-        // The VS treats the raw position as world space (level statics submit
-        // identity). A dynamic water visual would need its model rows pushed -
-        // no stock content has one, so count it rather than draw it wrong.
-        if (0 != std::memcmp(&it.xform, &Fidentity, sizeof(Fmatrix))) { ++skippedXform; continue; }
-
-        const u32 s = (fv->m_mesh.tcOffset == 28) ? 1u : 0u;
-        VkPipeline* slotPipe = lean ? &s_pipeLean[s] : &s_pipe[s];
-        if (*slotPipe == VK_NULL_HANDLE) *slotPipe = BuildPipeline(fv->m_mesh.tcOffset, false, lean);
-        VkPipeline pipe = *slotPipe;
-        if (rt) {
-            auto& variant = s_reflections.pipes[s];
-            if (!variant) variant = BuildPipeline(fv->m_mesh.tcOffset, false, false, true);
-            if (variant) pipe = variant;
-            else s_reflections.failed = true;
-        }
-        if (pipe == VK_NULL_HANDLE) continue;
-
-        if (pipe != lastPipe) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-            lastPipe = pipe; lastVB = lastIB = VK_NULL_HANDLE;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &s_set[slot], 0, nullptr);
-            if (envSet != VK_NULL_HANDLE)
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 1, 1, &envSet, 0, nullptr);
-        }
-
-        // FETCH - per surface, which is why it rides the push and not the UBO.
-        // The wave field used to be a function of world XZ alone, so a flooded
-        // cellar got the same 28-metre swell as the Cordon pond and heaved like
-        // surf. A wave needs room: the shader keeps only the octaves whose
-        // wavelength fits in this span several times over.
-        push.mvp = *ctx.viewProj;
-        push.basin[0] = BasinFetch(fv);
-        push.basin[1] = 0.f;                          // these are the LEVEL polygons
-        // ...and they must get out of the near-field grid's way where it draws,
-        // or the two premultiplied layers stack and the near water comes out twice
-        // as opaque. See the cross-fade at the end of water.frag.
-        push.basin[3] = gridOn ? 1.f : 0.f;
-        vkCmdPushConstants(cmd, s_layout,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
-                           | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(WaterPush), &push);
-
-        VkBuffer vb = fv->m_mesh.p_rm_Vertices->GetHandle();
-        if (vb != lastVB) {
-            VkDeviceSize off = 0;
-            vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off);
-            lastVB = vb;
-        }
-        VkBuffer    ib    = fv->m_mesh.p_rm_Indices->GetHandle();
-        VkIndexType iType = fv->m_mesh.iType;
-        if (ib != lastIB || iType != lastIT) {
-            vkCmdBindIndexBuffer(cmd, ib, 0, iType);
-            lastIB = ib; lastIT = iType;
-        }
-        const u32 firstIndex = it.iCountOverride ? it.iBaseOverride  : fv->m_mesh.iBase;
-        const u32 indexCount = it.iCountOverride ? it.iCountOverride : fv->m_mesh.iCount;
-        vkCmdDrawIndexed(cmd, indexCount, 1, firstIndex, (s32)fv->m_mesh.vBase, 0);
-        ++drawn;
-    }
-
-    // ---- NEAR-FIELD GRID ---------------------------------------------------
-    // The mesh the level does not have. Everything above draws water whose
-    // triangles are up to two hundred metres across, which no amount of hardware
-    // tessellation (capped at 64 per edge) can subdivide below ~3 m - so the wave
-    // had nowhere to exist as geometry. This draws the near 64 m again on a grid
-    // fine enough to hold one, taking its height from the pool mask and displacing
-    // in the vertex stage. No buffers: every position comes out of gl_VertexIndex.
-    if (gridOn) {
-        if (s_gridPipe == VK_NULL_HANDLE) s_gridPipe = BuildPipeline(28, true);
-        auto& gridRT = s_reflections.pipes[2];
-        if (rt && !gridRT) gridRT = BuildPipeline(28, true, false, true);
-        VkPipeline grid = rt && gridRT ? gridRT : s_gridPipe;
-        if (grid) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grid);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &s_set[slot], 0, nullptr);
-            if (envSet != VK_NULL_HANDLE)
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 1, 1, &envSet, 0, nullptr);
-            WaterPush gp{};
-            gp.mvp = *ctx.viewProj;
-            // The fetch of the body the camera is standing in - the grid is one
-            // draw over one tile, so it gets one basin, and the near one is the
-            // only one that can be under it.
-            gp.basin[0] = gridFetch;
-            gp.basin[1] = 1.f;                       // "I am the grid"
-            gp.basin[2] = float(gridN);              // quads per side
-            vkCmdPushConstants(cmd, s_layout,
-                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
-                               | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(WaterPush), &gp);
-            vkCmdDraw(cmd, u32(gridN) * u32(gridN) * 6u, 1, 0, 0);
-        }
-    }
+    DrawWaterGeometry(ctx, cmd, slot, items, gridOn, gridN, gridFetch, frame);
 
     if (s_occlPool != VK_NULL_HANDLE && s_occlHas[slot]) vkCmdEndQuery(cmd, s_occlPool, slot);
     vkCmdEndRendering(cmd);
@@ -1627,7 +1638,7 @@ void Pass_Water(FrameContext& ctx)
     // current state answers "was water visible when the timer fired", which is not
     // the question - the question is what fraction of frames paid for the copy.
     ++s_occlFrames;
-    if (refractBlit) ++s_occlBlits;
+    if (frame.refractBlit) ++s_occlBlits;
     if (RV().dwTimeContinual >= s_occlLogAt) {
         if (s_occlLogAt != 0 && s_occlFrames)
             Msg("[VK Water] refraction snapshot taken on %u of %u frames (%.0f%%) | last query %u samples, gate %s",
@@ -1643,7 +1654,7 @@ void Pass_Water(FrameContext& ctx)
     static bool s_once = false;
     if (!s_once) {
         s_once = true;
-        Msg("[VK Water] first flush: %u surface(s) drawn, %u skipped (non-identity xform)", drawn, skippedXform);
+        Msg("[VK Water] first flush: %u surface(s) drawn, %u skipped (non-identity xform)", frame.drawn, frame.skippedXform);
         // The wave amplitude that actually reached the shader, next to what the
         // weather asked for. "The water is dead flat" is nearly always one of
         // these three being ~0, and guessing which cost a round trip once.
@@ -1652,18 +1663,88 @@ void Pass_Water(FrameContext& ctx)
     }
 }
 
+void Pass_Water(FrameContext& ctx)
+{
+    if (ps_r_wtr <= 0)                  return;
+    if (ctx.cmd == VK_NULL_HANDLE)      return;
+    if (!g_RenderQueue.HasWater())      return;
+    if (!Init())                        return;
+
+    // One item per visual: the CPU world walk double-submits hierarchy children,
+    // which for a BLENDED surface would stack alpha into an opaque sheet.
+    g_RenderQueue.DedupWater();
+    const auto& items = g_RenderQueue.WaterItems();
+    if (items.empty()) return;
+
+    VkCommandBuffer cmd = ctx.cmd;
+    // The preview pass comes later. With AO/GI off we are the first RT consumer.
+    if (ps_r_rt_reflections & 1) RTScene::Update(cmd, RV().vCameraPosition);
+    const int zone = VK::Prof::ZoneBegin(cmd, "Water");
+
+    // Hoisted above the pool mask, which now reads the tuning UBO for the wave.
+    // The UBO for THIS frame is filled further down but on the CPU, at record
+    // time - so by submission the mask draw sees this frame's numbers, not the
+    // previous frame's, and the wet line cannot lag the wave that made it.
+    const u32 slot = CommandManager.GetCurrentFrame() % kFramesInFlight;
+
+    FeedWaterRipples(items);
+    // ---- spectral wave field -----------------------------------------------
+    // ⚠ BEFORE THE POOL MASK, and that ordering is load-bearing. The mask pass
+    // SAMPLES this field now (it writes the live surface the wetness and the sim's
+    // contact test read), and it is a render pass — so the compute has to be both
+    // recorded earlier and finished earlier. Left where it used to sit, after the
+    // mask, frame one would have sampled an image still in UNDEFINED layout that
+    // nothing had written: not a stale value, a genuinely undefined read.
+    //
+    // Outside any render pass on purpose. Its closing barrier is COMPUTE ->
+    // ALL_GRAPHICS, so it covers the mask draw as well as the water draw.
+    const int zFft = VK::Prof::ZoneBegin(cmd, "Wtr/FFT");
+    WaterFFT::Dispatch(cmd);
+    VK::Prof::ZoneEnd(cmd, zFft);
+
+    const int zMask = VK::Prof::ZoneBegin(cmd, "Wtr/Mask");
+    // ---- pool mask ---------------------------------------------------------
+    // Draw the water surfaces from straight above into the sim's tile, so the
+    // wave equation knows where each body of water ENDS. Without it the field is
+    // one unbroken sheet: a splash in one puddle crossed the dry floor and came
+    // up in every other puddle within the tile.
+    WaterFrame frame;
+    DrawWaterPoolMask(cmd, slot, items, frame);
+
+    UpdateWaterLevelMap(cmd, items, frame.envSetMask);
+
+    // OUTSIDE any render pass on purpose - this is a compute dispatch, and the
+    // graphics stages below sample what it writes.
+    // Stays HERE, unlike the spectral field above: this one CONSUMES the pool mask
+    // the pass has just rasterized, so it cannot move ahead of it.
+    VK::Prof::ZoneEnd(cmd, zMask);
+    const int zRip = VK::Prof::ZoneBegin(cmd, "Wtr/Ripple");
+    WaterRipple::Dispatch(cmd);
+    VK::Prof::ZoneEnd(cmd, zRip);
+
+    LogWaterGeometry(items);
+
+    PrepareWaterRefraction(ctx, cmd, slot, frame);
+    RenderWaterSurface(ctx, cmd, slot, items, frame, zone);
+}
+
+#include "vk_hd_pane.inl"
+
 void Water_Destroy()
 {
     if (VulkanHW.m_Device == VK_NULL_HANDLE) return;
+    HDPane::destroy();
+    GlassBackdrop::Destroy();
     WaterFFT::Destroy();
     if (s_refView)  { vkDestroyImageView(VulkanHW.m_Device, s_refView, nullptr); s_refView = VK_NULL_HANDLE; }
-    if (s_refImg)   { vmaDestroyImage(VulkanHW.m_Allocator, s_refImg, s_refAlloc); s_refImg = VK_NULL_HANDLE; }
+    if (s_refImg)   { VK::Vram::DestroyImage(VulkanHW.m_Allocator, s_refImg, s_refAlloc); s_refImg = VK_NULL_HANDLE; }
     if (s_refSamp)  { vkDestroySampler(VulkanHW.m_Device, s_refSamp, nullptr); s_refSamp = VK_NULL_HANDLE; }
     if (s_occlPool) { vkDestroyQueryPool(VulkanHW.m_Device, s_occlPool, nullptr); s_occlPool = VK_NULL_HANDLE; }
     for (bool& h : s_occlHas) h = false;
     s_waterSeen = true;
     s_refExt = VkExtent2D{}; s_refFirst = true;
     for (auto& b : s_ubo) b.Destroy();
+    if (s_buildingReflections.load()) PipelineCache::StopBuilds();
     s_reflections.Destroy();
     for (auto& p : s_pipe)
         if (p) { vkDestroyPipeline(VulkanHW.m_Device, p, nullptr); p = VK_NULL_HANDLE; }
@@ -1679,6 +1760,14 @@ void Water_Destroy()
     if (s_maskUboPool) { vkDestroyDescriptorPool(VulkanHW.m_Device, s_maskUboPool, nullptr); s_maskUboPool = VK_NULL_HANDLE; }
     if (s_maskUboSetLayout) { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_maskUboSetLayout, nullptr); s_maskUboSetLayout = VK_NULL_HANDLE; }
     for (auto& ms : s_maskUboSet) ms = VK_NULL_HANDLE;
+    if (s_lvlView) vkDestroyImageView(VulkanHW.m_Device, s_lvlView, nullptr);
+    if (s_lvl) Vram::DestroyImage(VulkanHW.m_Allocator, s_lvl, s_lvlAlloc);
+    s_lvlView = VK_NULL_HANDLE;
+    s_lvl = VK_NULL_HANDLE;
+    s_lvlAlloc = nullptr;
+    s_lvlLevel = nullptr;
+    s_lvlBuilt = false;
+    s_lvlOX = s_lvlOZ = s_lvlSize = 0.f;
     s_maskVS = s_maskFS = s_maskSurfFS = VK_NULL_HANDLE; s_maskFirst = true; s_surfFirst = true;
     if (s_pool)      { vkDestroyDescriptorPool(VulkanHW.m_Device, s_pool, nullptr);      s_pool = VK_NULL_HANDLE; }
     if (s_setLayout) { vkDestroyDescriptorSetLayout(VulkanHW.m_Device, s_setLayout, nullptr); s_setLayout = VK_NULL_HANDLE; }

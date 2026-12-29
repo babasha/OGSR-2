@@ -57,6 +57,7 @@ static bool NxCrownBakeNeeded()
 
 namespace VK
 {
+namespace HDDecor { extern u32 habitatBounds; }
 
 CTreeManager::CTreeManager() {}
 CTreeManager::~CTreeManager() { Destroy(); }
@@ -127,9 +128,6 @@ static bool s_UploadFailed = false;
 static bool UploadDeviceLocal(CVulkanBuffer*& dst, const void* data, VkDeviceSize size, VkBufferUsageFlags extraUsage);   // nfs21: used before its definition
 // nfs21: per-tree FLOD group radius (largest group holding it) and the mean group radius, for the size-scaled cut.
 struct FlodGroupRef { float R = 0.f; Fvector C{}; };
-static std::unordered_map<const ::vkFTreeVisual*, FlodGroupRef> s_FlodGroupR;
-static double s_FlodRSum = 0.0;
-static u32    s_FlodRN = 0;
 
 // Trees reachable THROUGH a billboard-backed FLOD. This is a relation, not a set of
 // leaves, so it is the one thing the flat pass below cannot answer on its own  but
@@ -147,7 +145,11 @@ static void MarkFlodBacked(::vkRender_Visual* v, xr_vector<::vkFTreeVisual*>& ou
 
 // Crown alpha preload — defined next to the map it fills (see s_alphaCache), in
 // the anonymous namespace this file keeps its bake helpers in.
-namespace { void StartCrownAlphaPreload(const xr_vector<WorldMaterial*>& mats); void JoinCrownAlphaPreload(); }
+namespace {
+void StartCrownAlphaPreload(const xr_vector<WorldMaterial*>& mats);
+void JoinCrownAlphaPreload();
+void ReleaseCrownAlpha();
+}
 
 // Wind class by diffuse TEXTURE NAME (tree materials don't expose alphaRef, and
 // this "tree" path also carries non-foliage statics — vehicles, props, walls).
@@ -256,7 +258,9 @@ void CTreeManager::Build()
 
     xr_vector<vkFTreeVisual*> trees;
     xr_vector<vkFTreeVisual*> flodBacked;   // reached through an FLOD with a real billboard
-    s_FlodGroupR.clear(); s_FlodRSum = 0.0; s_FlodRN = 0;   // nfs21
+    std::unordered_map<const ::vkFTreeVisual*, FlodGroupRef> s_FlodGroupR;
+    double s_FlodRSum = 0.0;
+    u32 s_FlodRN = 0;
     trees.reserve(2048);
     flodBacked.reserve(2048);
     _t.Start();
@@ -575,6 +579,7 @@ void CTreeManager::Build()
             auto* pm = static_cast<vkFTreeVisual_PM*>(t);
             if (pm->sw_count > 0)
             {
+                if (pm->hdWindows) m.flags |= TREE_HD_WINDOWS;
                 m.index_count = pm->sw_counts[0];
                 m.ib_first    = t->m_mesh.iBase + pm->sw_offsets[0];
             }
@@ -587,6 +592,16 @@ void CTreeManager::Build()
         // Wind class is the MATERIAL's (see WindClassOf) — decided once per
         // material in the texture-floor pass above, not per instance.
         x._pad0 = treeWind[i];
+        // Small crowns have metre-wide leaf cards. A full tree's flutter
+        // shears these cards. Carry the same local override to every pass.
+        const u32 field=HDDecor::habitatBounds;
+        if (field && x._pad0==2 && m.sphere_R<3.5f) {
+            const float dx=m.sphere_P.x-(int(field&1023u)-512);
+            const float dz=m.sphere_P.z-(int((field>>10)&1023u)-512);
+            if (dx>=0 && dx<float(2*((field>>20)&31u)) &&
+                dz>=0 && dz<float(2*(((field>>25)&15u)|((field>>27)&16u))))
+                x._pad0 |= 256u;
+        }
         x._pad1 = 0;
         m_WindClassCPU[i] = (u8)treeWind[i];   // hull tier gates on foliage (crowns-only)
     }
@@ -746,7 +761,7 @@ void CTreeManager::Build()
     // exist. The level still loads — it just renders without trees, and the log says
     // why. Previously this path dereferenced a null buffer and took the process down.
     if (s_UploadFailed) {
-        JoinCrownAlphaPreload();   // a joinable static thread terminates at exit
+        ReleaseCrownAlpha();
         Msg("!![VK Trees] DISABLED for this level: tree buffers did not fit in VRAM "
             "(%u instances). Lower texture quality / r_bump 0, or free VRAM.", m_TotalCount);
         return;
@@ -755,7 +770,10 @@ void CTreeManager::Build()
     if (!crownBake)
         Msg("[VK Trees] crown bake skipped (r_tree_crown_bake 0): r_vsm 0, no cube tier -- nothing reads meshlets/hulls/voxels");
     else
-    BuildMeshlets(trees, meta);   // Phase A: VSM meshlet-cull clusters (r_vsm_meshlet)
+    {
+        BuildMeshlets(trees, meta);
+        ReleaseCrownAlpha();
+    }
     msMeshlet = _t.GetElapsed_ms_total();
     // METADATA RIDES *AFTER* THE CROWN BAKE. BuildMeshlets stamps TREE_VOX_BACKED into
     // `meta`, and that bit may only claim cubes the bake actually produced: a tree
@@ -784,23 +802,43 @@ void CTreeManager::Build()
         }
         UploadDeviceLocal(m_TreeLodCBuffer, lodC.data(), lodC.size() * sizeof(Fvector4), 0);
         xr_vector<u32> swiWin;   // pairs: first index, index count
-        std::unordered_map<u64, u32> tables;
+        // Each visual owns its window arrays, even for pooled SWIs. Compare the actual GPU rows.
+        std::map<xr_vector<u32>, u32> tables;
+        xr_vector<u32> row;
         u32 withWin = 0;
         for (u32 i = 0; i < m_TotalCount; ++i) {
             vkFTreeVisual* t = trees[i];
             if (t->Type != MT_TREE_PM) continue;
             auto* pm = static_cast<vkFTreeVisual_PM*>(t);
             if (pm->sw_count < 2 || pm->sw_count > 255 || !pm->sw_offsets || !pm->sw_counts) continue;
-            const u64 key = (u64(t->m_mesh.iBase) << 32) ^ u64(uintptr_t(pm->sw_offsets));
-            auto it = tables.find(key);
+            row.clear();
+            for (u32 k = 0; k < pm->sw_count; ++k) {
+                row.push_back(t->m_mesh.iBase + pm->sw_offsets[k]);
+                row.push_back(pm->sw_counts[k]);
+            }
+            if (pm->hdWindows) {
+                // All parts share the same trunk origin, even outside FLOD groups.
+                HdWindows& hd = m_HdWindows[i];
+                hd.x = t->xform.c.x;
+                hd.z = t->xform.c.z;
+                for (u32 j = 0; j < 3; ++j) {
+                    hd.first[j] = t->m_mesh.iBase + pm->sw_offsets[j + 1];
+                    hd.count[j] = pm->sw_counts[j + 1];
+                }
+                u32 anchor[2];
+                memcpy(anchor, &hd.x, sizeof(float));
+                memcpy(anchor + 1, &hd.z, sizeof(float));
+                row.push_back(anchor[0]);
+                row.push_back(anchor[1]);
+                Msg("[VK Trees] HDT1 at %.2f %.2f: stock %u, HD %u/%u/%u triangles",
+                    hd.x, hd.z, pm->sw_counts[0]/3, hd.count[0]/3, hd.count[1]/3, hd.count[2]/3);
+            }
+            auto it = tables.find(row);
             u32 base;
             if (it == tables.end()) {
                 base = (u32)(swiWin.size() / 2);
-                for (u32 k = 0; k < pm->sw_count; ++k) {
-                    swiWin.push_back(t->m_mesh.iBase + pm->sw_offsets[k]);
-                    swiWin.push_back(pm->sw_counts[k]);
-                }
-                tables.emplace(key, base);
+                swiWin.insert(swiWin.end(), row.begin(), row.end());
+                tables.emplace(row, base);
             } else base = it->second;
             if (base > 0xFFFFFFu) continue;
             swiInst[size_t(i) * 4u + 3u] = base | (pm->sw_count << 24);
@@ -943,29 +981,11 @@ void CTreeManager::UploadTransforms(const xr_vector<GpuTreeInstance>& xforms)
 // KEPT (correct, picture identical) but DISABLED via r_vsm_meshlet=0. Don't re-chase; see the cvar
 // block in vk_console_min.cpp + memory [[vulkan-vsm-meshlet-plan]]. Possible future value on iGPU.
 // ============================================================================
-namespace {
-
-// Triangles per meshlet cluster (tunable — Phase C sweeps 64/128/256).
-constexpr u32 kMeshletTris = 128;
-
-// 10-bit Morton (Z-order) — spatial sort so a meshlet's triangles stay compact.
-inline u32 Part1By2(u32 n) {
-    n &= 0x3ff;
-    n = (n | (n << 16)) & 0x030000ff;
-    n = (n | (n <<  8)) & 0x0300f00f;
-    n = (n | (n <<  4)) & 0x030c30c3;
-    n = (n | (n <<  2)) & 0x09249249;
-    return n;
-}
-inline u32 Morton3(u32 x, u32 y, u32 z) { return Part1By2(x) | (Part1By2(y) << 1) | (Part1By2(z) << 2); }
-
 // GPU-readback of a set of device-local sub-ranges into one host vector. Pools carry
 // TRANSFER_SRC (rvk_loader). ONE host staging buffer, ONE command buffer, ONE
 // submit+wait for the whole set. BuildMeshlets used to read back each range alone, twice per
 // unique mesh — 568 allocate/submit/fence-wait round trips to move 21 MB, measured at
 // 256 ms of the 18-08 load. The bytes are the same; the round trips are not.
-struct RbRange { VkBuffer src; VkDeviceSize off, size; size_t dst; };
-
 bool ReadbackRanges(const xr_vector<RbRange>& rr, size_t total, xr_vector<u8>& out)
 {
     if (rr.empty() || total == 0) return false;
@@ -1011,6 +1031,22 @@ bool ReadbackRanges(const xr_vector<RbRange>& rr, size_t total, xr_vector<u8>& o
         msAlloc, (u32)(total >> 20), msRecord, (u32)byBuf.size(), msWait, msCopyOut);
     return true;
 }
+
+namespace {
+
+// Triangles per meshlet cluster (tunable — Phase C sweeps 64/128/256).
+constexpr u32 kMeshletTris = 128;
+
+// 10-bit Morton (Z-order) — spatial sort so a meshlet's triangles stay compact.
+inline u32 Part1By2(u32 n) {
+    n &= 0x3ff;
+    n = (n | (n << 16)) & 0x030000ff;
+    n = (n | (n <<  8)) & 0x0300f00f;
+    n = (n | (n <<  4)) & 0x030c30c3;
+    n = (n | (n <<  2)) & 0x09249249;
+    return n;
+}
+inline u32 Morton3(u32 x, u32 y, u32 z) { return Part1By2(x) | (Part1By2(y) << 1) | (Part1By2(z) << 2); }
 
 // ----- Crown-HULL bake helpers (r_vsm_tree_hull) — see BuildMeshlets' hull block. -----
 
@@ -1387,6 +1423,12 @@ void JoinCrownAlphaPreload()
     if (s_alphaThread.joinable()) s_alphaThread.join();
 }
 
+void ReleaseCrownAlpha()
+{
+    JoinCrownAlphaPreload();
+    s_alphaCache.clear();
+}
+
 static bool LoadCrownAlphaMap(const char* texName, CrownAlphaMap& out)
 {
     if (!texName || !texName[0]) return false;
@@ -1493,8 +1535,7 @@ static bool LoadCrownAlphaMap(const char* texName, CrownAlphaMap& out)
 // what makes the pointers handed to the parallel crown bake stable.
 void StartCrownAlphaPreload(const xr_vector<WorldMaterial*>& mats)
 {
-    JoinCrownAlphaPreload();   // paranoia: a previous level
-    s_alphaCache.clear();
+    ReleaseCrownAlpha();
     xr_vector<xr_string> names; names.reserve(mats.size());
     for (WorldMaterial* wm : mats) if (wm) names.emplace_back(wm->name.c_str());
     if (names.empty()) return;
@@ -2293,15 +2334,11 @@ void CTreeManager::BuildMeshlets(const xr_vector<vkFTreeVisual*>& trees,
         xr_vector<GpuTreeHullInfo> treeHull(m_TotalCount, GpuTreeHullInfo{ 0, 0, 0, 0 });
         for (u32 i = 0; i < m_TotalCount; ++i)
             if (treeUniq[i] != ~0u) treeHull[i] = uniqHull[treeUniq[i]];
-        // Per-tree × kHullLods voxel-cloud table for the graded viewmode + the parallel
-        // brick table for the shadow caster.
-        m_VoxLodInfoCPU.assign((size_t)m_TotalCount * CTreeManager::kHullLods, TreeVoxLod{});
+        // Only the shadow brick selector needs a CPU row per tree.
         m_BrickLodInfoCPU.assign((size_t)m_TotalCount * CTreeManager::kHullLods, TreeVoxLod{});
         for (u32 i = 0; i < m_TotalCount; ++i)
             if (treeUniq[i] != ~0u)
                 for (u32 l = 0; l < CTreeManager::kHullLods; ++l) {
-                    m_VoxLodInfoCPU[(size_t)i * CTreeManager::kHullLods + l] =
-                        uniqVoxLods[(size_t)treeUniq[i] * CTreeManager::kHullLods + l];
                     m_BrickLodInfoCPU[(size_t)i * CTreeManager::kHullLods + l] =
                         uniqBrickLods[(size_t)treeUniq[i] * CTreeManager::kHullLods + l];
                 }
@@ -2343,7 +2380,7 @@ void CTreeManager::BuildMeshlets(const xr_vector<vkFTreeVisual*>& trees,
                 m_VoxLodSpecies = (u32)uniq.size();
                 for (u32 i = 0; i < m_TotalCount; ++i) {
                     if (treeUniq[i] == ~0u) continue;
-                    if (!m_VoxLodInfoCPU[(size_t)i * CTreeManager::kHullLods].count) continue;
+                    if (!uniqVoxLods[(size_t)treeUniq[i] * CTreeManager::kHullLods].count) continue;
                     // nfs21 parks the FLOD group's k in bits 24..31, so the species row owns only bits 8..23
                     // (tree_cull masks it with 0xFFFF). Without the mask k was OR-ed into the row and voxSelect
                     // read past the table. A level with > 65535 baked species would simply keep its meshes.
@@ -2397,8 +2434,7 @@ void CTreeManager::BuildMeshlets(const xr_vector<vkFTreeVisual*>& trees,
 void CTreeManager::CreateIndirectBuffers()
 {
     const VkDeviceSize indirectSize =
-        (VkDeviceSize)m_Groups.size() * m_MaxGroupMeshCount *
-        sizeof(VkDrawIndexedIndirectCommand);
+        (VkDeviceSize)m_TotalCount * sizeof(VkDrawIndexedIndirectCommand);
     // ⚠ gpuOnly = true, and it is NOT decoration. Without it the storage-buffer branch
     // in CVulkanBuffer::Create adds HOST_ACCESS_SEQUENTIAL_WRITE, VMA then picks
     // HOST_VISIBLE memory, and a buffer this size lands in the ~256 MB BAR heap — or in
@@ -2508,8 +2544,7 @@ void CTreeManager::Destroy()
 {
     // The crown-alpha preload must never outlive the level: a still-joinable
     // std::thread at static destruction time calls std::terminate.
-    JoinCrownAlphaPreload();
-    s_alphaCache.clear();
+    ReleaseCrownAlpha();
 
     DestroySessionB();
 
@@ -2583,7 +2618,6 @@ void CTreeManager::Destroy()
     m_VoxFwdDraws   = 0;
     m_VoxBackedCount = 0;
     m_HullInfoCPU.clear();
-    m_VoxLodInfoCPU.clear();
     m_BrickLodInfoCPU.clear();
     m_WindClassCPU.clear();
     m_HullDataReady = false;

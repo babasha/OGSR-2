@@ -49,9 +49,10 @@ TagSlot s_tags[kMaxTags];
 std::atomic<u32> s_tagCount{0};
 std::mutex s_lock; // guards tag interning + the handle map (allocation-time only)
 
-// live handle -> (tag index, real size); shared by buffers and images (handles
-// are unique per type, and a collision would need identical u64 values anyway)
-std::unordered_map<u64, std::pair<u32, u64>> s_live;
+// Buffer and image handles have separate namespaces. Key by the VMA allocation.
+// kMaxTags denotes non-device-local memory, outside the VRAM counters.
+std::unordered_map<VmaAllocation, std::pair<u32, u64>> s_live;
+std::atomic<s64> s_otherHeaps{0};
 
 thread_local const char* t_scope = nullptr;
 
@@ -85,37 +86,40 @@ void add(u32 idx, s64 bytes, s32 count)
         ;
 }
 
-void track_handle(u64 handle, const char* tag, u64 bytes)
+void track_alloc(VmaAllocator allocator, VmaAllocation alloc, const VmaAllocationInfo* info)
 {
-    const u32 idx = intern(tag);
-    add(idx, (s64)bytes, +1);
+    VmaAllocationInfo ai{};
+    if (!info) {
+        vmaGetAllocationInfo(allocator, alloc, &ai);
+        info = &ai;
+    }
+    const VkPhysicalDeviceMemoryProperties* mp{};
+    vmaGetMemoryProperties(allocator, &mp);
+    const u32 heap = mp->memoryTypes[info->memoryType].heapIndex;
+    const bool local = (mp->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+    const u32 idx = local ? intern(t_scope) : kMaxTags;
+    const u64 bytes = info->size;
+    if (local) add(idx, (s64)bytes, +1);
+    else s_otherHeaps.fetch_add((s64)bytes, std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(s_lock);
-    s_live[handle] = {idx, bytes};
+    s_live[alloc] = {idx, bytes};
 }
 
-void untrack_handle(u64 handle)
+void untrack_alloc(VmaAllocation alloc)
 {
     u32 idx;
     u64 bytes;
     {
         std::lock_guard<std::mutex> g(s_lock);
-        auto it = s_live.find(handle);
+        auto it = s_live.find(alloc);
         if (it == s_live.end())
             return; // created before tracking existed (or not ours) — ignore
         idx = it->second.first;
         bytes = it->second.second;
         s_live.erase(it);
     }
-    add(idx, -(s64)bytes, -1);
-}
-
-u64 alloc_size(VmaAllocator allocator, VmaAllocation alloc, const VmaAllocationInfo* info)
-{
-    if (info)
-        return info->size;
-    VmaAllocationInfo ai{};
-    vmaGetAllocationInfo(allocator, alloc, &ai);
-    return ai.size;
+    if (idx == kMaxTags) s_otherHeaps.fetch_sub((s64)bytes, std::memory_order_relaxed);
+    else add(idx, -(s64)bytes, -1);
 }
 } // namespace
 
@@ -187,7 +191,7 @@ VkResult CreateBuffer(VmaAllocator allocator, const VkBufferCreateInfo* bci, con
                 aciSmall.pool = pool;
                 const VkResult r2 = vmaCreateBuffer(allocator, bci, &aciSmall, buf, alloc, info);
                 if (r2 == VK_SUCCESS && *buf != VK_NULL_HANDLE) {
-                    track_handle((u64)*buf, t_scope, alloc_size(allocator, *alloc, info));
+                    track_alloc(allocator, *alloc, info);
                     return r2;
                 }
                 // any failure → fall through to the default path below
@@ -196,14 +200,14 @@ VkResult CreateBuffer(VmaAllocator allocator, const VkBufferCreateInfo* bci, con
     }
     const VkResult res = vmaCreateBuffer(allocator, bci, aci, buf, alloc, info);
     if (res == VK_SUCCESS && *buf != VK_NULL_HANDLE)
-        track_handle((u64)*buf, t_scope, alloc_size(allocator, *alloc, info));
+        track_alloc(allocator, *alloc, info);
     return res;
 }
 
 void DestroyBuffer(VmaAllocator allocator, VkBuffer buf, VmaAllocation alloc)
 {
     if (buf != VK_NULL_HANDLE)
-        untrack_handle((u64)buf);
+        untrack_alloc(alloc);
     vmaDestroyBuffer(allocator, buf, alloc);
 }
 
@@ -232,7 +236,7 @@ VkResult CreateImage(VmaAllocator allocator, const VkImageCreateInfo* ici, const
                     aciSmall.pool = pool;
                     const VkResult r2 = vmaCreateImage(allocator, ici, &aciSmall, img, alloc, info);
                     if (r2 == VK_SUCCESS && *img != VK_NULL_HANDLE) {
-                        track_handle((u64)*img, t_scope, alloc_size(allocator, *alloc, info));
+                        track_alloc(allocator, *alloc, info);
                         return r2;
                     }
                 }
@@ -241,14 +245,14 @@ VkResult CreateImage(VmaAllocator allocator, const VkImageCreateInfo* ici, const
     }
     const VkResult res = vmaCreateImage(allocator, ici, aci, img, alloc, info);
     if (res == VK_SUCCESS && *img != VK_NULL_HANDLE)
-        track_handle((u64)*img, t_scope, alloc_size(allocator, *alloc, info));
+        track_alloc(allocator, *alloc, info);
     return res;
 }
 
 void DestroyImage(VmaAllocator allocator, VkImage img, VmaAllocation alloc)
 {
     if (img != VK_NULL_HANDLE)
-        untrack_handle((u64)img);
+        untrack_alloc(alloc);
     vmaDestroyImage(allocator, img, alloc);
 }
 
@@ -356,6 +360,8 @@ void LogFull()
 
     double usedMB, budgetMB;
     heap_totals(usedMB, budgetMB);
+    Msg("[VK VMA] tracked on non-device-local heaps: %lld MB (excluded from VRAM)",
+        s_otherHeaps.load(std::memory_order_relaxed) >> 20);
     Msg("[VK VRAM] ---- attribution: %u buckets, tracked %lld MB / used %.0f MB (budget %.0f) ----", m, tracked >> 20, usedMB, budgetMB);
     for (u32 i = 0; i < m; ++i)
         Msg("[VK VRAM]   %-18s %6lld MB  (peak %6lld MB, live %u)", rows[i].name, rows[i].bytes >> 20, rows[i].peak >> 20, rows[i].count);

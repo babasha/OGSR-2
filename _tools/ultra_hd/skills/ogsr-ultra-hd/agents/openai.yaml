@@ -1,0 +1,4 @@
+interface:
+  display_name: "OGSR Ultra HD"
+  short_description: "Ремастер локаций OGSR по образцу веранды"
+  default_prompt: "Используй $ogsr-ultra-hd для ремастера выбранного места с проверкой в игре."

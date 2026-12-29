@@ -32,6 +32,8 @@ public:
 
     // Depth buffer
     VkImage       m_DepthImage      = VK_NULL_HANDLE;
+    u32           m_DepthGeneration = 0;
+    VkFormat      GetDepthFormat() const { return m_DepthFormat; }
     VkImageView   m_DepthView       = VK_NULL_HANDLE;
     VkImageView   m_DepthImageView  = VK_NULL_HANDLE;  // Alias for m_DepthView (for compatibility)
     VmaAllocation m_DepthAllocation = VK_NULL_HANDLE;

@@ -508,7 +508,19 @@ bool RainSphereVisible(const Fvector& center, float radius)
     return true;
 }
 
-Fmatrix ComputeSpotVPFor(const Fvector& pos, const Fvector& dirIn, float range, float cone)
+// A narrow cone spills to twice its angle (lampProfile in light_atten.glsl), and outside
+// the map everything counts as lit, so the map has to reach that far. A beam pattern is
+// black at its border: that lamp lights nothing past the pattern and keeps the tight map,
+// which is also the projection of the pattern.
+float SpotMapFov(float cone, bool pattern)
+{
+    // A bit wider than the cone so the PCF/edge falloff has data to sample.
+    float fov = cone * 1.1f + 0.1f;
+    if (!pattern && cosf(cone * 0.5f) > 0.87f) fov = _max(fov, 2.f * cone);
+    return _min(fov, deg2rad(170.f));
+}
+
+Fmatrix ComputeSpotVPFor(const Fvector& pos, const Fvector& dirIn, float range, float fov)
 {
     Fvector dir = dirIn;
     if (dir.magnitude() < 1e-5f) dir.set(0.f, 0.f, 1.f);
@@ -516,8 +528,6 @@ Fmatrix ComputeSpotVPFor(const Fvector& pos, const Fvector& dirIn, float range, 
     Fvector up; up.set(0.f, 1.f, 0.f);
     if (_abs(dir.y) > 0.99f) up.set(0.f, 0.f, 1.f);
 
-    // A bit wider than the cone so the PCF/edge falloff has data to sample.
-    const float fov = _min(cone * 1.1f + 0.1f, deg2rad(170.f));
     Fvector eye = pos;
     Fmatrix view; view.build_camera_dir(eye, dir, up);
     // Near plane 0.5 m, NOT kPointNear (0.1): when a scene lamp wins the spot
@@ -547,7 +557,7 @@ static float s_spotTileScale = 1.f;
 float SpotTileScale()           { return s_spotTileScale; }
 void  SetSpotTileScale(float s) { s_spotTileScale = s; }
 
-Fmatrix ComputePointFaceVP(const Fvector& pos, float range, u32 face)
+Fmatrix ComputePointFaceVP(const Fvector& pos, float range, u32 face, float zNear)
 {
     // Vulkan/D3D cube face order and orientations (+X,-X,+Y,-Y,+Z,-Z).
     static const Fvector kDirs[6] = {
@@ -563,7 +573,7 @@ Fmatrix ComputePointFaceVP(const Fvector& pos, float range, u32 face)
     Fvector dir = kDirs[face % 6], up = kUps[face % 6];
     Fvector eye = pos;
     Fmatrix view; view.build_camera_dir(eye, dir, up);
-    Fmatrix proj; proj.build_projection(deg2rad(90.f), 1.f, kPointNear, _max(range, 1.f));
+    Fmatrix proj; proj.build_projection(deg2rad(90.f), 1.f, zNear, _max(range, 1.f));
     Fmatrix vp; vp.mul(proj, view);
     return vp;
 }

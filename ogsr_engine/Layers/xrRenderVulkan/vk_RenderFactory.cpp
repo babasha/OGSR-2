@@ -84,8 +84,6 @@ struct UITextureSlot
     u32                 videoLastUploadFrame = 0;           // dwFrame de-dup
     bool                nxFreezeVideo = false;              // Switch: the MAIN-MENU backdrop only (decoded twice, then a still)
     u32                 nxDecodes     = 0;
-
-    bool hasVideo() const { return pTheora != nullptr; }
 };
 
 static std::unordered_map<std::string, UITextureSlot*> g_UITextureCache;
@@ -313,7 +311,7 @@ private:
         if (cmd == VK_NULL_HANDLE) return;
 
         slot.texture.TransitionLayout(cmd,
-                                      VK_IMAGE_LAYOUT_UNDEFINED,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
         VkBufferImageCopy region{};
@@ -337,6 +335,7 @@ private:
 
     void loadTexture()
     {
+        if (!m_inited) return; // name-only wallmark copied by FactoryPtr
         if (!VulkanUI::s_DescriptorPool || !VulkanUI::s_DescriptorSetLayout) return;
         std::lock_guard<std::mutex> uiTexLock(g_UITextureCacheMx);
 
@@ -450,7 +449,7 @@ struct vkFontRender_Real final : IFontRender
                 else break;
             }
 
-            UIRender->StartPrimitive(length * 4, IUIRender::ptTriList, IUIRender::pttTL);
+            UIRender->StartPrimitive(length * 6, IUIRender::ptTriList, IUIRender::pttTL);
 
             const u32 last = i + count;
             for (; i < last; ++i)
@@ -549,8 +548,9 @@ struct vkWallMarkArray_Real final : IWallMarkArray
         // wm_shader = FactoryPtr<IUIShader>; the texture name travels inside
         // the vkUIShader_Real (read back via VK_UIShaderTexName).
         wm_shader S;
-        if (!m_names.empty())
-            S->create("effects\\wallmark", m_names[::Random.randI((u32)m_names.size())].c_str());
+        // Physics only passes the name to AddStatic. The wallmark pass owns its descriptor.
+        if (const char* texture = PickName())
+            static_cast<vkUIShader_Real&>(*S).m_TexName = texture;
         return S;
     }
 

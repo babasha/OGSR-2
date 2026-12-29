@@ -59,6 +59,7 @@ r_shadow_lod 0
 r_shadow_casc_cache 1
 r_ao_gi 0.
 r_sun_grass_dist 5.
+r_sun_rays 0
 
 ; *** ЗАТЕНЕНИЕ И ВТОРИЧНЫЙ СВЕТ -- совсем.
 r_ssao 0
@@ -72,8 +73,13 @@ r_sky_sh 0
 
 ; *** GI -- вся цепочка вниз (Gather + DDGI + WRC = 9.3 мс из 75 на 780M).
 r_gi off
+r_sample_lamps 0
 r_gather_sh 0
 r_rtao 0
+; RT-отражения (вода, лужи) тоже вниз: любой RT-эффект при r_dlss_rr 2 сам включает
+; Ray Reconstruction в DLAA, а это ~7 мс на кадр даже при r_dlss 0 (19-12).
+r_rt_reflections 0
+r_dlss_rr 0
 
 ; *** ДАЛЬНОСТЬ. rs_vis_distance снизу 0.4 => far_plane ~160 м вместо ~1600.
 ; Это единственный рычаг, который режет НАБОР ГЕОМЕТРИИ, а значит и CPU:
@@ -95,13 +101,9 @@ r_sky_fog_horizon 0.2
 r_fog_sky 1
 
 ; *** ИСТОЧНИКИ СВЕТА
-r_light_cones 0
-r_light_cone_density 1.
-r_flashlight_glow 0.
 
 ; *** ОБЪЁМ, ОБЛАКА, ДОЖДЬ -- совсем.
 r_vol 0
-r_vol_ms 1
 r_vol_ta 0
 r_vol_upsample 0
 r_vol_mist 0.

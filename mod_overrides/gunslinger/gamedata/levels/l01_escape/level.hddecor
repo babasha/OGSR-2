@@ -1,0 +1,603 @@
+[refuge_floor]
+mesh = cordon_hd\refuge_boards
+position = -169.270, -18.894, -130.378
+rotation = 0, 0, 0
+category = structural
+lod_group = interior_floor
+cast_shadow = true
+ray_tracing = true
+mode = REPLACE
+mask = floor
+material = worn_boards
+target_texture = wood\wood_plank7
+target_lightmap = lmap#8_2
+target_min = -172.223,-20.0127,-132.490
+target_max = -166.318,-20.0127,-128.370
+tolerance = 0.010
+legacy_mesh = cordon_hd\refuge_planks
+
+[window_trim]
+mode = ADD
+mesh = cordon_hd\refuge_trim
+position = -169.270, -18.894, -130.378
+category = architectural
+
+[refuge_desk_0]
+mode = ADD
+category = furniture
+mesh = cordon_hd\refuge_desk
+position = -171.293,-19.62,-128.825
+rotation = 0,0.0,0
+rt_proxy = cordon_hd\refuge_desk_rt
+
+[oil_lamp_1]
+mode = ADD
+category = props
+mesh = cordon_hd\s_oil_lamp
+position = -171.493,-19.2347,-128.655
+rotation = 0,0.0,0
+legacy_mesh = cordon_hd\oil_lamp
+rt_proxy = cordon_hd\oil_lamp_rt
+
+[kitchen_krujka_2]
+mode = ADD
+category = props
+mesh = cordon_hd\s_kitchen_krujka
+position = -170.613,-19.2357,-128.912
+rotation = 0,24.0,0
+legacy_mesh = cordon_hd\kitchen_krujka
+rt_proxy = cordon_hd\kitchen_krujka_rt
+
+[refuge_cot_3]
+mode = ADD
+category = furniture
+legacy_mesh = cordon_hd\refuge_cot
+mesh = cordon_hd\refuge_cot_smooth
+position = -169.234,-19.669,-128.955
+rotation = 0,0.0,0
+rt_proxy = cordon_hd\refuge_cot_smooth_rt
+
+[refuge_throw_4]
+mode = ADD
+category = furniture
+legacy_mesh = cordon_hd\refuge_throw
+mesh = cordon_hd\refuge_throw_smooth
+position = -169.7,-19.59,-128.958
+rotation = 0,0.0,0
+rt_proxy = cordon_hd\refuge_throw_smooth_rt
+
+[stul_wood_01_5]
+mode = ADD
+category = furniture
+mesh = cordon_hd\stul_wood_01
+position = -171.79,-20.005,-129.795
+rotation = 0,-12,0
+rt_proxy = cordon_hd\stul_wood_01_rt
+
+[stul_wood_01_6]
+mode = ADD
+category = furniture
+mesh = cordon_hd\stul_wood_01
+position = -166.8,-20.005,-130.46
+rotation = 0,-75,0
+rt_proxy = cordon_hd\stul_wood_01_rt
+
+[taburet_wood_01_7]
+mode = ADD
+category = furniture
+mesh = cordon_hd\taburet_wood_01
+position = -170.74,-20.005,-129.69
+rotation = 0,16,0
+rt_proxy = cordon_hd\taburet_wood_01_rt
+
+[teapot_1_8]
+mode = ADD
+category = props
+mesh = cordon_hd\s_teapot_1
+position = -171.12,-19.226,-128.963
+rotation = 0,-6,0
+legacy_mesh = cordon_hd\teapot_1
+rt_proxy = cordon_hd\teapot_1_rt
+
+[kitchen_krujka_9]
+mode = ADD
+category = props
+mesh = cordon_hd\s_kitchen_krujka
+position = -171.468,-19.226,-129.045
+rotation = 0,-53,0
+legacy_mesh = cordon_hd\kitchen_krujka
+rt_proxy = cordon_hd\kitchen_krujka_rt
+
+[priemnik_gorizont_0]
+mode = ADD
+mesh = physics\decor\priemnik_gorizont
+category = props
+position = -171.846,-19.2347,-128.936
+rotation = 0,-11.0,0
+
+[refuge_gear_0]
+mode = ADD
+mesh = cordon_hd\refuge_gear
+category = props
+position = -171.852,-19.162,-128.721
+rotation = 0,0.0,0
+
+[refuge_notes_0]
+legacy_mesh = cordon_hd\refuge_notes
+mode = OVERLAY
+overlay_normal = 0,1,0
+overlay_point = -171.421,-19.236,-128.975
+mesh = cordon_hd\desk_paper
+category = clutter
+position = -171.421,-19.561,-128.975
+rotation = 0,0.0,0
+ray_tracing = false
+
+[refuge_notes_1]
+mode = ADD
+mesh = cordon_hd\desk_tins
+category = props
+position = -171.421,-19.561,-128.975
+rotation = 0,0.0,0
+
+[refuge_stove_0]
+mode = ADD
+mesh = cordon_hd\refuge_stove
+category = furniture
+position = -166.919,-18.708,-128.854
+rotation = 0,0.0,0
+
+[refuge_logs_0]
+mode = ADD
+mesh = cordon_hd\refuge_logs
+category = props
+position = -167.197,-19.842,-129.351
+rotation = 0,0.0,0
+
+[refuge_litter_0]
+mode = ADD
+mesh = cordon_hd\refuge_litter
+category = clutter
+position = -169.28,-19.988,-130.298
+rotation = 0,0.0,0
+ray_tracing = false
+
+[window_corner]
+mode = REPLACE
+mask = corner
+legacy_mesh = cordon_hd\refuge_patch
+position = -167.632,-18.823,-128.343
+
+[second_house]
+mode = REPLACE
+mask = second
+
+[bench21]
+mode = ADD
+mesh = cordon_hd\hs_bench
+category = furniture
+position = -175.0700,-20.0127,-129.0700
+rotation = 0,6,0
+rt_proxy = cordon_hd\hs_bench_rt
+
+[blankets22]
+mode = ADD
+mesh = cordon_hd\hs_blankets
+category = props
+position = -175.3300,-19.5400,-129.0800
+rotation = 0,6,0
+rt_proxy = cordon_hd\hs_blankets_rt
+
+[shelves23]
+mode = ADD
+mesh = cordon_hd\hs_shelves
+category = furniture
+position = -176.4200,-20.0127,-130.8000
+rotation = 0,90,0
+rt_proxy = cordon_hd\hs_shelves_rt
+
+[crate24]
+mode = ADD
+mesh = cordon_hd\hs_crate
+category = props
+position = -176.0900,-20.0127,-128.9400
+rotation = 0,12,0
+rt_proxy = cordon_hd\hs_crate_rt
+
+[crate25]
+mode = ADD
+mesh = cordon_hd\hs_crate
+category = props
+position = -176.3000,-20.0127,-132.3200
+rotation = 0,-8,0
+rt_proxy = cordon_hd\hs_crate_rt
+
+[washstand27]
+mode = ADD
+mesh = cordon_hd\hs_washstand
+category = furniture
+position = -164.6200,-20.0127,-135.3500
+rotation = 0,180,0
+rt_proxy = cordon_hd\hs_washstand_rt
+
+[shelves28]
+mode = ADD
+mesh = cordon_hd\hs_shelves
+category = furniture
+position = -163.7900,-20.0127,-133.7200
+rotation = 0,-90,0
+rt_proxy = cordon_hd\hs_shelves_rt
+
+[cask29]
+mode = ADD
+mesh = cordon_hd\hs_cask
+category = furniture
+position = -165.7000,-20.0127,-135.3500
+rotation = 0,0,0
+rt_proxy = cordon_hd\hs_cask_rt
+
+[bench31]
+mode = ADD
+mesh = cordon_hd\hs_bench
+category = furniture
+position = -165.9900,-20.0127,-132.1500
+rotation = 0,-5,0
+rt_proxy = cordon_hd\hs_bench_rt
+
+[ladder35]
+mode = ADD
+mesh = cordon_hd\hs_ladder
+category = props
+position = -168.43,-20.0127,-133.4
+rotation = 0,-81,0
+rt_proxy = cordon_hd\hs_ladder_rt
+
+[crate36]
+mode = ADD
+mesh = cordon_hd\hs_crate
+category = props
+position = -171.0400,-20.0127,-133.1800
+rotation = 0,14,0
+rt_proxy = cordon_hd\hs_crate_rt
+
+[crate92]
+mode = ADD
+mesh = cordon_hd\hs_crate
+category = props
+position = -171.9700,-16.8127,-130.9100
+rotation = 0,0,0
+rt_proxy = cordon_hd\hs_crate_rt
+
+[crate93]
+mode = ADD
+mesh = cordon_hd\hs_crate
+category = props
+position = -171.0600,-16.8127,-130.9100
+rotation = 0,7,0
+rt_proxy = cordon_hd\hs_crate_rt
+
+[crate94]
+mode = ADD
+mesh = cordon_hd\hs_crate
+category = props
+position = -170.1500,-16.8127,-130.9100
+rotation = 0,14,0
+rt_proxy = cordon_hd\hs_crate_rt
+
+[cask95]
+mode = ADD
+mesh = cordon_hd\hs_cask
+category = furniture
+position = -172.99,-16.8127,-131.22
+rotation = 0,0,0
+rt_proxy = cordon_hd\hs_cask_rt
+
+[blankets96]
+mode = ADD
+mesh = cordon_hd\hs_blankets
+category = props
+position = -171.94,-16.3447,-130.91
+rotation = 0,5,0
+rt_proxy = cordon_hd\hs_blankets_rt
+
+[veranda_cladding]
+mode = REPLACE
+mask = outside
+
+[veranda_ends]
+mode = REPLACE
+mask = beamends
+
+[hs_grass0]
+mode = ADD
+category = props
+mesh = cordon_hd\hs_grass0
+position = -169.917,-20.271,-136.105
+cast_shadow = true
+ray_tracing = false
+
+[hs_grass1]
+mode = ADD
+category = props
+mesh = cordon_hd\hs_grass1
+position = -169.928,-20.258,-127.842
+cast_shadow = true
+ray_tracing = false
+
+[hs_grass2]
+mode = ADD
+category = props
+mesh = cordon_hd\hs_grass2
+position = -177.235,-20.255,-132.218
+cast_shadow = true
+ray_tracing = false
+
+[hs_grass3]
+mode = ADD
+category = props
+mesh = cordon_hd\hs_grass3
+position = -163.025,-20.257,-132.618
+cast_shadow = true
+ray_tracing = false
+
+[hs_leaves]
+mode = ADD
+category = props
+mesh = cordon_hd\hs_leaves
+position = -169.926,-20.187,-138.643
+cast_shadow = true
+ray_tracing = false
+
+[tcase0]
+mode = ADD
+category = props
+lod_group = exterior
+mesh = cordon_hd\tcase
+position = -166.55800,-18.41300,-136.06000
+cast_shadow = true
+ray_tracing = true
+rt_proxy = cordon_hd\tcase_rt
+
+[tfiligree0]
+mode = ADD
+category = props
+lod_group = exterior
+mesh = cordon_hd\tfiligree
+position = -166.55800,-18.41300,-136.06000
+cast_shadow = true
+ray_tracing = false
+
+[tcase1]
+mode = ADD
+category = props
+lod_group = exterior
+mesh = cordon_hd\tcase
+position = -164.55800,-18.41300,-136.06000
+cast_shadow = true
+ray_tracing = true
+rt_proxy = cordon_hd\tcase_rt
+
+[tfiligree1]
+mode = ADD
+category = props
+lod_group = exterior
+mesh = cordon_hd\tweather
+position = -164.55800,-18.41300,-136.06000
+cast_shadow = true
+ray_tracing = false
+
+[tglass0]
+mode = ADD
+category = clutter
+lod_group = exterior
+mesh = cordon_hd\tglass0
+position = -166.55800,-18.41300,-135.99000
+cast_shadow = false
+ray_tracing = false
+
+[tglass1]
+mode = ADD
+category = clutter
+lod_group = exterior
+mesh = cordon_hd\tglass1
+position = -164.55800,-18.41300,-135.99000
+cast_shadow = false
+ray_tracing = false
+
+[tglass2]
+mode = ADD
+category = clutter
+lod_group = exterior
+mesh = cordon_hd\tglass2
+position = -171.50800,-18.41300,-138.97600
+cast_shadow = false
+ray_tracing = false
+
+[tbars]
+mode = ADD
+category = props
+lod_group = exterior
+mesh = cordon_hd\tbars
+position = -171.50800,-18.41300,-138.97500
+cast_shadow = true
+ray_tracing = true
+
+[tnails]
+mode = OVERLAY
+category = clutter
+lod_group = exterior
+mesh = cordon_hd\tnails
+position = -171.50800,-18.41300,-138.97500
+overlay_normal = 0,0,-1
+overlay_point = -171.508,-18.413,-138.963
+
+[tstrip]
+mode = ADD
+category = props
+lod_group = exterior
+mesh = cordon_hd\tstrip
+position = -166.00000,-19.00000,-136.00000
+cast_shadow = true
+ray_tracing = true
+
+[tfallen]
+mode = ADD
+category = props
+lod_group = exterior
+mesh = cordon_hd\tfallen
+position = -166.00000,-20.30000,-137.00000
+cast_shadow = true
+ray_tracing = true
+
+[tdry]
+mode = ADD
+category = props
+lod_group = exterior
+mesh = cordon_hd\tdry
+position = -165.442,-20.193,-136.334
+cast_shadow = true
+ray_tracing = false
+
+[porch_boards]
+mode = ADD
+category = architectural
+lod_group = interior
+mesh = cordon_hd\porch_boards
+position = -170.108,-18.625,-137.408
+cast_shadow = true
+ray_tracing = true
+
+[porch_boards_pins]
+mode = ADD
+category = clutter
+lod_group = interior
+mesh = cordon_hd\porch_boards_pins
+position = -170.108,-18.625,-137.408
+cast_shadow = true
+ray_tracing = false
+
+[porch_paper]
+mode = ADD
+category = architectural
+lod_group = interior
+mesh = cordon_hd\porch_paper
+position = -170.11,-18.154,-136.256
+cast_shadow = true
+ray_tracing = true
+
+[porch_paper_moulding]
+mode = ADD
+category = architectural
+lod_group = interior
+mesh = cordon_hd\porch_paper_moulding
+position = -170.11,-18.154,-136.256
+cast_shadow = true
+ray_tracing = true
+
+[porch_paper_wire]
+mode = ADD
+category = clutter
+lod_group = interior
+mesh = cordon_hd\porch_paper_wire
+position = -170.11,-18.154,-136.256
+cast_shadow = true
+ray_tracing = false
+
+[porch_paper_flakes]
+mode = ADD
+category = clutter
+lod_group = interior
+mesh = cordon_hd\porch_paper_flakes
+position = -170.11,-18.154,-136.256
+cast_shadow = true
+ray_tracing = false
+
+[porch_runner]
+mode = ADD
+category = architectural
+lod_group = interior
+mesh = cordon_hd\s_porch_runner
+position = -170.071,-19.957,-136.587
+cast_shadow = true
+ray_tracing = true
+legacy_mesh = cordon_hd\porch_runner
+
+[porch_pail]
+mode = ADD
+category = architectural
+lod_group = interior
+mesh = cordon_hd\porch_pail
+position = -171.678,-19.844,-136.44
+cast_shadow = true
+ray_tracing = true
+
+[porch_fall]
+mode = ADD
+category = clutter
+lod_group = interior
+mesh = cordon_hd\porch_fall
+position = -170.097,-19.977,-137.347
+cast_shadow = true
+ray_tracing = false
+
+[porch_drift]
+mode = ADD
+category = clutter
+lod_group = interior
+mesh = cordon_hd\porch_drift
+position = -170.108,-18.629,-137.39
+cast_shadow = true
+ray_tracing = false
+
+[porch_entry]
+mode = ADD
+category = architectural
+lod_group = interior
+mesh = cordon_hd\porch_entry
+position = -170.108,-18.742,-137.5
+cast_shadow = true
+ray_tracing = true
+
+[porch_entry_chips]
+mode = ADD
+category = clutter
+lod_group = interior
+mesh = cordon_hd\porch_entry_chips
+position = -170.108,-18.742,-137.5
+cast_shadow = true
+ray_tracing = false
+
+[tinbars]
+mode = ADD
+category = architectural
+lod_group = exterior
+mesh = cordon_hd\tinbars
+position = -171.50800,-18.41300,-138.97500
+cast_shadow = true
+ray_tracing = true
+
+; The level bakes this rifle in with the UVs of an older model. The world model
+; that belongs to wpn_svd.dds takes its place. It is a repair, so it is marked to
+; stay on when HD interiors are switched off.
+[rack_svd]
+mode = REPLACE
+mesh = level_props\wpn_svd_rack
+category = architectural
+lod_group = exterior
+target_texture = wpn\wpn_svd
+target_min = -242.5228, -23.3937, -136.0202
+target_max = -241.4994, -23.2021, -135.9612
+position = -242.2759, -23.3980, -135.9880
+rotation = 0.657, 90, 0
+
+; The same repair for three grenades: their texture was replaced by one with
+; another layout. The pack's own RGD-5 lies in the same poses.
+[shelf_rgd5]
+mode = REPLACE
+mesh = level_props\rgd5_shelf
+category = architectural
+lod_group = exterior
+target_texture = wpn\wpn_grenade
+target_min = -241.0488, -22.9013, -134.6573
+target_max = -240.8579, -22.8187, -134.3354
+position = -241.0435, -22.8565, -134.4879

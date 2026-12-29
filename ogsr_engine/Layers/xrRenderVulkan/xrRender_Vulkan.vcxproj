@@ -104,6 +104,7 @@
     <ClInclude Include="vk_UIPipeline.h" />
     <ClInclude Include="vk_ui_shader.h" />
     <ClInclude Include="vk_Visual.h" />
+    <ClInclude Include="vk_hd_decor.h" />
     <ClInclude Include="vk_ModelPool.h" />
     <ClInclude Include="vk_FBasicVisual.h" />
     <ClInclude Include="vk_pass_context.h" />
@@ -133,6 +134,7 @@
     <ClInclude Include="vk_pass_tonemap.h" />
     <ClInclude Include="vk_pass_bloom.h" />
     <ClInclude Include="vk_ddgi.h" />
+    <ClInclude Include="vk_ddgi_indoor.h" />
     <ClInclude Include="vk_gi_froxel.h" />
     <ClInclude Include="vk_gi_probe.h" />
     <ClInclude Include="vk_pass_gather.h" />
@@ -147,6 +149,8 @@
     <ClInclude Include="vk_rr_guides.h" />
     <ClInclude Include="vk_dlss.h" />
     <ClInclude Include="vk_fsr.h" />
+    <ClInclude Include="vk_fsr_dll.h" />
+    <ClInclude Include="vk_fsr1.h" />
     <ClInclude Include="vk_sl.h" />
     <ClInclude Include="vk_gpu_particles.h" />
     <ClInclude Include="vk_parallel.h" />
@@ -163,6 +167,8 @@
     <ClInclude Include="vk_instance_gpu.h" />
     <ClInclude Include="vk_world_gpu.h" />
     <ClInclude Include="vk_clustered.h" />
+    <ClInclude Include="vk_lamp_rays.h" />
+    <ClInclude Include="vk_surface_rays.h" />
     <ClInclude Include="vk_color_space.h" />
     <ClInclude Include="vk_ibl.h" />
     <ClInclude Include="vk_clouds.h" />
@@ -181,6 +187,8 @@
     <ClCompile Include="vk_instance_gpu.cpp" />  <!-- GPU-driven instanced rigid casters (host/editor scenes) -->
     <ClCompile Include="vk_world_gpu.cpp" />
     <ClCompile Include="vk_clustered.cpp" />
+    <ClCompile Include="vk_lamp_rays.cpp" />
+    <ClCompile Include="vk_surface_rays.cpp" />
     <ClCompile Include="vk_ibl.cpp" />          <!-- sky specular IBL prefilter (compute) -->
     <ClCompile Include="vk_clouds.cpp" />       <!-- volumetric cloud noise bake (compute) -->
     <ClCompile Include="vk_volumetrics.cpp" />
@@ -223,6 +231,10 @@
     <ClCompile Include="vk_Visual.cpp" />
     <ClCompile Include="vk_ModelPool.cpp" />
     <ClCompile Include="rvk_loader.cpp" />
+    <ClCompile Include="vk_hd_decor.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="vk_pass_world.cpp" />
     <ClCompile Include="vk_pass_sky.cpp" />
     <ClCompile Include="vk_scene_color.cpp" />
@@ -233,6 +245,7 @@
     <ClCompile Include="vk_gi_probe.cpp" />
     <ClCompile Include="vk_hom.cpp" />
     <ClCompile Include="vk_hzb_readback.cpp" />
+    <ClCompile Include="vk_bad_value.cpp" />
     <ClCompile Include="vk_pass_gather.cpp" />
     <ClCompile Include="vk_wrc.cpp" />
     <ClCompile Include="vk_pass_rtao.cpp" />
@@ -245,6 +258,8 @@
     <ClCompile Include="vk_rr_guides.cpp" />
     <ClCompile Include="vk_dlss.cpp" />
     <ClCompile Include="vk_fsr.cpp" />
+    <ClCompile Include="vk_fsr_dll.cpp" />
+    <ClCompile Include="vk_fsr1.cpp" />
     <ClCompile Include="vk_sl.cpp" />
     <ClCompile Include="vk_gpu_particles.cpp" />
     <ClCompile Include="vk_gpu_particles_translate.cpp" />

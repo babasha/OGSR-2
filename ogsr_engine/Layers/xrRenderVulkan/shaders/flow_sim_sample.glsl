@@ -71,25 +71,4 @@ vec3 waterDebugColor(vec3 wp, int mode)
     return (d < 0.005) ? vec3(0.02) : c;
 }
 
-// Travelling surface waves ALONG the water flow (downhill). xz normal perturbation.
-vec2 flowWaves(vec3 wp, float t)
-{
-    float d = simWater(wp);
-    if (d < 0.003) return vec2(0.0);
-    float e = 0.6;
-    float sx1 = groundHm(wp + vec3( e,0,0)) + simWater(wp + vec3( e,0,0));
-    float sx0 = groundHm(wp + vec3(-e,0,0)) + simWater(wp + vec3(-e,0,0));
-    float sz1 = groundHm(wp + vec3(0,0, e)) + simWater(wp + vec3(0,0, e));
-    float sz0 = groundHm(wp + vec3(0,0,-e)) + simWater(wp + vec3(0,0,-e));
-    vec2 flow = -vec2(sx1 - sx0, sz1 - sz0);
-    float spd = length(flow);
-    if (spd < 1e-4) return vec2(0.0);
-    vec2 dir = flow / spd;
-    float along = dot(wp.xz, dir);
-    float w = sin(along * 7.0  - t * (2.0 + spd * 30.0))
-            + 0.5 * sin(along * 16.0 - t * (3.5 + spd * 50.0) + 1.3);
-    float amp = clamp(spd * 6.0, 0.0, 1.0) * clamp(d * 8.0, 0.0, 1.0);
-    return dir * (w * amp * 0.5);
-}
-
 #endif // FLOW_SIM_SAMPLE_GLSL

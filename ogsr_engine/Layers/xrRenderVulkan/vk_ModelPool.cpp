@@ -7,8 +7,10 @@
 
 #include "stdafx.h"
 #include "vk_ModelPool.h"
+#include "vk_pass_lightcones.h"
 #include "CRender_Vulkan.h"  // forward-decl for `friend class CRender`
 #include "../../xr_3da/fmesh.h"  // ogf_header
+#include "../../xr_3da/IGame_Persistent.h"  // RegisterModel
 #include "../../xr_3da/SkeletonMotions.h"  // g_pMotionsContainer
 #include "../../xrCore/load_prof.h"         // per-spawn breakdown (model.read/load/dup/pool)
 #include <unordered_set>  // DeleteQueue() dedup (avoid double-free on duplicate queue entries)
@@ -187,6 +189,9 @@ vkRender_Visual* vkModelPool::Instance_Load(LPCSTR N, IReader* data, BOOL allow_
         V->Load(name, file_data, 0);
     }
 
+    // Bones get their game material here. Without it every body is material 0 and a bullet in it raises brick dust.
+    g_pGamePersistent->RegisterModel(V);
+
     // Register if requested
     if (allow_register)
     {
@@ -205,9 +210,10 @@ void vkModelPool::Instance_Register(LPCSTR N, vkRender_Visual* V)
 {
     std::lock_guard<std::recursive_mutex> poolLock(m_Mx);
     // Check if already registered
+    const shared_str key(N);
     for (auto& def : Models)
     {
-        if (def.name == N)
+        if (def.name == key)
         {
             // Already exists
             return;
@@ -216,7 +222,7 @@ void vkModelPool::Instance_Register(LPCSTR N, vkRender_Visual* V)
 
     // Add to models
     ModelDef def;
-    def.name = N;
+    def.name = key;
     def.model = V;
     def.refs = 1;
     Models.push_back(def);
@@ -234,9 +240,10 @@ vkRender_Visual* vkModelPool::Instance_Find(LPCSTR N)
 
     _strlwr(name);
 
+    const shared_str key(name);
     for (auto& def : Models)
     {
-        if (def.name == name)
+        if (def.name == key)
         {
             return def.model;
         }
@@ -262,14 +269,16 @@ vkRender_Visual* vkModelPool::Create(LPCSTR name, IReader* data, bool assert_on_
     _strlwr(low_name);
 
     // 1. Check pool for cached instance
-    POOL_IT it = Pool.find(low_name);
+    const shared_str poolKey(low_name);
+    POOL_IT it = Pool.find(poolKey);
     if (it != Pool.end())
     {
         // Reuse from pool
         vkRender_Visual* V = it->second;
         Pool.erase(it);
+        V->lightsRetired.store(false);
         V->Spawn();
-        Registry.insert(std::make_pair(V, low_name));
+        Registry.insert(std::make_pair(V, poolKey));
         return V;
     }
 
@@ -317,12 +326,12 @@ vkRender_Visual* vkModelPool::Create(LPCSTR name, IReader* data, bool assert_on_
     }
 
     // 5. Register instance
-    Registry.insert(std::make_pair(V, low_name));
+    Registry.insert(std::make_pair(V, poolKey));
 
     // 6. Increment reference count
     for (auto& def : Models)
     {
-        if (def.name == low_name)
+        if (def.name == poolKey)
         {
             def.refs++;
             break;
@@ -374,6 +383,10 @@ void vkModelPool::Delete(vkRender_Visual*& V, BOOL bDiscard)
 {
     std::lock_guard<std::recursive_mutex> poolLock(m_Mx);
     if (!V) return;
+
+    // Draw packets can outlive the object. End illumination without freeing the model.
+    V->lightsRetired.store(true);
+    VK::SynthCones::Retire(V);
 
     // Add to deletion queue
     ModelsToDelete.push_back(V);

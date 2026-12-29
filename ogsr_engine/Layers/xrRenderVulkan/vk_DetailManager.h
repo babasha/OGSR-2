@@ -18,6 +18,7 @@
 // See `memory/vulkan_grass_port_plan.md` for the full plan.
 
 #pragma once
+#include <memory>
 #include "vk_render_view.h"
 #include "vk_core.h"
 #include "vk_buffer.h"
@@ -117,8 +118,7 @@ struct DetailGenPushConstants
 };
 static_assert(sizeof(DetailGenPushConstants) == 224, "Gen push must be 224 B");
 
-// Generator UBO (64 B) — params that don't fit in push. Mapped host-visible
-// and rewritten each frame (or on level load if unchanging).
+// Generator UBO (64 B), updated on the graphics queue.
 struct DetailGenUBO
 {
     float hmOriginX, hmOriginZ;
@@ -188,6 +188,7 @@ static_assert(sizeof(HZBBuildPush) == 32, "HZB build push must be 32 B");
 class CDetailManager
 {
 public:
+    void RequestSunGrass();
     struct SSwingValue
     {
         float rot1 = 0.0f, rot2 = 0.0f;
@@ -241,6 +242,7 @@ private:
     DetailGfxPushConstants m_GfxConstants{};
     struct FrameState
     {
+        DetailGenUBO gen{};
         int  slotMinSX     = 0;
         int  slotMinSZ     = 0;
         int  slotCountX    = 0;
@@ -283,7 +285,7 @@ private:
     VK::CVulkanBuffer* m_VisibleSSBO   = nullptr;     // m_OutputCapacity × 64 B (auto-grows)
     VK::CVulkanBuffer* m_IndirectCmdBuf= nullptr;     // 64 × 20 B
     VK::CVulkanBuffer* m_AtomicCounters= nullptr;     // 132 × 4 B ([64..127] = per-type overflow-drop counters)
-    VK::CVulkanBuffer* m_GenUBO        = nullptr;     // 64 B host-visible
+    VK::CVulkanBuffer* m_GenUBO        = nullptr;     // 64 B, updated by transfer
     // Live output capacity (instances). Starts at GPU_OUTPUT_CAPACITY; Render
     // grows m_VisibleSSBO when the gen reports section overflow (grass holes).
     u32                m_OutputCapacity  = GPU_OUTPUT_CAPACITY;
@@ -350,6 +352,7 @@ private:
     u32             m_HZBWidth        = 0;                // mip0 dims
     u32             m_HZBHeight       = 0;
     u32             m_HZBMipCount     = 0;
+    u32             m_HZBDepthGeneration = 0;
     VkExtent2D      m_HZBDepthExtent  = { 0, 0 };         // depth extent HZB was sized for (resize detect)
     bool            m_bHZBLayoutInit  = false;            // HZB transitioned UNDEFINED→GENERAL once
     u32             m_HZBBuiltFrame   = 0xFFFFFFFFu;      // RV().frameIndex the pyramid was last built (build-once-per-frame guard)
@@ -375,8 +378,11 @@ private:
     // r_grass_prepass: depth-only twin (detail_depth.frag, colour masked) and the two
     // lit pipelines with depth test but NO write, so early-Z survives the cutout discard.
     VkPipeline             m_GfxPipelineDepth  = VK_NULL_HANDLE;
+    VkPipeline             m_GfxPipelineTagged = VK_NULL_HANDLE;   // the same into depth + normal G-buffer
     VkPipeline             m_GfxPipelineNoZW   = VK_NULL_HANDLE;
     VkPipeline             m_GfxPipelineInstNoZW = VK_NULL_HANDLE;
+    VkPipeline             m_GfxPipelineDebug = VK_NULL_HANDLE;   // r_grass_debug views, built on first use
+    VkShaderModule         m_DebugVS = VK_NULL_HANDLE, m_DebugFS = VK_NULL_HANDLE;
     VkPipelineLayout       m_GfxPipelineLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout  m_GfxDescLayout     = VK_NULL_HANDLE;
     VkDescriptorPool       m_GfxDescPool       = VK_NULL_HANDLE;
@@ -417,6 +423,11 @@ public:
     void GenerateEarly(VK::FrameContext& ctx);   // nfs41: the generation half of Render, at the frame start
     void RenderDraw(VK::FrameContext& ctx, u32 nObj, u32 sectionSize);   // nfs41: the draw half of Render
     bool m_GenOnly = false;                      // nfs41: Render stops before the draw
+    // Lamp rays: lay the grass depth before the world is shaded, so a blade gets its
+    // own ray and casts on its neighbours. Render then only shades. False: not drawn.
+    bool DrawDepthEarly(VK::FrameContext& ctx, VkImage normalImage, VkImageView normalView);
+    u32  m_ColorFrame = 0xFFFFFFFFu;
+    u32  m_DepthEarlyFrame = 0xFFFFFFFFu;
     u32  m_GenEarlyFrame = 0xFFFFFFFFu;          // nfs41: frame whose generation already ran
     int  GenMode() const;                        // r_grass_gen, clamped to the pipelines that exist
 
@@ -456,6 +467,7 @@ public:
     // the finished depth so the LATER consumers of this frame's pyramid — the
     // tree cull, grass gen, lod_cull — see the complete scene rather than a
     // half-drawn one. Two reductions cost ~0.09 ms each (measured 13-08).
+    void        EnsureHZBExtent();
     void        BuildHZBForFrame(struct VK::FrameContext& ctx, bool force = false)
     {
         if (force) m_HZBBuiltFrame = 0xFFFFFFFFu;
@@ -514,7 +526,11 @@ private:
     void CreateGpuGenPipeline();
     void DestroyGpuGenPipeline();
     void CreateGfxPipeline();
+    VkPipeline DebugPipeline();
     void DestroyGfxPipeline();
+    struct SunGrass;
+    std::shared_ptr<SunGrass> m_sunGrass;
+    VkPipeline BindSunGrass(VkCommandBuffer cmd, bool writeDepth, bool rr);
     void CreateMotionPipeline();    // lazy grass MV overlay pipeline (detail_motion.*)
     void DestroyMotionPipeline();
     void LoadDetailTextures();
@@ -537,6 +553,7 @@ private:
     u32 m_LastActorFrame = 0xFFFFFFFFu;
     void ExtractFrustumPlanes(const Fmatrix& vp, Fvector4 planes[6]) const;
     void UpdateGenDescriptors();   // rebinds when textures might rotate
+    xr_vector<std::pair<VkPipeline, VkPipeline>> m_FoliageRR;
 };
 
 }  // namespace VK

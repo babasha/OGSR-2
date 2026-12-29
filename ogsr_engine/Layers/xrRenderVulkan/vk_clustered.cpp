@@ -11,6 +11,7 @@
 #include "stdafx.h"
 #include "vk_descriptors.h"     // VK::DescriptorWriter
 #include "vk_clustered.h"
+#include "vk_barriers.h"        // VK::MemBarrier
 #include "vk_buffer.h"           // CVulkanBuffer
 #include "vk_command_buffer.h"   // CVulkanCommandManager::FRAMES_IN_FLIGHT
 #include "vk_shaders.h"          // g_ShaderManager (SPIR-V loader)
@@ -24,7 +25,7 @@ namespace VK { namespace Clustered {
 namespace {
     constexpr u32 kFramesInFlight = CVulkanCommandManager::FRAMES_IN_FLIGHT;
     constexpr VkDeviceSize kLightStride =
-        (sizeof(Lights::GpuLight) * Lights::kMaxClusterLights + 255) & ~VkDeviceSize(255);
+        ((sizeof(Lights::GpuLight) + sizeof(Beam)) * Lights::kMaxClusterLights + 255) & ~VkDeviceSize(255);
 
     bool s_inited = false, s_failed = false, s_ready = false;
 
@@ -49,14 +50,6 @@ namespace {
         float proj[4];    // tanX, tanY, near, far
         float misc[4];    // numLights, logFarNear, 0, 0
     };
-
-    void MemBarrier(VkCommandBuffer cmd, VkAccessFlags src, VkAccessFlags dst,
-                    VkPipelineStageFlags ss, VkPipelineStageFlags ds)
-    {
-        VkMemoryBarrier b{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        b.srcAccessMask = src; b.dstAccessMask = dst;
-        vkCmdPipelineBarrier(cmd, ss, ds, 0, 1, &b, 0, nullptr, 0, nullptr);
-    }
 }
 
 GridZ DeriveGridZ(const ProjTerms& pt)
@@ -94,8 +87,17 @@ bool Init()
     // Device-local grid + index list (written by compute, read by the fragments).
     s_grid.Create((VkDeviceSize)kClusters * sizeof(u32),
                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
-    s_indices.Create((VkDeviceSize)kClusters * kMaxPerCluster * sizeof(u32),
-                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+    s_indices.Create((VkDeviceSize(kClusters) * kMaxPerCluster + kReceiverCapacity) * sizeof(u32),
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+    if (!s_grid.IsValid() || !s_indices.IsValid()) {
+        Msg("![VK Clustered] grid or index buffer allocation failed");
+        s_lights.Destroy();
+        s_grid.Destroy();
+        s_indices.Destroy();
+        s_lightsMapped = nullptr;
+        s_failed = true;
+        return false;
+    }
 
     // Compute set layout: 0 = lights (in), 1 = grid (out), 2 = indices (out).
     constexpr auto kSSBO = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -127,13 +129,15 @@ bool Init()
 
 bool Ready() { return s_ready && !s_failed; }
 
-void UploadLights(const Lights::FrameLights& fl, u32 slot)
+void UploadLights(const Lights::FrameLights& fl, const Beam* beam, u32 slot)
 {
     if (!s_inited) Init();
     if (!s_ready || !s_lightsMapped) return;
     if (slot >= kFramesInFlight) slot = 0;
     const u32 n = (fl.count < Lights::kMaxClusterLights) ? fl.count : Lights::kMaxClusterLights;
     if (n) memcpy(s_lightsMapped + size_t(slot) * kLightStride, fl.gpu, sizeof(Lights::GpuLight) * n);
+    if (n) memcpy(s_lightsMapped + size_t(slot) * kLightStride + sizeof(Lights::GpuLight) * Lights::kMaxClusterLights, beam, sizeof(Beam) * n);
+    if (n) s_lights.Flush();
 }
 
 void Cull(VkCommandBuffer cmd, const ProjTerms& pt, const Fvector& eye,
@@ -147,7 +151,7 @@ void Cull(VkCommandBuffer cmd, const ProjTerms& pt, const Fvector& eye,
     // WAR guard: this frame's compute writes wait for the PREVIOUS frame's
     // fragment reads of the shared grid/index buffers (single queue, ordered).
     MemBarrier(cmd, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+               (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_layout, 0, 1, &s_set[slot], 0, nullptr);
@@ -167,7 +171,7 @@ void Cull(VkCommandBuffer cmd, const ProjTerms& pt, const Fvector& eye,
 
     // Compute writes → fragment reads (color pass) of grid/indices.
     MemBarrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
 
     // Throttled confirmation the cull runs — only with r_clustered_debug (keeps the
     // log clean in normal use). First dispatch + every ~3 s @ 60 fps.
@@ -183,7 +187,7 @@ void Cull(VkCommandBuffer cmd, const ProjTerms& pt, const Fvector& eye,
 
 VkBuffer     GetLightsHandle(u32 slot) { return s_lights.GetHandle(); (void)slot; }
 VkDeviceSize GetLightsOffset(u32 slot) { return kLightStride * (slot < kFramesInFlight ? slot : 0); }
-VkDeviceSize GetLightsRange()          { return sizeof(Lights::GpuLight) * Lights::kMaxClusterLights; }
+VkDeviceSize GetLightsRange()          { return (sizeof(Lights::GpuLight) + sizeof(Beam)) * Lights::kMaxClusterLights; }
 VkBuffer     GetGridHandle()           { return s_grid.GetHandle(); }
 VkBuffer     GetIndicesHandle()        { return s_indices.GetHandle(); }
 

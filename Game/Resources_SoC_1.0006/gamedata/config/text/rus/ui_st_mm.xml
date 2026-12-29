@@ -200,6 +200,9 @@
 	<string id="ui_mm_need_restart">
 		<text>Изменения вступят в силу только после перезагрузки игры</text>
 	</string>
+	<string id="ui_mm_switch_no_vsm">
+		<text>Полные тени не работают с пресетом Switch: он рисует мир упрощённым освещением и берёт только свои дешёвые тени солнца. Выберите пресет Low или выше.</text>
+	</string>
 	<string id="hint_name_text">
 		<text>Описание настроек</text>
 	</string>
@@ -706,7 +709,7 @@
 		<text>Частота 60Гц - rs_refresh_60hz</text>
 	</string>
 	<string id="video_settings_name_19">
-		<text>Тип сглаживания - r_aa_mode</text>
+		<text>Апскейлер и качество - r_upscaler, r_upscale_quality</text>
 	</string>
 	<string id="video_settings_name_20">
 		<text>Резкость после сглаживания - r_aa_cas</text>
@@ -905,7 +908,7 @@
 		<text>Эта настройка заставляет игру всегда использовать видеорежим с частотой обновления экрана 60 Герц. Настройка полезна для обладателей мониторов, у которых игра при запуске неверно определяет частоту обновления экрана. Однако, включать эту настройку рекомендуется только если у вас есть такая проблема. В некоторых редких случаях включение этой настройки может вызывать лаги в полноэкранном режиме.</text>
 	</string>
 	<string id="video_settings_desc_19">
-		<text>Эта настройка переключает тип сглаживания. Доступны NVIDIA DLSS (Deep learning super sampling), AMD FSR2 (FidelityFX Super Resolution), TAA (Temporal anti-aliasing), SMAA (Subpixel Morphological AntiAliasing). \n \nNVIDIA DLSS (сглаживание с алгоритмами глубокого обучения) - это революционная технология рендеринга на базе искусственного интеллекта, которая улучшает качество графики благодаря использованию специализированных тензорных ядер в видеокартах GeForce RTX. В десктопных и мобильных видеокартах технология стала доступна с приходом серии RTX20. Сглаживание с использованием DLSS даёт результат превосходящий по качеству MSAA 8x, при этом не вызывает просадок производительности. \n \nFSR - менее требовательный и менее качественный аналог от AMD. FSR 2.0 поддерживают все видеокарты AMD от серии RX 400 и новее, а также видеокарты NVIDIA от 1000 серии.</text>
+		<text>Апскейлер рисует сцену мельче и восстанавливает её до разрешения экрана. DLSS 4 и DLSS 4.5 работают только на видеокартах NVIDIA RTX. FSR 3.1 работает на любой видеокарте. FSR 1 самый дешёвый: растягивает один кадр и не сглаживает. \n \nКачество: во сколько раз сцена меньше экрана по каждой стороне - нативное 1.0, качество 1.5, баланс 1.7, производительность 2.0, ультра 3.0.</text>
 	</string>
 	<string id="video_settings_desc_20">
 		<text>""</text>
@@ -1041,4 +1044,40 @@
 		<text>Если включен DLSS или FSR, эта настройка регулирует масштабирование изображения в 3D прицеле для улучшения его чёткости. %c[yellow] \nПри значении 1 изображение не масштабируется. %c[green] \nОптимальное значение: 2. %c[red] \nПри значениях больше 2 может заметно падать FPS.</text>
 	</string>
 
+	<string id="ui_mm_r_upscaler">
+		<text>Апскейлер</text>
+	</string>
+	<string id="ui_mm_r_upscale_quality">
+		<text>Качество</text>
+	</string>
+	<string id="native">
+		<text>Нативное (DLAA)</text>
+	</string>
+	<string id="quality">
+		<text>Качество</text>
+	</string>
+	<string id="balanced">
+		<text>Баланс</text>
+	</string>
+	<string id="performance">
+		<text>Производительность</text>
+	</string>
+	<string id="ultra_perf">
+		<text>Ультра</text>
+	</string>
+	<string id="dlss4">
+		<text>DLSS 4</text>
+	</string>
+	<string id="dlss45">
+		<text>DLSS 4.5</text>
+	</string>
+	<string id="fsr1">
+		<text>FSR 1</text>
+	</string>
+	<string id="fsr31">
+		<text>FSR 3.1</text>
+	</string>
+	<string id="fsr41">
+		<text>FSR 4.1</text>
+	</string>
 </string_table>

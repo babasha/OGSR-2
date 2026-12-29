@@ -109,7 +109,8 @@ void CRenderDevice::Initialize()
         AdjustWindowRect(&rc, dwStyle, FALSE);
 
         // Create the render window
-        m_hWnd = CreateWindow /*Ex*/ ( // WS_EX_TOPMOST,
+        extern bool BackgroundRun(); // device.cpp, XROS_BACKGROUND
+        m_hWnd = CreateWindowEx(BackgroundRun() ? WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW : 0, // WS_EX_TOPMOST,
             wndclass, "OGSR Engine", dwStyle,
             /*rc.left, rc.top, */ CW_USEDEFAULT, CW_USEDEFAULT, (rc.right - rc.left), (rc.bottom - rc.top), 0L, 0, hInstance, 0L);
         gGameWindow = m_hWnd;

@@ -130,10 +130,15 @@ void main()
     // a metre further and drew as a square floating over the yard. Measured per
     // texel out of the pool mask, that same well reads 2 m and goes flat.
     const float fetch = waterLocalFetch(wp.xz, pc.basin.x);
+    vec2 chop = vec2(0.0);
     if (W.p5.w > 0.0 && edge > 0.0) {
         const float dist = distance(wp, W.p8.xyz);
-        const vec4  f    = waterField(wp.xz, dist, fetch, calm);
+        vec4 spectrum;
+        vec4 f = waterField(wp.xz, dist, fetch, calm, spectrum);
+        chop = spectrum.xz * W.p12.w;
         wp.y += f.x * W.p5.w * edge;
+    } else if (edge > 0.0) {
+        chop = waterFFTChop(wp.xz, fetch, calm);
     }
     // THE BREAK, as geometry. The crest has to be a shape you can see against the
     // sky and against the bank — a wave you can only read from its shading is the
@@ -171,7 +176,7 @@ void main()
     // spectral field is here — the analytic sum of sines cannot do it at any
     // amplitude, because the top of a sine is round no matter how tall it is.
     if (edge > 0.0)
-        wp.xz += waterFFTChop(wp.xz, fetch, calm) * edge;
+        wp.xz += chop * edge;
 
     vWorldPos   = wp;
     vNormal     = vec3(0.0, 1.0, 0.0);   // the FS builds the real normal from the wave slope

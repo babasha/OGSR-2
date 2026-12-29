@@ -8,7 +8,10 @@
 #ifndef SSFX_TREE_WIND_GLSL
 #define SSFX_TREE_WIND_GLSL
 
-layout(set = 0, binding = 1) uniform sampler2D s_waves;   // wind_wave.dds flow map
+#ifndef TREE_WAVE_BINDING
+#define TREE_WAVE_BINDING 1
+#endif
+layout(set = 0, binding = TREE_WAVE_BINDING) uniform sampler2D s_waves;   // wind_wave.dds flow map
 
 // xy = trunk XZ bend, z = gust factor (fed to the branch flutter).
 vec3 ssfxTrunk(vec3 pos, float H, vec2 dir, float speed, float phase,
@@ -52,7 +55,9 @@ vec3 ssfxTreeWind(uint windClass, vec3 worldPos, float H, float tc_y, vec2 dir,
                   float branchAnimSpeed, float trunkAnimSpeed, float bend, float flutterAmp,
                   float crownH)
 {
-    if (windClass == 2u) {
+    if ((windClass & 255u) == 2u) {
+        // Local low shrubs. Bound the relative tip motion on short cards.
+        if ((windClass & 256u)!=0u) flutterAmp=min(flutterAmp*.12,.55);
         if (crownH > 0.0) flutterAmp *= clamp(H / crownH, 0.0, 1.0);
         return ssfxBranches(worldPos, H, tc_y, dir, speed, phase, anim.xy, anim.z,
                             branchAnimSpeed, trunkAnimSpeed, bend, flutterAmp);

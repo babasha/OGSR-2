@@ -63,6 +63,13 @@ void CDetail::Load(IReader* S)
     static_assert(sizeof(fvfVertexIn) == 20, "fvfVertexIn must be 20 B");
     xr_vector<fvfVertexIn> rawVerts(vCount);
     S->r(rawVerts.data(), vCount * sizeof(fvfVertexIn));
+    // Match isLeaf() in detail_leaf.glsl. Mixed meshes keep the full shader.
+    m_HasLeafUV = false;
+    for (const auto& v : rawVerts)
+        if (v.u <= -8388608.f && v.v <= -8388608.f) {
+            m_HasLeafUV = true;
+            break;
+        }
 
     xr_vector<u16> indices(iCount);
     S->r(indices.data(), iCount * sizeof(u16));

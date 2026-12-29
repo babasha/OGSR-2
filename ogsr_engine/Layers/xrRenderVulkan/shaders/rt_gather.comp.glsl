@@ -45,7 +45,10 @@ struct RtGroup {
     float uvScale;    // SHORT2 -> UV (1/1024 statics, 1/2048 trees) — applied HERE
     uint  _pad0, _pad1, _pad2;
 };
+#include "hd_patch.glsl"
 const uint kGrpIB32 = 1u;
+const uint kGrpEntryMaterial = 8u;
+layout(std430, set = 0, binding = 7) readonly buffer EntryMaterials { uint materialOf[]; };
 
 layout(std430, set = 0, binding = 0) readonly buffer Metas   { Meta metas[]; };
 layout(std430, set = 0, binding = 1) readonly buffer SBase   { uint pageSlotBase[]; };
@@ -59,7 +62,7 @@ layout(push_constant) uniform PC {
     uint jobCount;
     uint triCap;    // soup capacity in triangles (bounds every write)
     uint flags;     // bit0 = the residency bits are real (else everything is resident)
-    uint _pad;
+    uint entryMaterials;
 } pc;
 const uint kHaveBits = 1u;
 
@@ -95,6 +98,11 @@ void main()
         live = (sb & 1u) != 0u;
     }
     const RtGroup g = groups[m.group];
+    uint material = g.mat;
+    if ((g.flags & kGrpEntryMaterial) != 0u) {
+        uint slot = materialOf[e];
+        material = slot < pc.entryMaterials ? slot : 0u;
+    }
     if (g.stride == 0u) live = false;          // group without a device address
 
     if (!live) {
@@ -123,6 +131,8 @@ void main()
         if (tri >= pc.triCap) break;
         const uint o = tri * 9u;
 
+        vec4 shapeSum=vec4(0.);
+        bool patchShape=vw==8u && uvw==6u && (g.flags&4u)!=0u && material<0x80000u;
         for (uint c = 0u; c < 3u; ++c) {
             const uint ii = idxBase + t * 3u + c;
             uint idx;
@@ -137,12 +147,25 @@ void main()
             outPos[o + c * 3u + 2u] = uintBitsToFloat(vb.w[v + 2u]);
             // SHORT2 -> UV -> half2. Scaling here is what lets one hit shader read
             // geometry from sources that quantise their texcoords differently.
+            if (patchShape) {
+                const uvec3 shifts=uvec3(0,8,16);
+                patchShape=hdNibbles(uvec3(vb.w[v+4u])>>shifts)==0xd52u;
+                shapeSum+=hdPatchWeights(hdNibbles(uvec3(vb.w[v+5u])>>shifts));
+            }
             const uint p = vb.w[v + uvw];
             vec2 uv = vec2(float(int(p << 16) >> 16), float(int(p) >> 16)) * g.uvScale;
-            if ((g.flags & 4u) != 0u)
+            // Both world layouts carry du/dv in tangent and binormal alpha.
+            if (vw == 8u && (uvw == 6u || uvw == 7u))
                 uv += vec2(vb.w[v+4u] >> 24u, vb.w[v+5u] >> 24u) * (g.uvScale / 255.0);
             outAttr[tri * 4u + 1u + c] = packHalf2x16(uv);
         }
-        outAttr[tri * 4u + 0u] = g.mat;
+        // The world ABI has one free field per face, not per vertex.
+        // Tag only compact slots. Keep the existing 52 bytes per triangle.
+        uint slot=material;
+        if (patchShape) {
+            uvec4 m=uvec4(round(shapeSum*(7./3.)));
+            slot |= 0x80000000u | ((m.x|(m.y<<3u)|(m.z<<6u)|(m.w<<9u))<<19u);
+        }
+        outAttr[tri * 4u + 0u] = slot;
     }
 }
