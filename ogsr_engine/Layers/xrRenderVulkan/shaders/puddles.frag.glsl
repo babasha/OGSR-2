@@ -156,10 +156,16 @@ void main()
                     // Smooth drainage over several terrain triangles, so
                     // standing water cannot end on a triangle diagonal.
                     // Take the steepest way down, not the difference of the two
-                    // banks: that one is zero on a crest, where nothing stands.
+                    // banks: that one is zero on a crest, where nothing stands. A pool
+                    // is under 4 cm deep and cannot hold beside a drop of 9.
                     vec2 lower=min(plus,minus);
                     float grade=max(center-min(lower.x,lower.y),0.0)/0.78;
-                    slope=(1.0-smoothstep(0.06,0.24,grade))*smoothstep(0.78,0.92,abs(Ng.y));
+                    slope=(1.0-smoothstep(0.02,0.12,grade))*smoothstep(0.78,0.92,abs(Ng.y));
+#ifndef RT_REFLECTIONS
+                    // A pit walled in on both axes is the inside of a bush, not ground.
+                    vec2 higher=max(plus,minus);
+                    slope*=1.0-smoothstep(0.25,0.45,min(higher.x,higher.y)-center);
+#endif
                     float breakup=vNoise(wp.xz*3.1+vec2(7.2,2.7));
                     height=max(0.0,height-0.18*breakup)*(1.0-ridge);
                 }
