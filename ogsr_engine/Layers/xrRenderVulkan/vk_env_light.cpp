@@ -12,6 +12,7 @@
 #include "CRender_Vulkan.h"
 #include "vk_DetailManager.h"
 #include "vk_env_light.h"
+#include "vk_pass_tonemap.h"                // Tonemap_EnclosureSample: is the camera under a roof
 #include "vk_color_space.h"                 // ColorSpace::Linearize* — sRGB→linear on upload (r_linear_color)
 #include "vk_buffer.h"                     // CVulkanBuffer
 #include "vk_descriptors.h"                // VK::DescriptorWriter / TDescriptorWriter
@@ -167,6 +168,9 @@ extern float ps_r_sky_turbidity;      // r_sky_turbidity
 extern float ps_r_sky_mie_g;          // r_sky_mie_g
 extern int   ps_r_sky_sun_from_atmo;  // r_sky_sun_from_atmo — derive sun_color from the model
 extern float ps_r_sky_sun_scale;      // r_sky_sun_scale — sun irradiance scale
+extern int   ps_r_vol_weather;        // r_vol_weather
+extern float ps_r_vol_w_air;          // r_vol_w_air
+extern float ps_r_vol_w_min;          // r_vol_w_min
 extern int   ps_r_sky_sh;             // r_sky_sh — diffuse sky irradiance via SH9 (0 = probe-mip fallback)
 extern float ps_r_sky_sh_ground;      // r_sky_sh_ground — below-horizon (ground bounce) weight in the projection
 
@@ -1009,6 +1013,44 @@ const Fvector& SunDirVisual()
     return ES().sunDirVisual;
 }
 
+// fog_distance is the only weather field that really tells a foggy cycle (80-140 m) from a clear one (440-520 m);
+// fog_density sits at 0.8-1.0 in all of them. Between 280 and 400 m (cloudy, rain) the air is the tuned one.
+// Shorter sight thickens it at any hour. Longer sight thins it only around midday: morning and evening air keeps
+// its body. r_vol_w_min is what the clearest noon keeps: fog never vanishes, it is what gives the frame depth and beams.
+AirState WeatherAir()
+{
+    AirState st{ 1.f, 0.f };
+    if (!ps_r_vol_weather || ps_r_vol_w_air <= 0.f || !g_pGamePersistent) return st;
+    const auto* E = ES().CurrentEnv;
+    if (!E) return st;
+    const auto ramp = [](float a, float b, float x) { const float t = std::clamp((x - a) / (b - a), 0.f, 1.f); return t * t * (3.f - 2.f * t); };
+    const float hour = E->exec_time / 3600.f;
+    const float dist = _max(E->fog_distance, 1.f);
+    float air = 1.f;
+    if (dist < 280.f)
+        air = _min(powf(280.f / dist, 1.2f), 3.f);   // an ordinary fog (108 m) is as thick as it gets, 32 m cycles included
+    else if (dist > 400.f) {
+        const float midday = ramp(8.f, 11.f, hour) * (1.f - ramp(15.f, 18.f, hour));
+        air = 1.f + (ps_r_vol_w_min - 1.f) * ramp(400.f, 440.f, dist) * midday;
+    }
+    st.air  = _max(powf(air, ps_r_vol_w_air), ps_r_vol_w_min);
+    // Dawn mist is for clear mornings: on top of a foggy cycle it whites out the first ten metres.
+    st.dawn = ramp(3.f, 5.5f, hour) * (1.f - ramp(7.f, 10.f, hour)) * _min(ps_r_vol_w_air, 1.f) * std::clamp(2.f - st.air, 0.f, 1.f);
+    return st;
+}
+
+float RoofShare()
+{
+    static float s_roof = 0.f;
+    static u32   s_frame = u32(-1);
+    if (s_frame != RV().frameIndex)
+        if (const float roof = VK::Tonemap_EnclosureSample(); roof >= 0.f) {   // -1: not traced yet this frame, hold
+            s_frame = RV().frameIndex;
+            s_roof += (roof - s_roof) * (1.f - expf(-_min(RV().fTimeDeltaReal, 0.1f) / 0.5f));
+        }
+    return s_roof;
+}
+
 Fvector3 AuxiliarySunRadiance(float r, float g, float b)
 {
     Fvector3 rgb, toSun;
@@ -1091,7 +1133,13 @@ static void ReadWeatherLighting(LightUBO& ub)
             // it reads as "fog that follows me" and why no r_vol_*/r_atmo knob ever
             // moved it. Needed as an A/B before judging the froxel layer, and as the
             // seam where the three systems eventually get unified.
-            const float fogScale = ps_r_fog_dist;
+            // The weather's own thickness pulls it closer or pushes it away together with the froxel fog. Never nearer than
+            // the cycle's authored distance, and a preset that closes the far plane with it (r_fog_dist 1) keeps it.
+            float fogScale = ps_r_fog_dist;
+            if (fogScale > 1.f) {
+                const float air = WeatherAir().air;
+                fogScale = _max(1.f, fogScale * powf(air + (1.f - air) * RoofShare(), -0.75f));   // a dark room is exposed up: haze shows there at three metres
+            }
             const float fn = E->fog_near * fogScale, ff = E->fog_far * fogScale;
             const float r  = (fogScale > 0.f && ff > fn + 1e-3f) ? 1.f / (ff - fn) : 0.f;
             if (r > 0.f) {

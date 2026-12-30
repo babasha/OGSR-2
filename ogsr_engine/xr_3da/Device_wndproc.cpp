@@ -13,7 +13,15 @@ bool CRenderDevice::on_message(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPara
         if (wParam == VK_F4)
             return (false);
 
-        // ⚠️Остальное по-прежнему съедаем (Alt в одиночку, F10, Alt+Enter), но
+        // Alt+Enter: окно <-> весь экран. Бит 30 — автоповтор удерживаемой клавиши.
+        extern bool g_ed_embedded;
+        if (wParam == VK_RETURN && !(lParam & (1 << 30)) && !g_ed_embedded && b_is_Ready && Console)
+        {
+            Console->Execute(psDeviceFlags.test(rsFullscreen) ? "rs_fullscreen off" : "rs_fullscreen on");
+            Console->Execute("vid_restart");
+        }
+
+        // ⚠️Остальное по-прежнему съедаем (Alt в одиночку, F10), но
         // ЯВНО присвоив result: в WndProc он объявлен без инициализации, и
         // `return true` без присваивания возвращал системе мусор со стека.
         result = 0;

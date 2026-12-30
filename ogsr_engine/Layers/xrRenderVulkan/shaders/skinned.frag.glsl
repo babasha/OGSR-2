@@ -46,6 +46,8 @@ float propLampSpec(vec3 N, vec3 wp, vec3 ld)
     float spec = sunSpec(N, V, ld, max((propKind == 6 || propKind == 8) ? 0.23 : 0.36, propRoughness), vec3(propF0)).r;
     return min(spec, (propKind == 6 || propKind == 8) ? 1.1 : 0.48) * max(dot(N, ld), 0.0);
 }
+#define LAMP_VERTEX_FACE
+vec3 lampFace;                    // the vertex normal: which side of the skin a lamp is on
 #include "light_shade.glsl"       // shadeDynLight/dynLights
 #include "rr_guides.glsl"         // DLSS Ray Reconstruction guide outputs (locations 1..3)
 // skinned.frag - forward skinned shading with the diffuse texture.
@@ -120,6 +122,22 @@ float gtaoVisSkinned()
 #include "surface_wear.glsl"
 #include "surface_layers.glsl"
 #include "flame_pulse.glsl"
+#include "wet_common.glsl"        // vNoise
+
+// Rain on what moves. x: how soaked, more on top than underneath. y: where water stands on it,
+// as drops and runs. One smooth film over everything looked like lacquer.
+vec2 rainOn(vec3 at, vec3 n, vec2 uv)
+{
+    float wet = clamp(L.rain_params.y, 0.0, 1.0);
+    if (wet < 0.005) return vec2(0.0);
+    wet *= rainVis(at);
+    float top = smoothstep(-0.3, 0.8, n.y);
+    float drops = 0.55 * vNoise(mat2(0.796,0.605,-0.605,0.796) * uv * 61.0)
+                + 0.45 * vNoise(mat2(-0.351,0.936,-0.936,-0.351) * uv * 173.0 + 3.7);
+    // Smaller than a pixel they would only sparkle.
+    float near = 1.0 - smoothstep(0.25, 0.8, max(length(dFdx(uv)), length(dFdy(uv))) * 173.0);
+    return vec2(wet * mix(0.45, 1.0, top), wet * mix(0.12, smoothstep(0.56, 0.84, drops + 0.12 * (top - 0.5)), near));
+}
 
 void main()
 {
@@ -281,12 +299,11 @@ void main()
             }
         }
         // Rain: they darken and gain a water sheen where the rain can reach them.
-        float wet = L.rain_params.y;
-        if (wet > 0.005) {
-            wet = clamp(wet * rainVis(hud ? L.eye_pos.xyz : v_wpos), 0.0, 1.0);
-            base.rgb *= 1.0 - max(L.rain_params.z, 0.0) * wet;
-            propRoughness = mix(propRoughness, 0.30, wet);
-        }
+        // Cloth drinks the water: it goes dark and stays matt, only what stands on it shines.
+        vec2 rain = rainOn(hud ? L.eye_pos.xyz : v_wpos, N, uv);
+        base.rgb *= 1.0 - max(L.rain_params.z, 0.0) * rain.x;
+        propRoughness = mix(propRoughness, min(propRoughness, 0.82), rain.x);
+        propRoughness = mix(propRoughness, min(propRoughness, 0.64), rain.y);
     } else if (propKind == 0 && (pc.skinMode & 128u) == 0u) {
         // Everything else that moves: the bolt, weapons and detectors in the hands or on an
         // NPC, doors, vehicles. Their gloss maps say what shines and what does not, read by
@@ -300,13 +317,12 @@ void main()
         if (pc.surfaceKind == 0u && pc.profile != 0u)
             surfaceMirror(pc.profile, base.rgb, gloss, textureLod(uTexBumpN, uv, 20.0).x,
                           base.rgb, propRoughness, materialF0, propSpec);
-        // Rain leaves a film of water, and water shines on anything.
         float wet = L.rain_params.y;
-        if (wet > 0.005) {
-            wet = clamp(wet * rainVis(hud ? L.eye_pos.xyz : v_wpos), 0.0, 1.0);
-            propRoughness = mix(propRoughness, min(propRoughness, 0.30), wet);
-            propSpec = mix(propSpec, 1.0, wet);
-        }
+        // Water shines on anything, where there is water: drops and runs, thin between them.
+        vec2 rain = rainOn(hud ? L.eye_pos.xyz : v_wpos, N, uv);
+        float film = max(rain.y, 0.2 * rain.x);
+        propRoughness = mix(propRoughness, min(propRoughness, 0.30), film);
+        propSpec = mix(propSpec, 1.0, film);
     } else if (propKind != 0) {
         float gloss;
         vec3 mapped = bumpNormal(N, v_wpos, uv, weathered ? (propKind == 2 ? 0.83 : 0.72) : (propKind == 2 ? 0.64 : 0.45), gloss);
@@ -362,6 +378,7 @@ void main()
     }
     vec3 lampLight = vec3(0.0);
     vec3 room = vec3(0.0);
+    float skySeen = 1.0;
     {
         vec3 bent = hud ? N : gtaoBentN(N);
         float visibility = hud ? 1.0 : gtaoVisSkinned();
@@ -380,10 +397,15 @@ void main()
             indirect = ddgiSurfaceAmbient(sky, v_wpos, N, normalize(v_nrm), bent, pc.hemi,
                                           visibility, ao, detail, flatK, unused);
         }
+        // pc.hemi is one number for the whole model. The field knows the walls and trees around it:
+        // the model mirrors no more of the sky than lights it.
+        const vec3 kLum = vec3(0.2126, 0.7152, 0.0722);
+        skySeen = min(1.0, dot(indirect, kLum) / max(dot(hud ? sky : sky * (ao * detail), kLum), 1e-5));
         vec3 fill = L.ambient.rgb * (ao * detail) * flatK + indirect;
         light += fill;
         room = fill;
         lampReceiver = hud ? LAMP_EYE : isGlass ? LAMP_TILE : LAMP_PIXEL;
+        lampFace = normalize(v_nrm);
         vec3 lamps = dynLights(wp, N);
         // Limit the half-resolution AO footprint on direct diffuse light.
         // Lamp reflections already use shadow visibility in shadeDynLight.
@@ -399,7 +421,7 @@ void main()
     float specE   = 0.0;
     if (IBL_FRAME) {
         vec3 Vview = normalize(L.eye_pos.xyz - wp);
-        float skyAccess = pc.hemi;
+        float skyAccess = pc.hemi * skySeen;
         if (hud || (propKind == 0 && !isGlass)) {
             // The sky cubemap also covers the lower hemisphere. A reflection
             // below the horizon sees the ground instead. Use the GGX slope

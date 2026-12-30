@@ -137,6 +137,11 @@ vec3 dynLightsSkip(vec3 wp, vec3 N, uint skip)
     face = cross(dFdx(wp), dFdy(wp));
     if (dot(face, L.eye_pos.xyz - wp) < 0.0) face = -face;
 #endif
+#ifdef LAMP_VERTEX_FACE
+    // A head is some hundred flat triangles under a smooth normal. Asked one by one
+    // whether they face the lamp, they go dark whole, as hard-edged patches on a cheek.
+    face = lampFace;
+#endif
     int sIdx = int(L.shadow_params.x);
     int pIdx = int(L.shadow_params.y);
     vec3 acc = vec3(0.0);

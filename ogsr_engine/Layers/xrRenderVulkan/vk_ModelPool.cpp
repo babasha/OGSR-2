@@ -13,6 +13,8 @@
 #include "../../xr_3da/IGame_Persistent.h"  // RegisterModel
 #include "../../xr_3da/SkeletonMotions.h"  // g_pMotionsContainer
 #include "../../xrCore/load_prof.h"         // per-spawn breakdown (model.read/load/dup/pool)
+#include <string>
+#include <unordered_map>
 #include <unordered_set>  // DeleteQueue() dedup (avoid double-free on duplicate queue entries)
 
 #ifdef __SWITCH__
@@ -141,6 +143,7 @@ vkRender_Visual* vkModelPool::Instance_Load(LPCSTR N, IReader* data, BOOL allow_
     // Find file
     IReader* file_data = data;
     bool need_close = false;
+    bool fromLevel = false;
 
     if (!file_data)
     {
@@ -150,6 +153,7 @@ vkRender_Visual* vkModelPool::Instance_Load(LPCSTR N, IReader* data, BOOL allow_
         {
             file_data = FS.r_open(fn);
             need_close = true;
+            fromLevel = true;
         }
         else if (FS.exist(fn, "$game_meshes$", name))
         {
@@ -195,7 +199,7 @@ vkRender_Visual* vkModelPool::Instance_Load(LPCSTR N, IReader* data, BOOL allow_
     // Register if requested
     if (allow_register)
     {
-        Instance_Register(name, V);
+        Instance_Register(name, V, fromLevel);
     }
 
     if (need_close)
@@ -206,7 +210,7 @@ vkRender_Visual* vkModelPool::Instance_Load(LPCSTR N, IReader* data, BOOL allow_
     return V;
 }
 
-void vkModelPool::Instance_Register(LPCSTR N, vkRender_Visual* V)
+void vkModelPool::Instance_Register(LPCSTR N, vkRender_Visual* V, bool fromLevel)
 {
     std::lock_guard<std::recursive_mutex> poolLock(m_Mx);
     // Check if already registered
@@ -225,6 +229,7 @@ void vkModelPool::Instance_Register(LPCSTR N, vkRender_Visual* V)
     def.name = key;
     def.model = V;
     def.refs = 1;
+    def.fromLevel = fromLevel;
     Models.push_back(def);
 }
 
@@ -545,6 +550,42 @@ void vkModelPool::ClearPool(BOOL /*b_complete*/)
     for (POOL_IT it = Pool.begin(); it != Pool.end(); ++it)
         xr_delete(it->second);
     Pool.clear();
+}
+
+void vkModelPool::RetireLevelModels()
+{
+    std::lock_guard<std::recursive_mutex> poolLock(m_Mx);
+    // Every level numbers its panes from zero, so "meshes\\brkbl#113.ogf" of the Bar used to be handed to Radar:
+    // the wrong size, and across the frame. Live instances still share the old base, so it is renamed, not freed.
+    static u32 s_generation = 0;
+    ++s_generation;
+    std::unordered_map<std::string, shared_str> renamed;
+    for (auto& def : Models)
+    {
+        if (!def.fromLevel) continue;
+        string_path retired;
+        xr_sprintf(retired, "%u|%s", s_generation, def.name.c_str());
+        const shared_str key(retired);
+        renamed.emplace(def.name.c_str(), key);
+        def.name = key;
+        def.fromLevel = false;
+    }
+    if (renamed.empty()) return;
+    const auto find = [&](const shared_str& name) {
+        std::string key(name.c_str());
+        if (!strext(name.c_str())) key += ".ogf";   // the registry keeps the name as it was asked for
+        return renamed.find(key);
+    };
+    for (auto& [visual, name] : Registry)
+        if (const auto it = find(name); it != renamed.end()) name = it->second;
+    // An idle copy is as wrong for the next level as its base.
+    for (POOL_IT it = Pool.begin(); it != Pool.end();)
+    {
+        if (find(it->first) == renamed.end()) { ++it; continue; }
+        xr_delete(it->second);
+        it = Pool.erase(it);
+    }
+    Msg("[Vulkan] %u models of the level retired", (u32)renamed.size());
 }
 
 void vkModelPool::dump()

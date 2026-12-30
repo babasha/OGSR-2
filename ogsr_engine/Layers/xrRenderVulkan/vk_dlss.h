@@ -160,41 +160,19 @@ bool EvaluateRR(VkCommandBuffer cmd, const Img& color, const Img& depth, const I
                 u32 renderW, u32 renderH, bool reset);
 
 // ============================================================================
-//  NEURAL RENDERING (DLSS-NR / nvngx_dlssnr.dll) — r_dlss_nr
+//  NEURAL RENDERING (DLSS 5, nvngx_dlssnr.dll) -- r_dlss_nr
 // ============================================================================
-//  The 310.8 "neural rendering" network, and the third occupant of the ONE slot
-//  SR and RR already share — one live NGX feature per frame, because each holds a
-//  full tensor set and two resident sets is how this renderer reached an NGX OOM
-//  once already. Enabling it RELEASES whichever of the other two was running.
-//
-//  Its input set is SR's, not RR's: colour + depth + motion vectors, no guides.
-//  RR reconstructs the LIGHTING and therefore has to be told albedo/normal/
-//  roughness; NR reworks the IMAGE, so it does not — which is also why it does not
-//  depend on the ray-traced passes being on.
-//
-//  ⚠UNRELEASED FEATURE, NO PUBLIC HEADER. There is no NVSDK_NGX_Feature_* constant
-//  for it and no *_Create_Params struct, so everything below drives the GENERIC
-//  NVSDK_NGX_VULKAN_CreateFeature/EvaluateFeature entry points with the "DLSSNR.*"
-//  parameter keys the snippet exports. The feature ID is a console variable
-//  (r_dlss_nr_featid) rather than a constant for the same reason: it lives in the
-//  reserved range past RayReconstruction (13) and the only way to confirm which
-//  slot it occupies is to ask this driver. A refused create LATCHES so a wrong
-//  guess costs one attempt rather than one attempt (and one device idle) a frame.
+//  Reworks the FINISHED picture: it runs after the tonemap and before the UI, on
+//  8-bit display-encoded colour, next to whichever upscaler made the frame. Input
+//  and output are both display size. The public SDK has no header for it: NGX
+//  feature 18, driven through the generic entry points and the "DLSSNR.*" keys.
+//  The library is not shipped with the game; without it the feature is unavailable.
 // ============================================================================
-bool NeuralRenderAvailable();   // NGX did not refuse the feature on this GPU/driver
-bool NeuralRenderEnabled();     // r_dlss && r_dlss_nr && available && the latch is clear
+bool NeuralRenderAvailable();   // the library is there and NGX accepts it on this card
 
-// Same contract as EnsureFeatureRR (dims + input generation → rebuild), without the
-// guide generation. Also rebuilds on a preset change, and CLEARS the create-failure
-// latch when r_dlss_nr_featid changes so the next ID can be tried from the console.
-bool EnsureFeatureNR(VkCommandBuffer cmd, u32 renderW, u32 renderH,
-                     u32 displayW, u32 displayH, u32 inputsGen);
-
-// Run Neural Rendering: colour+depth+mv (render res) → OutputView (display res).
-// ⚠SAME LAYOUT CONTRACT as Evaluate/EvaluateRR: every input must ALREADY be in
-// GENERAL; only the output is transitioned here, and it is left in GENERAL.
-// ⚠RETURNS "the output was written" — same contract, same reason, as the other two.
-bool EvaluateNR(VkCommandBuffer cmd, const Img& color, const Img& depth, const Img& mv,
-                u32 renderW, u32 renderH, bool reset);
+// Rework `picture` (COLOR_ATTACHMENT before and after). depth and mv are render-size,
+// in SHADER_READ before and after. Frees the feature when the setting is off.
+void NeuralRender(VkCommandBuffer cmd, VkImage picture, VkFormat format, VkExtent2D display,
+                  const Img& depth, const Img& mv, VkExtent2D render);
 
 }}  // namespace VK::Dlss

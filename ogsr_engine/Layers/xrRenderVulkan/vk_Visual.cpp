@@ -455,6 +455,7 @@ void vkFVisual::Copy(vkRender_Visual* from)
     m_mesh.vStride = src->m_mesh.vStride;
     m_mesh.tcOffset = src->m_mesh.tcOffset;
     m_mesh.surface = src->m_mesh.surface;
+    m_mesh.doubled = src->m_mesh.doubled;
     m_mesh.vAddr = src->m_mesh.vAddr;   // same VkBuffer -> same device address
 
     m_mesh.p_rm_Indices = src->m_mesh.p_rm_Indices;
@@ -2119,6 +2120,44 @@ void vkFVisual::MeasureEmission(const xr_vector<EmitterVertex>& vertices, const 
     if (!indices.empty()) MeasureIslands(*this, false, vertices.data(), u32(vertices.size()), indices.data(), indices.size());
 }
 
+// Some models carry every triangle twice, the second copy wound the other way: the GP-5
+// mask, the light exoskeleton, glasses. The game drew their front faces only. Without
+// culling both copies lie in one plane, and the one lit from behind shows as dark facets.
+static bool SkinDoubled(const vkSkinCPUData* cpu, u32 off, u32 count)
+{
+    if (!cpu || count < 6 || size_t(off) + count > cpu->indices.size()) return false;
+    xr_vector<Fvector> pos;
+    SkinPositions(cpu->links, cpu->verts.data(), cpu->vertCount, pos);
+    if (pos.empty()) return false;
+    const u32 tris = count / 3;
+    u32 size = 64;
+    while (size < tris * 2) size *= 2;
+    xr_vector<std::pair<u64, u32>> table(size, { 0, u32(-1) });
+    const u16* idx = cpu->indices.data() + off;
+    const auto corner = [&](u32 i) {
+        const Fvector& p = pos[i];
+        u64 h = u64(u32(iFloor(p.x * 1e4f + .5f))) * 0x9E3779B97F4A7C15ull;
+        h = (h ^ (h >> 29) ^ u32(iFloor(p.y * 1e4f + .5f))) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ (h >> 32) ^ u32(iFloor(p.z * 1e4f + .5f))) * 0x94D049BB133111EBull;
+        return h ^ (h >> 31);
+    };
+    const auto side = [&](u32 t) {
+        Fvector a, b, n;
+        a.sub(pos[idx[3 * t + 1]], pos[idx[3 * t]]);
+        b.sub(pos[idx[3 * t + 2]], pos[idx[3 * t]]);
+        return n.crossproduct(a, b);
+    };
+    for (u32 t = 0; t < tris; ++t) {
+        if (idx[3 * t] >= pos.size() || idx[3 * t + 1] >= pos.size() || idx[3 * t + 2] >= pos.size()) return false;
+        const u64 key = corner(idx[3 * t]) + corner(idx[3 * t + 1]) + corner(idx[3 * t + 2]);   // in any order
+        for (u32 at = u32(key >> 40) & (size - 1);; at = (at + 1) & (size - 1)) {
+            if (table[at].second == u32(-1)) { table[at] = { key, t }; break; }
+            if (table[at].first == key && side(t).dotproduct(side(table[at].second)) < 0.f) return true;
+        }
+    }
+    return false;
+}
+
 void vkSkeletonX_ST::Load(const char* name, IReader* data, u32 flags)
 {
     R_ASSERT(data->find_chunk(OGF_VERTICES));
@@ -2151,6 +2190,7 @@ void vkSkeletonX_ST::Load(const char* name, IReader* data, u32 flags)
         LoadProf::Scope _lp("skin.cpu_copy");
         wmCPU = vk_skinned_retain_cpu(dwVertType, _verts_, dwVertCount, data);
         ExtractEmitters(*this, wmCPU.get());
+        m_mesh.doubled = SkinDoubled(wmCPU.get(), 0, m_mesh.iCount);
     }
     // Lightplanes fan on a skinned leaf (headlights on physics vehicles,
     // searchlights, weapon torches) → synthesize the real beam cones (the
@@ -2533,6 +2573,7 @@ void vkSkeletonX_PM::Load(const char* name, IReader* data, u32 flags)
         LoadProf::Scope _lp("skin.cpu_copy");
         wmCPU = vk_skinned_retain_cpu(dwVertType, _verts_, dwVertCount, data);
         ExtractEmitters(*this, wmCPU.get(), sw_count ? sw_offsets[0] : 0, sw_count ? sw_counts[0] : 0);
+        m_mesh.doubled = SkinDoubled(wmCPU.get(), sw_count ? sw_offsets[0] : 0, sw_count ? sw_counts[0] : m_mesh.iCount);
     }
     if (m_bLitBlend && !m_SynthBeams.count)
         vk_ComputeSynthBeamsBoned(dwVertType, _verts_, dwVertCount,

@@ -42,6 +42,10 @@ struct SrImg {
 bool EvaluateSR(VkCommandBuffer cmd, const SrImg& color, const SrImg& depth, const SrImg& mv,
                 const SrImg& output, const Fmatrix& curVP, const Fmatrix& prevVP,
                 float jitterPixX, float jitterPixY, bool reset);
+// Camera constants + depth/motion tags of this frame, all in `layout`. EvaluateSR does it
+// itself; the NGX routes (SR, Ray Reconstruction) call it when frame generation is on.
+bool TagFrame(VkCommandBuffer cmd, const SrImg& depth, const SrImg& mv, VkImageLayout layout, const Fmatrix& curVP,
+              const Fmatrix& prevVP, float jitterPixX, float jitterPixY, bool reset);
 bool SrResolvedThisFrame();   // last EvaluateSR succeeded (tonemap gate, pairs with Dlss::FeatureReady)
 
 // ---- Stage C: DLSS Frame Generation (MFG) via sl.dlss_g (r_dlss_fg) -----------
@@ -50,22 +54,22 @@ bool SrResolvedThisFrame();   // last EvaluateSR succeeded (tonemap gate, pairs 
 // needs: (a) ONE shared SL frame token per frame (FrameBegin, also used by the SR
 // eval), (b) Reflex active — its own hard requirement — driven by slReflexSleep +
 // the PCL latency markers below, (c) slDLSSGSetOptions(eOn) with the frame
-// multiplier, (d) depth + motion vectors tagged eValidUntilPresent (EvaluateSR
-// does this when FG is on). Gated r_dlss_fg; requires r_dlss + r_dlss_sl (SR under
-// SL = one NGX owner) + FrameGenAvailable.
+// multiplier, (d) this frame's constants, depth and motion (TagFrame). Needs r_dlss and
+// Streamline from the start of the run (r_dlss_fg in user.ltx).
 
 // CRender::Begin (post-acquire): acquire this frame's SL token (shared with the SR
 // eval), and — when FG is wanted — run Reflex sleep + the simulation-start marker.
-// Also flips DLSS-G off the frame the user disables r_dlss_fg.
-void FrameBegin();
+// Also flips DLSS-G off the frame the user disables r_dlss_fg. menuOpen: no frame generation and no Reflex under the
+// main menu, it held the menu at 12 fps.
+void FrameBegin(bool menuOpen);
 
 // True when DLSS-G is configured ON this frame (drives EvaluateSR's tag lifecycle
 // + the render/present markers). Cheap; reads the resolved intent set by FrameBegin.
 bool FrameGenWanted();
 
-// CRender::End — set DLSS-G options for this frame (mode/multiplier/resolutions).
-// numFramesToGenerate = mult-1 (1=2x .. 5=6x), clamped to the driver's reported max.
-void ConfigureFG(u32 numFramesToGenerate, u32 renderW, u32 renderH, u32 displayW, u32 displayH);
+// CRender::End — set DLSS-G options for this frame. The multiplier is r_dlss_fg, clamped
+// to the driver's reported max.
+void ConfigureFG(u32 renderW, u32 renderH, u32 displayW, u32 displayH);
 
 // PCL latency markers — no-ops unless FG is active this frame. Bracket the CPU
 // simulation, the render-submit, and the present so Reflex/DLSS-G can pace frames.

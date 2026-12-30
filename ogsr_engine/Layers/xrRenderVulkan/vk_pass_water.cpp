@@ -34,6 +34,7 @@
 #include "vk_compute_util.h"       // VK::MakePipelineLayout
 #include "vk_profiler.h"           // Prof zones
 #include "vk_water_ripple.h"     // WaterRipple - the interactive heightfield sim
+#include "vk_water_fill.h"       // WaterFill - the sheets carried on to the bank
 #include "vk_water_fft.h"        // WaterFFT - the Tessendorf spectral wave field
 #include "vk_pass_skinned.h"      // Skinned_CollectFeet - who is standing in the water
 #include "HW_Vulkan.h"
@@ -1667,6 +1668,7 @@ void Pass_Water(FrameContext& ctx)
 {
     if (ps_r_wtr <= 0)                  return;
     if (ctx.cmd == VK_NULL_HANDLE)      return;
+    WaterFill::Submit();
     if (!g_RenderQueue.HasWater())      return;
     if (!Init())                        return;
 

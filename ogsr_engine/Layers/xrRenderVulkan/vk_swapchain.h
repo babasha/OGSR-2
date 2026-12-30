@@ -64,7 +64,8 @@ public:
     u32 AcquireNextImage(VkSemaphore semaphore, VkFence fence = VK_NULL_HANDLE);
     void Present(VkSemaphore waitSemaphore, u32 imageIndex);
 
-    bool ShouldRender() const { return !m_IsMinimized && m_Swapchain != VK_NULL_HANDLE; }
+    // False while the window is minimised. Asked every frame: it is also what notices the window is back.
+    bool ShouldRender();
 
     // The settings the present mode was chosen from (rs_v_sync, r_fps_lock off). They are
     // live console values; AcquireNextImage rebuilds the swapchain when they move, so the
@@ -80,6 +81,7 @@ public:
     VkImageView GetCurrentImageView() const { return m_CurrentImageView; }
 
 private:
+    bool SurfaceIsEmpty() const;
     VkSurfaceFormatKHR ChooseSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& availableFormats);
     VkPresentModeKHR ChoosePresentMode(const std::vector<VkPresentModeKHR>& availablePresentModes);
     VkExtent2D ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabilities, u32 width, u32 height);

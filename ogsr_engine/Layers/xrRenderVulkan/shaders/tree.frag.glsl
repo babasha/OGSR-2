@@ -332,13 +332,19 @@ void main()
     // to produce a value that provably cannot change the result — with the field off
     // ddgiFieldWeighted returns vec4(0), so `1.0 - flatShare * 0` IS 1.0. Exact, not
     // an approximation: the bit is cleared from the very lane the function tests.
+    const float crownAO = TERMQ(T_AO, gtaoVisK(0.5), 1.0);
     const float flatShare = L.ddgi_params.w / max(L.ddgi_params.x, 1e-4);
     vec3 ambient = (ambFillT + L.ambient.rgb * TERMQ(T_GI, (1.0 - flatShare * vGI.w), 1.0))
-                 * coloredAO(TERMQ(T_AO, gtaoVisK(0.5), 1.0), diff.rgb) * ssil;
+                 * coloredAO(crownAO, diff.rgb) * ssil;
 
     // Rain OR standing water — a fallen trunk lying in a river is soaked where it lies.
     float wetF  = max(clamp(L.rain_params.y, 0.0, 1.0), sw);
-    vec3  sheen = TERMQ(T_SHEEN, near_ ? foliageSkySheen(vWPos, vHemi, wetF, 0.7, 0.12) * tier : vec3(0.0), vec3(0.0));   // sky specular sheen (r_ibl)
+    // vHemi is one number for the whole tree and knows neither the wall beside it nor the leaves
+    // in front: a wet bush in a corner shone all through, like a grey haze. The leaf mirrors no
+    // more of the sky than reaches it; crownAO is half strength, squared it is whole.
+    const vec3 kLum = vec3(0.2126, 0.7152, 0.0722);
+    float skyOpen = min(vHemi, vHemi * dot(ambFillT, kLum) / max(dot(skyFillT, kLum) * kTreeAmb, 1e-5)) * crownAO * crownAO;
+    vec3  sheen = TERMQ(T_SHEEN, near_ ? foliageSkySheen(vWPos, skyOpen, wetF, 0.7, 0.12) * tier : vec3(0.0), vec3(0.0));   // sky specular sheen (r_ibl)
     vec3  dynl  = TERMQ(T_DYN,   near_ ? dynLightsFoliage(vWPos, solidN) * tier : vec3(0.0),   vec3(0.0));               // point/spot walk + 1-tap shadows
     if (vTreeClass == 1u) {
         ambient *= barkCavity;

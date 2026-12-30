@@ -993,8 +993,8 @@ int   ps_r_dlss_debug      = 0;     // r_dlss_debug — 1=CAS delta heatmap, 2=s
 int   ps_r_dlss_exp        = 1;     // r_dlss_exp — 1 = feed DLSS the real tonemap exposure (1x1 texture; fixes black undershoot blotches on distant foliage), 0 = NGX AutoExposure flag (old)
 float ps_r_dlss_bias       = 1.0f;  // r_dlss_bias — scale of the material mip-LOD bias under upscaling (1 = full log2(render/display); sharpens alpha mips → foliage coverage holes; 0 = off A/B)
 int   ps_r_dlss_sl         = 0;     // r_dlss_sl — Stage B: route the SR evaluate through Streamline sl.dlss (FG prerequisite); 0 = raw NGX (proven default)
-int   ps_r_dlss_fg         = 0;     // r_dlss_fg — Stage C: DLSS Frame Generation (MFG); needs r_dlss 1 + r_dlss_sl 1 + Reflex (auto). 0 = off
-int   ps_r_dlss_fg_mult    = 2;     // r_dlss_fg_mult — frame multiplier 2..6 (2 = 1 interpolated frame; up to 6x if the GPU supports MFG)
+int   ps_r_dlss_fg         = 0;     // r_dlss_fg — DLSS Frame Generation: 0 = off, 2..6 = frames shown per rendered one; needs r_dlss, read at launch
+int   ps_r_dlss_fg_avail   = -1;    // the NGX probe's answer, like r_dlss_avail
 int   ps_r_dlss_fg_debug   = 0;     // r_dlss_fg_debug — 1 = periodic [VK SL FG] log of DLSS-G state (status/frames presented/VRAM) + Reflex state (low-latency avail/latency); 2 = every frame
 
 // ⭐r_dlss_avail — the NGX capability probe's answer, published as a console
@@ -1069,55 +1069,20 @@ int   ps_r_dlss_vram       = 0;
 int   ps_r_dlss_rr_raw     = 0;
 int   ps_r_dlss_rr_debug   = 0;
 
-// ---- Neural Rendering (DLSS-NR) --------------------------------------------
-// The nvngx_dlssnr.dll network from the 310.8 snippet. Third occupant of the ONE
-// slot SR and RR share, and it OVERRIDES both. Its inputs are SR's (colour, depth,
-// motion vectors) — it reworks the image rather than reconstructing the lighting,
-// so unlike RR it needs no guide G-buffer and runs on any scene here.
-int   ps_r_dlss_nr         = 0;
-// ⚠There is NO public header for this feature, so there is no NVSDK_NGX_Feature_*
-// constant to write here. The ID lives in the reserved range past
-// RayReconstruction (13); 14 is what the driver's own telemetry feature-name table
-// implies (it runs ... DEEPDVC | DLSSD | DLSSNR). This is a cvar and not a constant
-// so a wrong guess costs a console line instead of a rebuild — EnsureFeatureNR
-// latches after ONE refusal and un-latches when this value changes.
-u32   ps_r_dlss_nr_featid  = 14;
-// DLSSNR.Hint.Render.Preset. 0 = whatever the driver/OTA picks. The letter→number
-// mapping is not published for this network either, hence the wide range.
-u32   ps_r_dlss_nr_preset  = 0;
-// Same three-state contract as r_dlss_rr_avail (-1 = the probe has not run), and
-// NoSave for the same reason: it describes THIS GPU/driver, not this player's taste.
+// ---- Neural Rendering (DLSS 5) ---------------------------------------------
+// Reworks the finished picture after the upscaler (vk_dlss.h). Off by default: it costs
+// frame time and video memory and needs nvngx_dlssnr.dll, which the game does not ship.
+int   ps_r_dlss_nr           = 0;
+u32   ps_r_dlss_nr_preset    = 0;     // 0 = the library's default, 1 = A, 2 = B
+u32   ps_r_dlss_nr_style     = 1;     // 0 standard, 1 natural (keeps our exposure), 2 cinematic
+int   ps_r_dlss_nr_mask      = 1;     // the network finds people and foreground itself
+float ps_r_dlss_nr_scale     = 1.f;   // working size of the network per side
+float ps_r_dlss_nr_intensity = 1.f;
+float ps_r_dlss_nr_structure = 1.f;
+float ps_r_dlss_nr_tone      = 0.f;
+float ps_r_dlss_nr_skin      = -1.f;  // < 0 = follows the structure strength
+int   ps_r_dlss_nr_debug     = 0;     // forward NGX's own log (read at launch)
 int   ps_r_dlss_nr_avail   = -1;
-// Look knobs the network exposes (DLSSNR.Style / Intensity / LocalStructureStrength
-// / LocalToneStrength / SkinStructureStrength). ⚠The floats default to -1 = "do not
-// send this key at all". A knob we leave unset keeps the network's own default; a
-// knob we set to a guessed neutral value OVERRIDES that default with our guess, and
-// with no documentation for their ranges a guess is all a default here could be.
-// ⚠r_dlss_nr_cfg — WHICH creation keys to send, as a bitmask. This exists because
-// the create call is the one thing that cannot be read out of the binary: the
-// snippet answers FAIL_InvalidParameter without naming the parameter, and every
-// other way of guessing costs a rebuild and a level load. Bits:
-//   1  standard Width/Height/OutWidth/OutHeight
-//   2  standard PerfQualityValue — the snippet's vocabulary has no quality tier at
-//      all (it has ScalingRatio instead), so this is a prime suspect
-//   4  standard DLSS_Feature_Create_Flags (IsHDR | MVLowRes)
-//   8  DLSSNR.ScalingRatio ALWAYS, 1.0 included (it used to be sent only when upscaling)
-//   16 DLSSNR.Hint.Render.Preset + DLSSNR.Style
-//   32 the size keys the ADDON uses (InputWidth / OutputWidth / Output.Width /
-//      Upscaling / Scale). ⚠None of these appear in the snippet's own string table —
-//      they are the addon's private config, not this network's API. Off by default.
-// CreationNodeMask, VisibilityNodeMask, DLSSNR.Width/Height and DLSSNR.Enabled are
-// unconditional: every NGX create needs the node masks, and those three are the only
-// sizing/enable keys the snippet itself actually references.
-u32   ps_r_dlss_nr_cfg       = 1 | 4 | 8 | 16;
-// ⚠Read at NGX INIT, so it only takes effect on the next launch — and it is what
-// makes the DLSS-NR network say whether it ran or silently passed the frame through.
-int   ps_r_dlss_nr_debug     = 1;
-u32   ps_r_dlss_nr_style     = 0;
-float ps_r_dlss_nr_intensity = -1.f;
-float ps_r_dlss_nr_structure = -1.f;
-float ps_r_dlss_nr_tone      = -1.f;
-float ps_r_dlss_nr_skin      = -1.f;
 
 // ⭐r_render_scale — internal resolution as a fraction of the display, for the
 // case DLSS cannot cover (no NGX, or the player wants it off). The renderer has
@@ -2950,6 +2915,12 @@ int   ps_r_vol_weather    = 1;
 float ps_r_vol_w_fog      = 0.0f;
 float ps_r_vol_w_fog_dust = 0.5f;
 float ps_r_vol_w_rain     = 0.15f;
+// r_vol_w_air   how strongly sight distance and the hour change all fog (0 = as before, 1 = tuned, see WeatherAir)
+// r_vol_w_dawn  extra mist in the hollows at dawn, gone by ten (a share of r_vol_mist)
+// r_vol_w_min   the least any weather leaves, as a share of the tuned density
+float ps_r_vol_w_air      = 1.0f;
+float ps_r_vol_w_dawn     = 1.0f;
+float ps_r_vol_w_min      = 0.5f;
 // r_vol_w_wet_force — test hook. The rain-driven bank is the half of V-2 a dry level
 // can never show, and "wait for the weather script to bring rain" is a bad way to
 // verify a feature. -1 = use the real weather; 0..1 = pretend that wetness.
@@ -4813,7 +4784,7 @@ static u32 CurrentUpscaleQuality()
 }
 
 // The answers the options screen asks with data-need, to show only the rows that do something.
-static int ps_r_ups_on = 0, ps_r_ups_dlss = 0, ps_r_ups_fsr3 = 0, ps_r_ups_fsr1 = 0, ps_r_rr_selectable = 0, ps_r_ups_override = 0;
+static int ps_r_ups_on = 0, ps_r_ups_dlss = 0, ps_r_ups_fsr3 = 0, ps_r_ups_fsr1 = 0, ps_r_rr_selectable = 0, ps_r_ups_override = 0, ps_r_nr_on = 0, ps_r_fg_selectable = 0;
 int ps_r_dlss_overridden = 0; // the driver picks the DLSS model, the game's choice is ignored (vk_dlss.cpp, NGX log)
 
 void vk_upscaler_publish()
@@ -4825,7 +4796,21 @@ void vk_upscaler_publish()
     ps_r_ups_fsr1 = u == UPS_FSR1;
     ps_r_rr_selectable = ps_r_ups_dlss && ps_r_dlss_rr_avail != 0;
     ps_r_ups_override = ps_r_ups_dlss && ps_r_dlss_overridden;
+    ps_r_nr_on = ps_r_dlss_nr && ps_r_dlss_nr_avail > 0;
+    ps_r_fg_selectable = ps_r_ups_dlss && ps_r_dlss_fg_avail > 0;
 }
+
+// Switches the rows under it at once, not on the next frame.
+class CCC_NeuralRender : public CCC_Integer
+{
+public:
+    CCC_NeuralRender(LPCSTR N) : CCC_Integer(N, &ps_r_dlss_nr, 0, 1) {}
+    void Execute(LPCSTR args) override
+    {
+        CCC_Integer::Execute(args);
+        vk_upscaler_publish();
+    }
+};
 
 class CCC_Upscaler : public CCC_Token
 {
@@ -5256,8 +5241,8 @@ void xrRender_initconsole()
     CMD4(CCC_Integer, "r_dlss_exp", &ps_r_dlss_exp, 0, 1);               // 1=real exposure texture (default), 0=AutoExposure flag
     CMD4(CCC_Float,   "r_dlss_bias", &ps_r_dlss_bias, 0.0f, 1.0f);       // material mip-bias scale under upscaling (0=off A/B)
     CMD4(CCC_Integer, "r_dlss_sl", &ps_r_dlss_sl, 0, 1);                 // SR via Streamline sl.dlss (Stage B, FG prerequisite)
-    CMD4(CCC_Integer, "r_dlss_fg", &ps_r_dlss_fg, 0, 1);                 // DLSS Frame Generation (Stage C, MFG); needs r_dlss + r_dlss_sl
-    CMD4(CCC_Integer, "r_dlss_fg_mult", &ps_r_dlss_fg_mult, 2, 6);       // FG frame multiplier 2..6 (2x default, up to 6x MFG)
+    CMD4(CCC_Integer, "r_dlss_fg", &ps_r_dlss_fg, 0, 6);                 // DLSS Frame Generation: 0 = off, 2..6 = multiplier
+    CMD4(CCC_IntegerNoSave, "r_dlss_fg_avail", &ps_r_dlss_fg_avail, -1, 1);
     CMD4(CCC_Integer, "r_dlss_fg_debug", &ps_r_dlss_fg_debug, 0, 2);     // DLSS-G + Reflex state log (1=periodic, 2=every frame)
     // Ray Reconstruction. ⚠r_dlss_rr_avail is NoSave for the same reason as
     // r_dlss_avail: it is a property of this machine, not of this player's taste.
@@ -5269,20 +5254,18 @@ void xrRender_initconsole()
     CMD4(CCC_Integer, "r_dlss_rr_raw", &ps_r_dlss_rr_raw, 0, 1);              // feed RR the UNdenoised gather (RR is the denoiser); no-op unless RR runs
     CMD4(CCC_Integer, "r_dlss_vram", &ps_r_dlss_vram, 0, 8192);               // MB one NGX feature needs kept free; 0 = estimate from display size (room gate + streamer reserve)
     CMD4(CCC_IntegerNoSave, "r_dlss_rr_debug", &ps_r_dlss_rr_debug, 0, 4);     // guide view: 1=diff albedo 2=spec albedo 3=normal 4=roughness
-    // Neural Rendering. ⚠r_dlss_nr_avail is NoSave for the same reason as the two
-    // availability flags above. ⚠r_dlss_nr_featid is NOT NoSave on purpose: once the
-    // right ID is found on this driver it should survive the restart that proves it.
+    // Neural Rendering (DLSS 5). r_dlss_nr_avail is NoSave like the flags above.
     CMD4(CCC_IntegerNoSave, "r_dlss_nr_avail", &ps_r_dlss_nr_avail, -1, 1);
-    CMD4(CCC_Integer, "r_dlss_nr", &ps_r_dlss_nr, 0, 1);                        // Neural Rendering; OVERRIDES RR and SR, needs r_dlss 1
-    CMD4(CCC_Integer, "r_dlss_nr_featid", (int*)&ps_r_dlss_nr_featid, 1, 31);   // NGX feature ID (no public constant); 14 = the driver telemetry table's implication
-    CMD4(CCC_Integer, "r_dlss_nr_preset", (int*)&ps_r_dlss_nr_preset, 0, 15);   // DLSSNR.Hint.Render.Preset, 0 = driver default
-    CMD4(CCC_Integer, "r_dlss_nr_cfg", (int*)&ps_r_dlss_nr_cfg, 0, 127); // ⚠127, not 63: bit 64 (the DLSSD creation keys) is a valid bit, and a max that excludes it silently rejects the winning value on reload         // which creation keys to send (bitmask; see the block comment)
-    CMD4(CCC_Integer, "r_dlss_nr_debug", &ps_r_dlss_nr_debug, 0, 1);            // forward NGX's own log lines (takes effect at next launch)
-    CMD4(CCC_Integer, "r_dlss_nr_style", (int*)&ps_r_dlss_nr_style, 0, 15);     // DLSSNR.Style
-    CMD4(CCC_Float, "r_dlss_nr_intensity", &ps_r_dlss_nr_intensity, -1.f, 1.f); // <0 = leave the network default alone
-    CMD4(CCC_Float, "r_dlss_nr_structure", &ps_r_dlss_nr_structure, -1.f, 1.f); // DLSSNR.LocalStructureStrength
-    CMD4(CCC_Float, "r_dlss_nr_tone", &ps_r_dlss_nr_tone, -1.f, 1.f);           // DLSSNR.LocalToneStrength
-    CMD4(CCC_Float, "r_dlss_nr_skin", &ps_r_dlss_nr_skin, -1.f, 1.f);           // DLSSNR.SkinStructureStrength
+    CMD1(CCC_NeuralRender, "r_dlss_nr");
+    CMD4(CCC_Integer, "r_dlss_nr_preset", (int*)&ps_r_dlss_nr_preset, 0, 2);
+    CMD4(CCC_Integer, "r_dlss_nr_style", (int*)&ps_r_dlss_nr_style, 0, 2);
+    CMD4(CCC_Integer, "r_dlss_nr_mask", &ps_r_dlss_nr_mask, 0, 1);
+    CMD4(CCC_Float, "r_dlss_nr_scale", &ps_r_dlss_nr_scale, 0.25f, 1.f);
+    CMD4(CCC_Float, "r_dlss_nr_intensity", &ps_r_dlss_nr_intensity, 0.f, 1.f);
+    CMD4(CCC_Float, "r_dlss_nr_structure", &ps_r_dlss_nr_structure, 0.f, 1.f);
+    CMD4(CCC_Float, "r_dlss_nr_tone", &ps_r_dlss_nr_tone, 0.f, 1.f);
+    CMD4(CCC_Float, "r_dlss_nr_skin", &ps_r_dlss_nr_skin, -1.f, 1.f);
+    CMD4(CCC_Integer, "r_dlss_nr_debug", &ps_r_dlss_nr_debug, 0, 1);
     CMD4(CCC_Integer, "r_mv_debug", &ps_r_mv_debug, 0, 1);              // false-colour MV overlay (grey=still, R=+x, G=+y)
     CMD4(CCC_Integer, "r_mv_prepass", &ps_r_mv_prepass, 0, 1);          // MV written by the depth prepass (complete before SSAO, no overlay re-raster); 0 = shipping overlay path
     CMD4(CCC_Float, "r_mv_debug_scale", &ps_r_mv_debug_scale, 1.f, 500.f); // MV overlay magnitude scale
@@ -5710,6 +5693,9 @@ void xrRender_initconsole()
     CMD4(CCC_Float,   "r_vol_w_fog",         &ps_r_vol_w_fog,         0.0f, 2.0f);   // extra MIST from fog_density (0 = off; fog_density means sight distance, not ground fog)
     CMD4(CCC_Float,   "r_vol_w_fog_dust",    &ps_r_vol_w_fog_dust,    0.0f, 8.0f);   // dust density gain at fog_density 1 (small: dust makes rays, not fog)
     CMD4(CCC_Float,   "r_vol_w_rain",        &ps_r_vol_w_rain,        0.0f, 2.0f);   // mist density added at full wetness
+    CMD4(CCC_Float,   "r_vol_w_air",         &ps_r_vol_w_air,         0.0f, 2.0f);   // weather sight distance and hour thicken or thin all fog (0 = off)
+    CMD4(CCC_Float,   "r_vol_w_min",         &ps_r_vol_w_min,         0.1f, 1.0f);   // least fog any weather leaves, share of the tuned density (clear dry noon)
+    CMD4(CCC_Float,   "r_vol_w_dawn",        &ps_r_vol_w_dawn,        0.0f, 4.0f);   // extra hollow mist at dawn, as a share of r_vol_mist
     CMD4(CCC_Float,   "r_vol_w_wet_force",   &ps_r_vol_w_wet_force,  -1.0f, 1.0f);   // test hook: -1 = real weather, 0..1 = pretend this wetness (see the rain fog without waiting for rain)
     CMD4(CCC_Integer, "r_vol_term",          &ps_r_vol_term,          0, 4);        // isolate one in-scatter source (1 sun 2 ambient 3 lights 4 smoke)
     CMD4(CCC_Float,   "r_vol_ta_blend",  &ps_r_vol_ta_blend,  0.0f, 0.98f);
@@ -5916,6 +5902,8 @@ void xrRender_initconsole()
     CMD4(CCC_IntegerNoSave, "r_ups_on", &ps_r_ups_on, 0, 1);
     CMD4(CCC_IntegerNoSave, "r_ups_dlss", &ps_r_ups_dlss, 0, 1);
     CMD4(CCC_IntegerNoSave, "r_ups_override", &ps_r_ups_override, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_nr_on", &ps_r_nr_on, 0, 1);
+    CMD4(CCC_IntegerNoSave, "r_fg_selectable", &ps_r_fg_selectable, 0, 1);
     CMD4(CCC_IntegerNoSave, "r_ups_fsr3", &ps_r_ups_fsr3, 0, 1);
     CMD4(CCC_IntegerNoSave, "r_ups_fsr1", &ps_r_ups_fsr1, 0, 1);
     CMD4(CCC_IntegerNoSave, "r_rr_selectable", &ps_r_rr_selectable, 0, 1);

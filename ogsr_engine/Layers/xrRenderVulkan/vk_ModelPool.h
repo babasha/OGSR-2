@@ -41,6 +41,7 @@ private:
         shared_str          name;
         vkRender_Visual*    model;
         u32                 refs;
+        bool                fromLevel = false;   // file of $level$: another level has its own under the same name
 
         ModelDef() : model(nullptr), refs(0) {}
     };
@@ -91,7 +92,7 @@ public:
     vkRender_Visual* Instance_Load(LPCSTR N, IReader* data, BOOL allow_register);
 
     // Register visual in base models list
-    void Instance_Register(LPCSTR N, vkRender_Visual* V);
+    void Instance_Register(LPCSTR N, vkRender_Visual* V, bool fromLevel = false);
 
     // Find visual by name
     vkRender_Visual* Instance_Find(LPCSTR N);
@@ -139,6 +140,9 @@ public:
 
     // Clear pool
     void ClearPool(BOOL b_complete);
+
+    // Level unload: models read from $level$ (breakable panes, meshes\brkbl#N) must not answer for the next level.
+    void RetireLevelModels();
 
     // Debug dump
     void dump();

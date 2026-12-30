@@ -151,6 +151,9 @@ public:
 
     size_t Size() const { return m_Items.size(); }
 
+    // Hands the opaque items to another queue; the glass and water lists stay here.
+    void SwapItems(RenderQueue& other) { m_Items.swap(other.m_Items); }
+
     // Read-only view of the queued items (diagnostics / GPU-driven overlap analysis).
     const xr_vector<DrawItem>& Items() const { return m_Items; }
 

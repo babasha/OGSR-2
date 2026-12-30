@@ -1131,6 +1131,12 @@ void build_option(Rml::Element* row)
                     selected = int(ctl->items.size());
                 ctl->items.emplace_back(t->name, token_caption(t->name));
             }
+            // A value outside the list (a window cut to the work area) is shown as it is.
+            if (const xr_string own = opt_status(entry.c_str()); selected < 0 && !own.empty())
+            {
+                selected = int(ctl->items.size());
+                ctl->items.emplace_back(own, own);
+            }
         }
         if (ctl->items.empty())
         {

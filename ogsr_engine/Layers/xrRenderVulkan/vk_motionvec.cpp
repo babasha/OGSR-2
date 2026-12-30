@@ -261,7 +261,8 @@ void EnsureSize(VkExtent2D extent)
     s_extent = extent;
 
     if (!VK::CreateImage2D(kFormat, extent,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,   // frame generation keeps a copy until present
             s_img, s_alloc, "MotionVec")) {
         return;
     }

@@ -213,7 +213,12 @@ void trace(ivec2 px, ivec2 size, int dst)
     vec3 d = to / max(dist, 1e-4);
     vec3 side = leaf && dot(n, d) < 0.0 ? -n : n;
     float end = lampRayLength(dist, clusterLights[id].color, clusterLights[id].dir) + near;
-    bool lit = end <= 0.01 || !lampOccluded(p + side * 0.02, d, dot(side, d), end);
+    // The brim of a hood is five straight edges a few centimetres off the forehead, and its
+    // shadow the same five edges, knife sharp. On a skinned model what stands this close
+    // counts by its distance: the ray starts anywhere in the first centimetres.
+    float from = tag > 0.75 ? 0.01 + 0.12 * r.z : 0.0;
+    bool lit = end <= max(from, 0.01) || (tag > 0.75 ? !rtOccluded(p + side * 0.02, d, from, end)
+                                                     : !lampOccluded(p + side * 0.02, d, dot(side, d), end));
     lit = lit && !grassOccluded(pos.xyz, d, end, r.y);
     if (id < uint(LAMP_SLOTS)) atomicAdd(tileRays[id], lit ? 0x10001u : 0x10000u);
     float residual = ((lit ? 1.0 : 0.0) - known) * (total / chosen);

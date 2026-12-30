@@ -50,10 +50,7 @@ namespace VK { namespace PartStats { void Take(u64& steps, u64& rays, string512&
 extern int ps_r_dlss_sl;        // r_dlss_sl — route the SR evaluate through Streamline (FG prerequisite)
 extern int ps_r_ssao_debug;
 extern int ps_r_dlss_rr;        // r_dlss_rr — Ray Reconstruction; overrides Super Resolution in the same slot
-extern int ps_r_dlss_nr;        // r_dlss_nr — Neural Rendering; overrides BOTH of the above in the same slot
-extern u32 ps_r_dlss_nr_featid; // r_dlss_nr_featid — the NGX feature ID being tried (no public constant exists)
-extern int ps_r_dlss_fg;        // r_dlss_fg — Stage C: DLSS Frame Generation (MFG)
-extern int ps_r_dlss_fg_mult;   // r_dlss_fg_mult — frame multiplier 2..6
+extern int ps_r_dlss_fg;        // r_dlss_fg — DLSS Frame Generation
 extern int ps_r_grass;
 extern int ps_r_trees;
 extern float ps_r_render_scale; // r_render_scale — internal resolution / display resolution when DLSS is not upscaling
@@ -2450,37 +2447,18 @@ void CRender::Render_Record()
         // same slot, not an extra stage. RR reads the guide G-buffer on top of the
         // three inputs SR already gets. No Streamline route for it here: SR-under-SL
         // exists as the Frame-Generation prerequisite, and FG + RR is a later step.
-        // NEURAL RENDERING (r_dlss_nr) is the same kind of route choice one step
-        // further: a third tenant of this one slot, and the one with priority when
-        // the player asks for it. It reads colour/depth/MV like SR and wants no
-        // guides — so unlike RR it has nothing extra to be ready first.
-        const bool useNR = VK::Dlss::NeuralRenderEnabled();
         // RR without room (or refused by NGX) falls through to plain SR with the engine's
         // own denoisers -- not to no upscaler at all. It is asked again every frame.
         const bool inputs = scImg != VK_NULL_HANDLE && mvImg != VK_NULL_HANDLE;
-        const bool useRR  = inputs && !useNR && VK::Dlss::RayReconEnabled()
+        const bool useRR  = inputs && VK::Dlss::RayReconEnabled()
             && VK::Dlss::EnsureFeatureRR(cmd, rext.width, rext.height, dext.width, dext.height,
                                          VK::SceneColor::Generation());
         // SL route: sl.dlss owns the NGX feature — the raw EnsureFeature would build
         // a SECOND tensor set (the mid-game-enable OOM crash, 22:51 log).
-        const bool useSL = !useNR && !useRR && ps_r_dlss_sl && VK::SL::SuperResAvailable();
-        // Same courtesy for NR, and it needs it more than RR does: its feature ID is
-        // a guess, so "nothing happened" is a REACHABLE state with a fixable cause.
-        // ⚠Not latched behind a static bool alone — re-arm it when the player picks a
-        // different r_dlss_nr_featid, or the one line they need never prints twice.
-        if (ps_r_dlss_nr && !useNR) {
-            static int s_saidNoNRFor = -1;
-            if (s_saidNoNRFor != (int)ps_r_dlss_nr_featid) {
-                s_saidNoNRFor = (int)ps_r_dlss_nr_featid;
-                Msg("![VK NR] r_dlss_nr 1 but Neural Rendering is not running: available=%d, "
-                    "feature id %u. If a CreateFeature line above says it was refused, try the "
-                    "next id (`r_dlss_nr_featid 15`). Whatever else was enabled stays active.",
-                    (int)VK::Dlss::NeuralRenderAvailable(), ps_r_dlss_nr_featid);
-            }
-        }
+        const bool useSL = !useRR && ps_r_dlss_sl && VK::SL::SuperResAvailable();
         // Say it once when the user asked for RR and cannot have it, instead of
         // silently running SR and letting them conclude RR "does nothing".
-        if (!ps_r_ssao_debug && (ps_r_dlss_rr == 1 || VK::RRGuide::Wanted()) && !useRR && !useNR && !VK::RRGuide::Preparing()) {
+        if (!ps_r_ssao_debug && (ps_r_dlss_rr == 1 || VK::RRGuide::Wanted()) && !useRR && !VK::RRGuide::Preparing()) {
             static bool s_saidNoRR = false;
             if (!s_saidNoRR) {
                 s_saidNoRR = true;
@@ -2492,19 +2470,17 @@ void CRender::Render_Record()
         // Streamline can only be brought up BEFORE the Vulkan device exists, so it is
         // decided at startup from user.ltx (HW_Vulkan.cpp Step 0). Flipping r_dlss_sl
         // mid-run therefore silently does nothing — say so instead of pretending.
-        if (ps_r_dlss_sl && !VK::SL::Inited()) {
+        if ((ps_r_dlss_sl || ps_r_dlss_fg) && !VK::SL::Inited()) {
             static bool s_saidNoSL = false;
             if (!s_saidNoSL) {
                 s_saidNoSL = true;
-                Msg("![VK DLSS] r_dlss_sl 1 but Streamline was NOT initialised this run — it must init "
+                Msg("![VK DLSS] r_dlss_sl / r_dlss_fg need Streamline and it was NOT initialised this run — it must init "
                     "before the Vulkan device is created. Put `r_dlss_sl 1` in user.ltx (or pass "
                     "-force_sl) and RESTART; raw NGX stays active meanwhile.");
             }
         }
         if (inputs &&
             (useRR ? true
-                   : useNR ? VK::Dlss::EnsureFeatureNR(cmd, rext.width, rext.height, dext.width, dext.height,
-                                                       VK::SceneColor::Generation())
                    : useSL ? VK::Dlss::EnsureFeatureSL(rext.width, rext.height, dext.width, dext.height)
                            : VK::Dlss::EnsureFeature(cmd, rext.width, rext.height, dext.width, dext.height,
                                                      VK::SceneColor::Generation())))
@@ -2550,16 +2526,19 @@ void CRender::Render_Record()
             // throw out of its vkQueuePresentKHR hook before (the 22:51 crash).
             const bool slProbe = (s_slRescueFrame == 0) ||
                                  ((Device.dwFrame - s_slRescueFrame) % 20u == 0u);
+            // Frame generation reads depth and motion under every upscaler route.
+            VK::SL::SrImg slDepth{ Swapchain.m_DepthImage, Swapchain.m_DepthView, Swapchain.m_DepthFormat, rext.width, rext.height };
+            VK::SL::SrImg slMotion{ mvImg, mvView, VK::MotionVec::Format(), rext.width, rext.height };
+            float jpx = 0.f, jpy = 0.f;
+            VK::Dlss::GetJitterPix(jpx, jpy);
+            if (VK::SL::FrameGenWanted()) {
+                VK::SL::ConfigureFG(rext.width, rext.height, dext.width, dext.height);
+                VK::SL::DebugTick();   // r_dlss_fg_debug: verify FG generating + Reflex live
+                if (!useSL)
+                    VK::SL::TagFrame(cmd, slDepth, slMotion, inLayout, VK::MotionVec::CurVP(), VK::MotionVec::PrevVP(),
+                                     jpx, jpy, histReset);
+            }
             if (useSL) {
-                // Stage C: when Frame Generation is on, (re)configure DLSS-G for this
-                // frame BEFORE the SR eval — the eval then tags depth+mvec so they
-                // survive to present, and the interposer's pacer generates frames.
-                if (VK::SL::FrameGenWanted()) {
-                    const u32 mult = (ps_r_dlss_fg_mult < 2) ? 2u :
-                                     (ps_r_dlss_fg_mult > 6) ? 6u : (u32)ps_r_dlss_fg_mult;
-                    VK::SL::ConfigureFG(mult - 1, rext.width, rext.height, dext.width, dext.height);
-                    VK::SL::DebugTick();   // r_dlss_fg_debug: verify FG generating + Reflex live
-                }
                 // Output → GENERAL (fully overwritten; raw path does this inside Evaluate).
                 // Explicit stage/access for the same reason as the raw path: sl.dlss ends
                 // up in the same NGX snippet, which CLEARS this image as well as computing
@@ -2570,21 +2549,15 @@ void CRender::Render_Record()
                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
                                      VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                float jpx = 0.f, jpy = 0.f;
-                VK::Dlss::GetJitterPix(jpx, jpy);
                 VK::SL::SrImg c{ scImg, scView, VK::SceneColor::Format(), rext.width, rext.height };
-                VK::SL::SrImg d{ Swapchain.m_DepthImage, Swapchain.m_DepthView, Swapchain.m_DepthFormat, rext.width, rext.height };
-                VK::SL::SrImg m{ mvImg, mvView, VK::MotionVec::Format(), rext.width, rext.height };
                 VK::SL::SrImg o{ VK::Dlss::OutputImage(), VK::Dlss::OutputView(), VK::Dlss::OutputFormat(), dext.width, dext.height };
-                evalOk = slProbe && VK::SL::EvaluateSR(cmd, c, d, m, o, VK::MotionVec::CurVP(), VK::MotionVec::PrevVP(),
+                evalOk = slProbe && VK::SL::EvaluateSR(cmd, c, slDepth, slMotion, o, VK::MotionVec::CurVP(), VK::MotionVec::PrevVP(),
                                                       jpx, jpy, histReset);
             } else {
                 VK::Dlss::Img c{ scView, scImg, VK::SceneColor::Format() };
                 VK::Dlss::Img d{ Swapchain.m_DepthView, Swapchain.m_DepthImage, Swapchain.m_DepthFormat };
                 VK::Dlss::Img m{ mvView, mvImg, VK::MotionVec::Format() };
-                if (useNR) {
-                    evalOk = VK::Dlss::EvaluateNR(cmd, c, d, m, rext.width, rext.height, histReset);
-                } else if (useRR) {
+                if (useRR) {
                     VK::Dlss::Img gn{ VK::RRGuide::NormalView(),  VK::RRGuide::NormalImage(),  VK::RRGuide::NormalFormat()  };
                     VK::Dlss::Img gd{ VK::RRGuide::DiffAlbView(), VK::RRGuide::DiffAlbImage(), VK::RRGuide::DiffAlbFormat() };
                     VK::Dlss::Img gs{ VK::RRGuide::SpecAlbView(), VK::RRGuide::SpecAlbImage(), VK::RRGuide::SpecAlbFormat() };
@@ -2748,6 +2721,11 @@ void CRender::Render_Record()
             VK::BadValue::EndFrame(g_FrameCtx.cmd);
         }
     }
+
+    // Before the UI and the frame generation copy, so both see the reworked picture.
+    VK::Dlss::NeuralRender(g_FrameCtx.cmd, Swapchain.m_Images[g_FrameCtx.imageIndex], Swapchain.m_Format, g_FrameCtx.displayExtent,
+        { Swapchain.m_DepthView, Swapchain.m_DepthImage, Swapchain.m_DepthFormat },
+        { VK::MotionVec::GetResultView(), VK::MotionVec::GetResultImage(), VK::MotionVec::Format() }, g_FrameCtx.extent);
 
     // PHASE B (editor-on-Vulkan): draw the editor grid/gizmos POST-TONEMAP on the
     // final LDR swapchain — crisp + bright direct colors, immune to bloom and the
@@ -3307,7 +3285,8 @@ void CRender::Begin_Render()
     // eval + FG) and, when Frame Generation is on, run Reflex sleep + the sim-start
     // latency marker. No-op when SL is off. Placed on the presenting path so the SL
     // token count tracks the interposer's present count.
-    VK::SL::FrameBegin();
+    const bool menuOpen = g_pGamePersistent && g_pGamePersistent->m_pMainMenu && g_pGamePersistent->m_pMainMenu->IsActive();
+    VK::SL::FrameBegin(menuOpen);
 
     // Expose this frame's command buffer to vkUIRender / VulkanUI so they
     // hit the immediate path instead of buffering into deferred queue.
@@ -3406,8 +3385,7 @@ void CRender::Begin_Render()
     g_FrameCtx.outExtent    = Swapchain.m_Extent;
 #ifdef __SWITCH__
     // 06-10: not under a game screen or the main menu -- the stretched UI was unreadable there (g_xr_nx_ui_native).
-    const bool uiScreen = g_xr_nx_ui_native
-        || (g_pGamePersistent && g_pGamePersistent->m_pMainMenu && g_pGamePersistent->m_pMainMenu->IsActive());
+    const bool uiScreen = g_xr_nx_ui_native || menuOpen;
     if (!uiScreen && g_xr_nx_crop   // nfs29: on by default
         && renderExtent.width < Swapchain.m_Extent.width && renderExtent.height < Swapchain.m_Extent.height)
         g_FrameCtx.outExtent = renderExtent;

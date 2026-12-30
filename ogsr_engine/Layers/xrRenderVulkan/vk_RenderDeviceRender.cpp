@@ -232,6 +232,12 @@ static void vk_apply_window_mode(HWND hWnd, u32& dwWidth, u32& dwHeight, const c
     MONITORINFO mi{ sizeof(MONITORINFO) };
     const bool haveMon = GetMonitorInfo(mon, &mi) != 0;
 
+    // A size picked in the options that covers the monitor cannot be a framed window:
+    // it means the whole screen. Clearing rs_fullscreen keeps the size, so it is not a pick.
+    const bool picked = psCurrentVidMode[0] != dwWidth || psCurrentVidMode[1] != dwHeight;
+    if (haveMon && picked && LONG(psCurrentVidMode[0]) >= mi.rcMonitor.right - mi.rcMonitor.left
+        && LONG(psCurrentVidMode[1]) >= mi.rcMonitor.bottom - mi.rcMonitor.top)
+        psDeviceFlags.set(rsFullscreen, true);
     const bool wantFullscreen = psDeviceFlags.test(rsFullscreen) && !bDrawBorders;
 
     // XROS_BACKGROUND (device.cpp): the same size, right of every monitor, behind

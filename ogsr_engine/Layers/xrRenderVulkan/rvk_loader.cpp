@@ -45,6 +45,7 @@
 #include "vk_ddgi.h"            // VK::DDGI::OnLevelUnload (the probe field described that world)
 #include "vk_gi_froxel.h"       // VK::GiFroxel::OnLevelUnload (its froxel copy described it too)
 #include "vk_pass_water.h"
+#include "vk_water_fill.h"
 #include "vk_pass_gather.h"     // VK::GatherPass::OnLevelUnload (its history described it too)
 #include "vk_wrc.h"             // VK::WRC::OnLevelUnload (its cells describe the level that is going away)
 #include "vk_clk.h"              // VK::ClkToMs — one calibrated rdtsc->ms for every load counter
@@ -663,6 +664,7 @@ void CRender::level_Load(IReader* fs)
     VK::Wallmarks::Prewarm();   // the first bullet hole / blood / rain otherwise builds its pipelines mid-fight
     LoadLevelDecor();
     VK::DDGI::BuildLevelOpenings();
+    VK::WaterFill::Build();
     b_loaded = TRUE;
     Msg("[Vulkan] level_Load() complete: %u visuals", (u32)Visuals.size());
 }
@@ -698,6 +700,7 @@ void CRender::level_Unload()
     VK::Lights::ClearPanels();
     VK::SynthCones::Clear();
     VK::Water_OnLevelUnload();
+    VK::WaterFill::Clear();
     VK::GatherPass::OnLevelUnload();
     // ...and every cell of the world radiance cache, which unlike a probe answers
     // with FULL confidence: a stale one would be authoritative radiance for a wall
@@ -750,7 +753,7 @@ void CRender::level_Unload()
     nVB_Strides.clear();
     xVB_Strides.clear();
 
-    if (Models) Models->ClearPool(true);
+    if (Models) { Models->ClearPool(true); Models->RetireLevelModels(); }
 
     if (Details) {
         Details->Unload();

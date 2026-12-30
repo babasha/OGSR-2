@@ -129,6 +129,7 @@
     <ClInclude Include="vk_pass_water.h" />
     <ClInclude Include="vk_water_ripple.h" />
     <ClInclude Include="vk_water_fft.h" />
+    <ClInclude Include="vk_water_fill.h" />
     <ClInclude Include="vk_pass_sky.h" />
     <ClInclude Include="vk_scene_color.h" />
     <ClInclude Include="vk_pass_tonemap.h" />
@@ -275,6 +276,7 @@
     <ClCompile Include="vk_pass_water.cpp" />
     <ClCompile Include="vk_water_ripple.cpp" />
     <ClCompile Include="vk_water_fft.cpp" />
+    <ClCompile Include="vk_water_fill.cpp" />
     <ClCompile Include="vk_pipeline_cache.cpp" />
     <ClCompile Include="vk_render_queue.cpp" />
     <ClCompile Include="vk_world_material.cpp" />

@@ -291,6 +291,24 @@ static void PrepareWorldTargets(FrameContext& ctx, VkCommandBuffer cmd, bool pre
     NX_GPU_MARK(cmd, "w.envLight");
 }
 
+// Rigid spawned visuals and level decor (CRender::add_Visual, CollectLevelDecor), each with its own world
+// matrix. The prepass needs them as much as the statics: AO, the sun mask, the lamp rays and the gather all
+// read its depth, and an object missing from it is lit as whatever stands behind it.
+static RenderQueue s_Dynamics;
+
+static void CollectWorldDynamics()
+{
+    g_RenderQueue.Clear();
+    for (const DynVisual& d : DynamicVisuals()) {
+        if (!d.vis) continue;
+        g_RenderQueue.SetSubmitHemi(d.hemi);   // per-object sky-ambient gate
+        d.vis->Submit(g_RenderQueue, d.xform, 0.0f);
+    }
+    g_RenderQueue.SetSubmitHemi(1.0f);
+    g_RenderQueue.SortByKey();
+    s_Dynamics.SwapItems(g_RenderQueue);
+}
+
 static double CollectWorldStatics(FrameContext& ctx, bool gpuWorld)
 {
     if (!ps_r_gpu_world && gpuWorld) {
@@ -505,6 +523,7 @@ static void ResolveWorldDepth(FrameContext& ctx, VkCommandBuffer cmd, bool gpuWo
         // Terrain is skipped inside both (its prepass depth is tessellated
         // and snow-displaced; a flat re-raster would fail LEQUAL).
         g_RenderQueue.FlushNormals(cmd, *ctx.viewProj);
+        s_Dynamics.FlushNormals(cmd, *ctx.viewProj);
         if (gpuWorld) { VK_REC_SUB("W/DrawNormals"); WorldGPU::DrawNormals(cmd, *ctx.viewProj, prepassSet); }
 
         Skinned_RenderNormalPrepass(cmd, *ctx.viewProj);
@@ -735,9 +754,11 @@ static void RenderWorldDepth(FrameContext& ctx, VkCommandBuffer cmd, bool prepas
         vkCmdSetDepthBias(cmd, 0.f, 0.f, 0.f);   // depth pipelines have dynamic bias — none here
 
         if (ps_r_world_geom_stats >= 2) VK::VRS::GeomStatsBegin(cmd, CommandManager.GetCurrentFrame(), 2);   // mode 2: statics only
-        if (!noPreDraw)
+        if (!noPreDraw) {
             g_RenderQueue.FlushDepth(cmd, *ctx.viewProj, false /*include alpha-tested*/, false /*alphaTestedOnly*/, true /*displaceTerrain: snow volume matches color*/,
                                      nullptr /*cull*/, mvPre, true /*screen*/);
+            s_Dynamics.FlushDepth(cmd, *ctx.viewProj, false, false, false, nullptr, mvPre, true /*screen*/);
+        }
         if (gpuWorld && !noPreDraw) { VK_REC_SUB("W/DrawDepth A"); WorldGPU::DrawDepth(cmd, *ctx.viewProj, true /*displaceTerrain*/, WorldGPU::DrawSet::A, mvPre); }   // GPU static set into the prepass depth
         if (ps_r_world_geom_stats >= 2) VK::VRS::GeomStatsEnd(cmd, CommandManager.GetCurrentFrame(), 2);
 
@@ -980,7 +1001,7 @@ static void DrawWorldGeometry(FrameContext& ctx, VkCommandBuffer cmd, bool prepa
       g_RenderQueue.Flush(ctx); }
     NX_GPU_MARK(cmd, "w.cpuFlush");     // the CPU statics queue (non-GPU leaves)
     if (fsSplit) VK::VRS::SubStatsEnd(cmd, fsFrame, 0);
-    g_RenderQueue.SetATEqual(false);   // dynamics flush below is NOT in the prepass
+    g_RenderQueue.SetATEqual(false);
     g_RenderQueue.SetPrepassZ(false);
     // GPU static set (drawn after the CPU flush so DrawColor's self-contained
     // pushes don't disturb Flush's push state). EnvLight set = set 1. worldOccluded
@@ -1002,29 +1023,14 @@ static void DrawWorldGeometry(FrameContext& ctx, VkCommandBuffer cmd, bool prepa
     VK::Prof::ZoneEnd(cmd, zStatics);
     NX_GPU_MARK(cmd, "w.statics");
 
-    // Dynamic (spawned) visuals — collected by CRender::add_Visual this frame.
-    // Same render pass / depth as the statics; each carries its own world matrix,
-    // so Flush pushes a per-item MVP (= xform * viewProj). vkFHierrarhyVisual /
-    // CKinematics recurse into children inside Submit. Skinned leaves with no VB
-    // (index-only stopgap) self-skip in Submit until the skinned path is ported.
+    // Rigid dynamics, collected by CollectWorldDynamics. Same render pass / depth as
+    // the statics; Flush pushes a per-item MVP (= xform * viewProj).
     if (fsSplit) VK::VRS::SubStatsBegin(cmd, fsFrame, 3);
-    if (!DynamicVisuals().empty()) {
-        g_RenderQueue.Clear();
-        for (const DynVisual& d : DynamicVisuals()) {
-            if (d.vis) {
-                g_RenderQueue.SetSubmitHemi(d.hemi);   // per-object sky-ambient gate
-                d.vis->Submit(g_RenderQueue, d.xform, 0.0f);
-            }
-        }
-        g_RenderQueue.SetSubmitHemi(1.0f);             // reset for the next (static) flush
-        g_RenderQueue.SortByKey();
-        // No tessellation for dynamics: the world VS emits MODEL-space
-        // vWorldPos, so the TES camera-distance factor would be garbage
-        // under a non-identity model xform.
-        g_RenderQueue.SetAllowTess(false);
-        g_RenderQueue.Flush(ctx);
-        g_RenderQueue.SetAllowTess(true);
-    }
+    // No tessellation for dynamics: the world VS emits MODEL-space
+    // vWorldPos, so the TES camera-distance factor would be garbage
+    // under a non-identity model xform.
+    s_Dynamics.SetAllowTess(false);
+    s_Dynamics.Flush(ctx);
     if (fsSplit) VK::VRS::SubStatsEnd(cmd, fsFrame, 3);
 
     // Skinned dynamic leaves (NPCs / weapons / hands): GPU skinning, own pipeline +
@@ -1269,6 +1275,7 @@ void Pass_World(FrameContext& ctx)
     // path can no longer draw them, so the GPU path stays forced on. For a true
     // r_gpu_world A/B set r_pool_compact 0 and reload the level.
     const bool gpuWorld = (ps_r_gpu_world || WorldGPU::PoolsCompacted()) && WorldGPU::Built();
+    CollectWorldDynamics();
     const double cpuCollectMs = CollectWorldStatics(ctx, gpuWorld);
 
     // ---- Two-phase occlusion for the DEPTH PREPASS (r_hzb_prepass) ----------

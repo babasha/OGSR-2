@@ -152,6 +152,27 @@ VkExtent2D CVulkanSwapchain::ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& ca
     return actualExtent;
 }
 
+// A minimised window: Win32 reports a 0x0 surface, whatever size the caller asks for.
+bool CVulkanSwapchain::SurfaceIsEmpty() const
+{
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VulkanHW.m_PhysicalDevice, VulkanHW.m_Surface, &caps) != VK_SUCCESS) return false;
+    return caps.currentExtent.width == 0 || caps.currentExtent.height == 0;
+}
+
+bool CVulkanSwapchain::ShouldRender()
+{
+    if (m_IsMinimized && m_Extent.width && m_Extent.height) {
+        if (SurfaceIsEmpty()) {
+            Sleep(10);   // nothing is presented, so nothing else paces the frames
+            return false;
+        }
+        Msg("[Vulkan] Window is back");
+        Recreate(m_Extent.width, m_Extent.height);
+    }
+    return !m_IsMinimized && m_Swapchain != VK_NULL_HANDLE;
+}
+
 // Создание swapchain
 void CVulkanSwapchain::Create(u32 width, u32 height)
 {
@@ -344,6 +365,13 @@ void CVulkanSwapchain::Destroy()
 // Пересоздание swapchain (при resize)
 void CVulkanSwapchain::Recreate(u32 width, u32 height)
 {
+    // The old one stays until there is a surface to replace it: its size, depth and views are still asked for.
+    if (m_Swapchain != VK_NULL_HANDLE && SurfaceIsEmpty()) {
+        if (!m_IsMinimized) Msg("[Vulkan] Window minimized, frames are skipped");
+        m_IsMinimized = true;
+        return;
+    }
+
     Msg("[Vulkan] Recreating swapchain: %dx%d", width, height);
 
     // Ждём завершения работы
@@ -365,6 +393,7 @@ u32 CVulkanSwapchain::AcquireNextImage(VkSemaphore semaphore, VkFence fence)
         Msg("[Vulkan] Present settings changed (vsync %d, fps lock %s) - recreating swapchain",
             psDeviceFlags.test(rsVSync) ? 1 : 0, g_dwFPSlimit ? "on" : "off");
         Recreate(m_Extent.width, m_Extent.height);
+        if (m_IsMinimized) return UINT32_MAX;
     }
 
     u32 imageIndex = 0;
@@ -379,6 +408,7 @@ u32 CVulkanSwapchain::AcquireNextImage(VkSemaphore semaphore, VkFence fence)
         // Recreate swapchain
         VK_DeviceWaitIdleLocked();
         Recreate(m_Extent.width, m_Extent.height);
+        if (m_IsMinimized) return UINT32_MAX;
         // Try acquire again
         result = vkAcquireNextImageKHR(VulkanHW.m_Device, m_Swapchain, UINT64_MAX,
                                         semaphore, fence, &imageIndex);

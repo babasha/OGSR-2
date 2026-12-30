@@ -61,26 +61,33 @@ float SF_Valid(vec3 wp, vec3 N) {
     return up * onTop;
 }
 
-// Mean curvature (Laplacian of height) from the map. >0 concave (basins/ruts/pits
-// where rain+snow+leaves collect), <0 convex (ridges/bumps/edges). Per-tap height
-// deltas are CLIFF-CLAMPED so vertical structure edges (walls, roof rims) don't
-// blow the value up into blocky garbage.
-float SF_Curvature(vec3 wp) {
-    float e = SF_Eps();
-    float maxD = e * 1.5;   // reject deltas steeper than ~tan 56deg (walls/cliffs/canopy rims)
+// The lie of the ground around a point, off the rain map: x = mean curvature (Laplacian
+// of height, >0 concave: basins, ruts, pits where rain, snow and leaves collect),
+// y = share of the surroundings that lie lower and drain it.
+// Twelve taps over a disc, turned by a slow function of the place. Four taps along the axes
+// printed every kerb, slab and wall into the water as shifted copies with straight edges.
+// A neighbour steeper than a bank is a wall or a box and tells nothing about the ground.
+vec2 SF_Ground(vec3 wp) {
+    float reach = SF_Eps() * 1.1;
     // A missing neighbour has no height. Do not treat it as the near plane.
     vec2 uv;
-    if (!SF_MapUV(wp, uv)) return 0.0;
-    vec2 dx = abs(L.rain_vp[0].xy) * (0.5 * e);
-    vec2 dz = abs(L.rain_vp[2].xy) * (0.5 * e);
-    if (any(lessThan(min(uv, 1.0 - uv), max(dx, dz)))) return 0.0;
+    if (!SF_MapUV(wp, uv)) return vec2(0.0);
+    vec2 dx = abs(L.rain_vp[0].xy) * (0.5 * reach);
+    vec2 dz = abs(L.rain_vp[2].xy) * (0.5 * reach);
+    if (any(lessThan(min(uv, 1.0 - uv), dx + dz))) return vec2(0.0);
     float h = -textureLod(uRainMap, uv, 0.0).r * SF_ZRANGE;
-    float dx1 = clamp(SF_HeightAt(wp + vec3( e, 0.0, 0.0)) - h, -maxD, maxD);
-    float dx0 = clamp(SF_HeightAt(wp + vec3(-e, 0.0, 0.0)) - h, -maxD, maxD);
-    float dz1 = clamp(SF_HeightAt(wp + vec3(0.0, 0.0,  e)) - h, -maxD, maxD);
-    float dz0 = clamp(SF_HeightAt(wp + vec3(0.0, 0.0, -e)) - h, -maxD, maxD);
-    return (dx1 + dx0 + dz1 + dz0) / (e * e);
+    float turn = 2.6 * sin(wp.x * 0.83 + 1.3 * sin(wp.z * 0.57)) + 2.1 * sin(wp.z * 0.71 - 1.1 * sin(wp.x * 0.49));
+    vec2 sum = vec2(0.0);
+    for (int i = 0; i < 12; ++i) {
+        float r = reach * sqrt((float(i) + 0.5) / 12.0);
+        float a = turn + float(i) * 2.399963;
+        float d = SF_HeightAt(wp + vec3(cos(a) * r, 0.0, sin(a) * r)) - h;
+        float s = d / r;
+        sum += vec2((1.0 - smoothstep(0.25, 0.5, abs(s))) * 4.0 * d / (r * r), smoothstep(0.02, 0.14, -s));
+    }
+    return sum / 12.0;
 }
+float SF_Curvature(vec3 wp) { return SF_Ground(wp).x; }
 
 // Concavity 0..1: open basins where rain/snow/leaves/fog collect. Positive
 // curvature = concave, GATED by sky exposure so (a) the unreliable under-cover map

@@ -294,6 +294,56 @@
              data-tip="Шумоподавление DLSS (Ray Reconstruction)" data-tip2="Нейросеть DLSS чистит шум трассировки и заодно делает апскейл. Авто - включается вместе с лучами. С FSR всегда работает наш шумоподавитель.">
             <span class="lbl">Шумоподавление DLSS</span><span class="ctl"/>
         </div>
+        <div class="opt green" data-opt="r_dlss_fg" data-type="list" data-need="r_fg_selectable" data-restart="1"
+             data-values="0|Выкл.;2|x2;3|x3;4|x4"
+             data-tip="Генерация кадров DLSS" data-tip2="Нейросеть дорисовывает промежуточные кадры: движение плавнее, но задержка управления чуть больше. Лучше всего, когда без неё хотя бы 50-60 кадров в секунду. Включается при следующем запуске игры.">
+            <span class="lbl">Генерация кадров (нужен перезапуск)</span><span class="ctl"/>
+        </div>
+        <!-- DLSS 5. Shown only where nvngx_dlssnr.dll lies next to the exe and the card runs it. -->
+        <div class="opt red" data-opt="r_dlss_nr" data-type="list" data-preset="1" data-need="r_dlss_nr_avail"
+             data-values="0|Выкл.;1|Вкл."
+             data-tip="Нейрорендеринг (DLSS 5)" data-tip2="Нейросеть NVIDIA дорабатывает готовый кадр: свет, материалы, лица. Работает поверх любого апскейлера. Заметно снижает частоту кадров и занимает видеопамять.">
+            <span class="lbl">Нейрорендеринг (DLSS 5)</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_dlss_nr_style" data-type="list" data-need="r_nr_on"
+             data-values="1|Естественный;0|Стандартный;2|Кинематографичный"
+             data-tip="Стиль DLSS 5" data-tip2="Естественный меньше всего меняет яркость и тени игры. Стандартный и кинематографичный сильнее.">
+            <span class="lbl">Стиль DLSS 5</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_dlss_nr_intensity" data-type="list" data-need="r_nr_on"
+             data-values="0.2|20%;0.4|40%;0.6|60%;0.8|80%;1|100%"
+             data-tip="Сила DLSS 5" data-tip2="Насколько сильно нейросеть меняет исходный кадр.">
+            <span class="lbl">Сила DLSS 5</span><span class="ctl"/>
+        </div>
+        <div class="opt red" data-opt="r_dlss_nr_scale" data-type="list" data-need="r_nr_on"
+             data-values="0.5|50%;0.75|75%;1|100%"
+             data-tip="Разрешение DLSS 5" data-tip2="Размер кадра, с которым работает нейросеть. Меньше - быстрее и меньше видеопамяти, но правки грубее.">
+            <span class="lbl">Разрешение DLSS 5</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_dlss_nr_structure" data-type="list" data-need="r_nr_on"
+             data-values="0|0%;0.25|25%;0.5|50%;0.75|75%;1|100%"
+             data-tip="Детализация DLSS 5" data-tip2="Насколько подчёркивать мелкие детали поверхностей.">
+            <span class="lbl">Детализация DLSS 5</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_dlss_nr_tone" data-type="list" data-need="r_nr_on"
+             data-values="0|0%;0.25|25%;0.5|50%;0.75|75%;1|100%"
+             data-tip="Локальный контраст DLSS 5" data-tip2="Насколько менять яркость и контраст отдельных участков кадра.">
+            <span class="lbl">Локальный контраст DLSS 5</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_dlss_nr_skin" data-type="list" data-need="r_nr_on"
+             data-values="-1|Как детализация;0|0%;0.25|25%;0.5|50%;0.75|75%;1|100%"
+             data-tip="Детализация кожи DLSS 5" data-tip2="Отдельная сила деталей для кожи персонажей.">
+            <span class="lbl">Детализация кожи DLSS 5</span><span class="ctl"/>
+        </div>
+        <div class="opt green" data-opt="r_dlss_nr_mask" data-type="check" data-need="r_nr_on"
+             data-tip="Автомаска DLSS 5" data-tip2="Нейросеть сама находит людей и передний план и обрабатывает их отдельно.">
+            <span class="lbl">Автомаска DLSS 5</span><span class="ctl"/>
+        </div>
+        <div class="opt yellow" data-opt="r_dlss_nr_preset" data-type="list" data-need="r_nr_on"
+             data-values="0|Авто;1|A;2|B (быстрее)"
+             data-tip="Модель DLSS 5" data-tip2="Какую нейросеть использовать. B легче для видеокарты.">
+            <span class="lbl">Модель DLSS 5</span><span class="ctl"/>
+        </div>
         <div class="opt" data-opt="r_dlss_overridden" data-type="list" data-need="r_ups_override"
              data-values="1|Модель выбирает драйвер"
              data-tip="Драйвер подменяет модель DLSS" data-tip2="В приложении NVIDIA включена замена модели DLSS, поэтому выбор модели в игре не действует. Вернуть: настройки графики игры в приложении NVIDIA, DLSS Override - Off.">

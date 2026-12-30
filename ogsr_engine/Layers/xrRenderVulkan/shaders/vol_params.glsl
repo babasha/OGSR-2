@@ -47,7 +47,7 @@ layout(set = VOL_SET, binding = VOL_B) uniform Vol {
     mat4 spot_pool_vp[8];
     vec4 smokeParams;  // Stage-1 VMS: x = smoke-inject strength (0 = no injected smoke)
     vec4 sampleFrame;     // x = frame; for the smoke alone: y = 65536 + which of the first 16 lamps are torches, z = of the next 16; w = the part of a spot tile its map fills (r_spot_scale)
-    vec4 air;          // xyz unused, w = VSM depth bias of a point in the air
+    vec4 air;          // x, y = what brings dust and mist under a roof back to the tuned density, z = the camera is under one, w = VSM depth bias of a point in the air
     mat4 terra_vp;     // world → terrain-height-map clip (baked once per level)
     vec4 terra;        // x = map eye Y, y = zNear, z = zRange, w = valid (0 = eye-relative fallback)
     vec4 fog3;         // V-0: x = albedo (sigma_s = sigma_t * albedo), y = noise on scatter (0 = legacy: on extinction), zw reserved

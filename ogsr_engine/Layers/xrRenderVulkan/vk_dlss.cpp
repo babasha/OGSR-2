@@ -20,10 +20,11 @@ extern int ps_r_profiler;
 extern int ps_r_dlss_avail;
 extern int ps_r_dlss_rr_avail;
 extern int ps_r_dlss_nr_avail;
+extern int ps_r_dlss_fg_avail;
 namespace VK { namespace Dlss {
 bool Init()
 {
-    ps_r_dlss_avail = ps_r_dlss_rr_avail = ps_r_dlss_nr_avail = 0;
+    ps_r_dlss_avail = ps_r_dlss_rr_avail = ps_r_dlss_nr_avail = ps_r_dlss_fg_avail = 0;
     Msg("[VK DLSS] NGX is not available on this platform (no arm64 SDK)");
     return false;
 }
@@ -62,9 +63,7 @@ bool RayReconRunning() { return false; }
 bool EnsureFeatureRR(VkCommandBuffer, u32, u32, u32, u32, u32) { return false; }
 bool EvaluateRR(VkCommandBuffer, const Img&, const Img&, const Img&, const Img&, const Img&, const Img&, u32, u32, bool) { return false; }
 bool NeuralRenderAvailable() { return false; }
-bool NeuralRenderEnabled() { return false; }
-bool EnsureFeatureNR(VkCommandBuffer, u32, u32, u32, u32, u32) { return false; }
-bool EvaluateNR(VkCommandBuffer, const Img&, const Img&, const Img&, u32, u32, bool) { return false; }
+void NeuralRender(VkCommandBuffer, VkImage, VkFormat, VkExtent2D, const Img&, const Img&, VkExtent2D) {}
 }} // namespace VK::Dlss
 #else
 
@@ -93,18 +92,19 @@ extern int ps_r_ssao_debug;
 extern int ps_r_dlss_rr;          // r_dlss_rr — Ray Reconstruction master toggle (overrides Super Resolution)
 extern u32 ps_r_dlss_rr_preset;   // r_dlss_rr_preset — RR model hint: 0=driver default, 4=D, 5=E, 6=F (RR has its OWN preset enum)
 extern int ps_r_dlss_rr_avail;    // r_dlss_rr_avail — the RR capability probe's answer, published like r_dlss_avail
-extern int ps_r_dlss_nr;          // r_dlss_nr — Neural Rendering master toggle (overrides RR *and* Super Resolution)
-extern u32 ps_r_dlss_nr_featid;   // r_dlss_nr_featid — NGX feature ID to create; no public constant exists for this network
-extern u32 ps_r_dlss_nr_preset;   // r_dlss_nr_preset — DLSSNR.Hint.Render.Preset, 0 = driver default
-extern int ps_r_dlss_nr_avail;    // r_dlss_nr_avail — published like r_dlss_rr_avail
-extern u32 ps_r_dlss_nr_style;        // r_dlss_nr_style — DLSSNR.Style
-extern u32 ps_r_dlss_nr_cfg;      // r_dlss_nr_cfg — bitmask of WHICH creation keys to send (the create-parameter sweep)
-extern int ps_r_dlss_overridden;  // r_dlss_overridden — NGX said the driver replaces the DLSS model (shown in the options)
-extern int ps_r_dlss_nr_debug;    // r_dlss_nr_debug — pipe NGX's own log (the network's only voice) into ours
-extern float ps_r_dlss_nr_intensity;  // look knobs; < 0 = do not send the key, keep the network's own default
+extern int   ps_r_dlss_nr;           // Neural Rendering (DLSS 5), see vk_dlss.h
+extern int   ps_r_dlss_nr_avail;     // published like r_dlss_rr_avail
+extern int   ps_r_dlss_fg_avail;     // published like r_dlss_rr_avail
+extern int   ps_r_dlss_nr_debug;     // forward NGX's own log into ours
+extern u32   ps_r_dlss_nr_preset;    // 0 = the library's default, 1 = A, 2 = B
+extern u32   ps_r_dlss_nr_style;     // 0 standard, 1 natural, 2 cinematic
+extern int   ps_r_dlss_nr_mask;      // the network finds people and foreground itself
+extern float ps_r_dlss_nr_scale;     // working size of the network per side
+extern float ps_r_dlss_nr_intensity;
 extern float ps_r_dlss_nr_structure;
 extern float ps_r_dlss_nr_tone;
-extern float ps_r_dlss_nr_skin;
+extern float ps_r_dlss_nr_skin;      // < 0 = follows the structure strength
+extern int ps_r_dlss_overridden;  // r_dlss_overridden — NGX said the driver replaces the DLSS model (shown in the options)
 extern int ps_r_dlss_vram;        // r_dlss_vram — MB of VRAM one NGX feature is assumed to need (0 = estimate from the display size)
 
 namespace VK { namespace Dlss {
@@ -192,7 +192,7 @@ bool Init()
 {
     if (s_inited) return true;
     // A failed probe is final for this init. -1 means the probe has not run yet.
-    ps_r_dlss_avail = ps_r_dlss_rr_avail = ps_r_dlss_nr_avail = 0;
+    ps_r_dlss_avail = ps_r_dlss_rr_avail = ps_r_dlss_nr_avail = ps_r_dlss_fg_avail = 0;
     if (VulkanHW.m_Instance == VK_NULL_HANDLE || VulkanHW.m_Device == VK_NULL_HANDLE) {
         Msg("![VK DLSS] device not ready — skipping NGX init");
         return false;
@@ -249,23 +249,13 @@ bool Init()
     NVSDK_NGX_Parameter_GetI(s_caps, NVSDK_NGX_Parameter_SuperSamplingDenoising_MinDriverVersionMajor,   &rrDrvMaj);
     NVSDK_NGX_Parameter_GetI(s_caps, NVSDK_NGX_Parameter_SuperSamplingDenoising_MinDriverVersionMinor,   &rrDrvMin);
 
-    // ⚠Neural Rendering has NO documented capability key: the 310.8 snippet is
-    // unreleased and nothing in this SDK names one. Probe the two spellings its
-    // parameter namespace makes plausible — and treat silence as UNKNOWN, not as
-    // "unavailable". A negative answer we never actually asked for would disable the
-    // feature on hardware that supports it; the create call is the honest verdict,
-    // and it latches after one refusal (EnsureFeatureNR) so letting it run is cheap.
-    int nrAvail = 0;
-    const char* nrKey = nullptr;
-    if (NVSDK_NGX_SUCCEED(NVSDK_NGX_Parameter_GetI(s_caps, "DLSSNR.Available", &nrAvail)))
-        nrKey = "DLSSNR.Available";
-    else if (NVSDK_NGX_SUCCEED(NVSDK_NGX_Parameter_GetI(s_caps, "NeuralRendering.Available", &nrAvail)))
-        nrKey = "NeuralRendering.Available";
+    int nrAvail = 0;   // stays 0 without the library or on a card NGX refuses
+    NVSDK_NGX_Parameter_GetI(s_caps, "DLSSNR.Available", &nrAvail);
 
     s_srAvail = (srAvail != 0);
     s_fgAvail = (fgAvail != 0);
     s_rrAvail = (rrAvail != 0);
-    s_nrAvail = nrKey ? (nrAvail != 0) : true;
+    s_nrAvail = (nrAvail != 0);
     s_inited  = true;
     // ⭐Publish the answer. The options screen has no way to call in here (it
     // lives in xrGame, a different module) and a DLSS row on a card that cannot
@@ -273,6 +263,7 @@ bool Init()
     ps_r_dlss_avail = s_srAvail ? 1 : 0;
     ps_r_dlss_rr_avail = s_rrAvail ? 1 : 0;
     ps_r_dlss_nr_avail = s_nrAvail ? 1 : 0;
+    ps_r_dlss_fg_avail = s_fgAvail ? 1 : 0;
 
     Msg("[VK DLSS] NGX initialised.");
     Msg("[VK DLSS]   Super Resolution : %s%s (min driver %d.%d)",
@@ -284,12 +275,7 @@ bool Init()
     Msg("[VK DLSS]   Ray Reconstruct. : %s%s (min driver %d.%d)",
         s_rrAvail ? "AVAILABLE" : "unavailable",
         rrNeedsDrv ? " [NEEDS NEWER DRIVER]" : "", rrDrvMaj, rrDrvMin);
-    // Say which of the two it is. "AVAILABLE" from a probe that found no key at all
-    // is a guess, and printing it as though it were an answer is how a later session
-    // ends up debugging the wrong half of this.
-    Msg("[VK DLSS]   Neural Rendering : %s (%s)",
-        s_nrAvail ? "AVAILABLE" : "unavailable",
-        nrKey ? nrKey : "no capability key answered - assumed, create will decide");
+    Msg("[VK DLSS]   Neural Rendering : %s", s_nrAvail ? "AVAILABLE" : "unavailable");
     return true;
 }
 
@@ -315,38 +301,13 @@ namespace {
     // bare names, so a shared bag would carry BOTH sets of stale resource pointers.
     NVSDK_NGX_Parameter* s_paramsNR  = nullptr;
     NVSDK_NGX_Handle*    s_featureNR = nullptr;
-    u32 s_nrRenderW = 0, s_nrRenderH = 0, s_nrDispW = 0, s_nrDispH = 0;
-    u32 s_nrPreset    = 0xFFFFFFFFu;
-    u32 s_nrStyle     = 0xFFFFFFFFu;   // ⚠a CREATE-time key too — left out of the cache it would silently do nothing
-    u32 s_nrInputsGen = 0xFFFFFFFFu;   // scene-target generation the NR feature was built against
-    u32 s_nrFeatId    = 0xFFFFFFFFu;   // feature ID it was actually created with
-    // (s_nrAvail lives with the other availability flags above — Init() sets it, and
-    // Init() is compiled before this block.)
-    // ⚠The create-failure latch, and the reason a wrong r_dlss_nr_featid is cheap.
-    // EnsureFeatureNR runs every frame and its rebuild path calls vkDeviceWaitIdle;
-    // retrying a refused feature ID once a frame would stall the renderer far worse
-    // than the network itself ever could. Holds the ID that failed, so changing the
-    // cvar clears it and nothing else does.
-    u32 s_nrFailedId  = 0xFFFFFFFFu;
-    u32 s_nrFailedCfg = 0xFFFFFFFFu;   // ...and the key set it was refused WITH: sweeping r_dlss_nr_cfg must re-arm the attempt
-    u32 s_nrCfg       = 0xFFFFFFFFu;   // key set the live feature was built with
-
-    // ⚠WHY THERE IS NO HAND-ROLLED SNIPPET LOADER HERE, having tried one:
-    // nvngx_dlssnr.dll cannot be brought up by us, and both doors are shut from the
-    // driver side, not by anything this code does.
-    //   1. Through the runtime (what this file does): nvngx.dll resolves a feature ID
-    //      to a snippet FILENAME through a table shipped with the driver. 616.56's
-    //      table holds the wide strings "dlss", "dlssd" and "dlssg" and no "dlssnr",
-    //      so no feature ID can name this file — hence 0xBAD0000B
-    //      (UnableToInitializeFeature, "the library for that feature could not be
-    //      found") identically for every ID tried. The ID was never the variable.
-    //   2. Calling the snippet's own exported Init directly: it resolves ITS CALLER
-    //      (GetModuleHandleExW on the return address, then GetModuleFileNameW) and
-    //      compares the path against the wide string "nvngx.dll" in its own .rdata.
-    //      Anything that is not the NGX core gets 0xBAD00002 (PlatformError) before
-    //      it touches the device. Verified against a live run, not inferred.
-    // So this stays on the ordinary runtime path, which is the one that starts
-    // working the day a driver ships a "dlssnr" entry — no code change needed then.
+    struct NrImage { VkImage image = VK_NULL_HANDLE; VmaAllocation alloc = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
+    NrImage s_nrIn, s_nrOut;   // the picture the network is shown and its answer, display size
+    // What the live feature was built with, and what NGX refused last (asked once per setting).
+    struct NrBuild {
+        u32 w = 0, h = 0, preset = 0; float scale = 0.f, structure = 0.f;
+        bool operator==(const NrBuild&) const = default;
+    } s_nrBuilt, s_nrRefused;
     u32 s_fRenderW = 0, s_fRenderH = 0, s_fDispW = 0, s_fDispH = 0;
     u32 s_fPreset  = 0xFFFFFFFFu;   // preset the live feature was built with (r_dlss_preset)
     u32 s_fInputsGen = 0xFFFFFFFFu; // input-target generation the feature was built against
@@ -505,6 +466,7 @@ namespace {
     }
 
     std::atomic<u32> s_ngxReserveMB{0};   // VRAM the LIVE feature needs kept free (0 = none)
+    std::atomic<u32> s_nrReserveMB{0};    // the same for Neural Rendering, which runs beside it
     // ⚠The gate can hold a feature off for seconds at a time, and CRender::Begin jitters
     // the camera a whole frame BEFORE End() finds out whether anything will resolve it.
     // Left alone that is a shimmering image with no upscaler behind it — strictly worse
@@ -512,10 +474,11 @@ namespace {
     bool s_roomBlocked = false;
     // RR and SR back off separately: a shared counter would be reset by every SR success
     // and RR would ask the streamer to demote textures for ever. RR has a fallback (plain
-    // SR), so only the SR / NR gate leaves the frame unresolved.
+    // SR), so only the SR gate leaves the frame unresolved.
     struct RoomGate { bool blocksFrame; u32 tries; u32 nextFrame; };
     RoomGate s_gateRR{ false, 0, 0 };
     RoomGate s_gateSR{ true, 0, 0 };
+    RoomGate s_gateNR{ false, 0, 0 };
     u32 s_rrRetryFrame = 0;   // NGX refused to create RR: plain SR runs until then
 
     bool HaveRoomForNgx(RoomGate& gate, const char* who, u32 needMB)
@@ -605,13 +568,7 @@ bool        OutputReady()  { return s_outImg != VK_NULL_HANDLE; }
 // OutputView; without it the tonemap sampled an undefined image after a failed
 // SL evaluate ("blue screen").
 namespace { bool s_slShadow = false; bool s_resolved = false; }
-// ⚠EVERY occupant of the slot counts, Neural Rendering included. This is the gate
-// the tonemap asks before it samples OutputView, and it listed SR, RR and the SL
-// shadow — but not NR, whose whole point is that it runs with the other two
-// RELEASED. The result: NR created its feature, evaluated successfully every frame,
-// and the composite kept sampling raw scene colour because nothing here said the
-// slot was occupied. A resolve nobody reads is indistinguishable from no resolve.
-bool        FeatureReady() { return (s_feature != nullptr || s_featureRR != nullptr || s_featureNR != nullptr || s_slShadow) && s_outImg != VK_NULL_HANDLE; }
+bool        FeatureReady() { return (s_feature != nullptr || s_featureRR != nullptr || s_slShadow) && s_outImg != VK_NULL_HANDLE; }
 bool        ResolvedThisFrame()       { return s_resolved; }
 void        SetResolvedThisFrame(bool ok) { s_resolved = ok; }
 
@@ -666,14 +623,6 @@ void NewFrameJitter(u32 renderW, u32 renderH)
     // Halton is 1-based for a well-distributed sequence; map [0,1) → [-0.5, 0.5].
     s_jitterPixX = Halton(s_jitterPhase + 1, 2) - 0.5f;
     s_jitterPixY = Halton(s_jitterPhase + 1, 3) - 0.5f;
-    // ⚠Neural Rendering takes NO jitter offset. The 310.8 snippet exports keys for
-    // colour, depth, motion vectors, the sub-rects, the scales, Reset and the look
-    // knobs — and nothing for a sub-pixel offset. A network that is never told the
-    // offset cannot undo it, so a jittered input would just shimmer by up to a pixel
-    // per frame. While NR owns the slot the camera sits on the pixel centre. The
-    // sequence still ADVANCES so that switching back to SR mid-run resumes a
-    // properly distributed phase instead of restarting from Halton(1).
-    if (NeuralRenderEnabled()) { s_jitterPixX = 0.0f; s_jitterPixY = 0.0f; }
 }
 
 void GetJitterPix(float& outX, float& outY)
@@ -761,18 +710,6 @@ bool RayReconEnabled()
     return VK::RRGuide::Ready() && VK::RRGuide::Wanted();
 }
 
-bool NeuralRenderAvailable() { return s_inited && s_nrAvail; }
-
-bool NeuralRenderEnabled()
-{
-    // ⚠The latch is part of the gate. Once NGX has refused this feature ID there is
-    // nothing to route to, and reporting "enabled" would send the frame down a path
-    // whose EnsureFeatureNR returns false every time — the tonemap would then gate
-    // itself off and the screen would simply stop updating.
-    return s_inited && s_nrAvail && Selected() && ps_r_dlss_nr != 0
-        && !(s_nrFailedId == ps_r_dlss_nr_featid && s_nrFailedCfg == ps_r_dlss_nr_cfg);
-}
-
 namespace {
     // 1x1 R32F exposure texture, shared by both features (created once, reused).
     bool EnsureExpTex()
@@ -819,27 +756,6 @@ namespace {
         s_rrExpMode   = 0xFFFFFFFFu;
     }
 
-    void ReleaseFeatureNR()
-    {
-        s_ngxReserveMB.store(0, std::memory_order_relaxed);
-        if (s_featureNR) { NVSDK_NGX_VULKAN_ReleaseFeature(s_featureNR); s_featureNR = nullptr; }
-        s_evalChain   = false;   // the temporal history died with the feature, same as RR
-        s_camPosValid = false;
-        s_nrRenderW = s_nrRenderH = s_nrDispW = s_nrDispH = 0;
-        s_nrPreset    = 0xFFFFFFFFu;
-        s_nrStyle     = 0xFFFFFFFFu;
-        s_nrInputsGen = 0xFFFFFFFFu;
-        s_nrFeatId    = 0xFFFFFFFFu;
-        s_nrCfg       = 0xFFFFFFFFu;
-    }
-
-    // Send a float knob only if the user actually moved it off -1. Setting every key
-    // to a made-up neutral would overwrite the network's own tuning with our guess:
-    // none of these ranges are documented, so "not sent" is the only honest default.
-    void SetNrKnob(NVSDK_NGX_Parameter* p, const char* key, float v)
-    {
-        if (v >= 0.f) NVSDK_NGX_Parameter_SetF(p, key, v);
-    }
 }
 
 void ReleaseIdleRR()
@@ -854,11 +770,10 @@ void ReleaseIdle()
     s_roomBlocked = false;
     s_gateRR.tries = s_gateSR.tries = 0;
     s_gateRR.nextFrame = s_gateSR.nextFrame = s_rrRetryFrame = 0;
-    if (!s_feature && !s_featureRR && !s_featureNR && !s_slShadow) return;
+    if (!s_feature && !s_featureRR && !s_slShadow) return;
     VK_DeviceWaitIdleLocked();
     ReleaseFeature();
     ReleaseFeatureRR();
-    ReleaseFeatureNR();
     Msg("[VK DLSS] features released (DLSS off)");
 }
 
@@ -1035,332 +950,6 @@ bool EvaluateRR(VkCommandBuffer cmd, const VK::Dlss::Img& color, const VK::Dlss:
     NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSSD_EXT(cmd, s_featureRR, s_paramsRR, &ep);
     if (profile) VK::Prof::ZoneEnd(cmd, zone);
     if (NVSDK_NGX_FAILED(r)) { NoteEvalFailure("VK RR", (unsigned)r); return false; }
-    return true;
-}
-
-// ============================================================================
-//  Neural Rendering (DLSS-NR). Everything here goes through the GENERIC NGX entry
-//  points and string keys — see the block comment in vk_dlss.h for why there is no
-//  helper macro or Create_Params struct to use instead.
-// ============================================================================
-bool EnsureFeatureNR(VkCommandBuffer cmd, u32 renderW, u32 renderH, u32 displayW, u32 displayH, u32 inputsGen)
-{
-    if (!s_inited || !s_nrAvail) return false;
-    if (renderW == 0 || renderH == 0 || displayW == 0 || displayH == 0) return false;
-
-    const u32 featId = ps_r_dlss_nr_featid;
-    // Refused once with this exact (id, key set); either cvar moving re-arms it.
-    if (s_nrFailedId == featId && s_nrFailedCfg == ps_r_dlss_nr_cfg) return false;
-
-    if (s_featureNR && renderW == s_nrRenderW && renderH == s_nrRenderH
-        && displayW == s_nrDispW && displayH == s_nrDispH
-        && ps_r_dlss_nr_preset == s_nrPreset && ps_r_dlss_nr_style == s_nrStyle && inputsGen == s_nrInputsGen
-        && featId == s_nrFeatId && ps_r_dlss_nr_cfg == s_nrCfg)
-        return true;
-
-    // Room gate (see HaveRoomForNgx) — NR carries a full network of its own, so it is
-    // priced with RR rather than with SR.
-    if (!HaveRoomForNgx(s_gateSR, "VK NR", NgxNeedMB(displayW, displayH, true))) return false;
-
-    // Same idle-then-release rule as the RR path, for the same two reasons: frames in
-    // flight may still reference a feature's internals, and NGX caches state against
-    // the INPUT images. Releasing the other two here IS the mutual exclusion.
-    if (s_feature || s_featureRR || s_featureNR) VK_DeviceWaitIdleLocked();
-    if (s_feature)   ReleaseFeature();
-    if (s_featureRR) ReleaseFeatureRR();
-    ReleaseFeatureNR();
-
-    // ⚠SWEEP THE KEY SET AUTOMATICALLY, here, in one go. CreateFeature answers
-    // FAIL_InvalidParameter without ever naming the parameter it disliked, so the set
-    // has to be searched — and making a human retype a cvar between level loads to
-    // search it is how a five-second question turns into an evening. The candidate
-    // list starts with whatever r_dlss_nr_cfg asks for, then walks the combinations
-    // that are actually plausible. A create refused on parameters is cheap: it fails
-    // before the network is built.
-    const float ratio = float(displayW) / float(renderW);
-    u32 cand[10]; u32 nCand = 0;
-    cand[nCand++] = ps_r_dlss_nr_cfg;   // whatever the player pinned, tried first
-    // ⭐64 = the DLSSD-shaped keys, and the reason this list exists at all. We are
-    // masquerading as feature 13, so the CORE may well validate this create against
-    // RayReconstruction's contract and reject it before the NR network ever sees the
-    // parameters — in which case no amount of DLSSNR.* spelling helps and only the
-    // DLSSD keys do.
-    const u32 rest[] = { 29u, 93u, 95u, 127u, 79u, 71u, 64u, 13u, 8u };
-    for (u32 i = 0; i < (u32)(sizeof(rest)/sizeof(rest[0])) && nCand < 10u; ++i) {
-        bool dup = false;
-        for (u32 j = 0; j < nCand; ++j) if (cand[j] == rest[i]) { dup = true; break; }
-        if (!dup) cand[nCand++] = rest[i];
-    }
-
-    NVSDK_NGX_Result r = NVSDK_NGX_Result_Fail;
-    u32 cfg = ps_r_dlss_nr_cfg;
-    NgxHeapMark();
-    for (u32 attempt = 0; attempt < nCand; ++attempt) {
-        cfg = cand[attempt];
-
-        // ⚠A FRESH parameter block per attempt, never a cached one. An NGX parameter
-        // object is an ACCUMULATING key/value bag, so a key written by the previous
-        // attempt is still sitting in it during the next — reuse would make clearing
-        // a bit do nothing and quietly test the union of everything tried so far.
-        // ⚠And allocate BEFORE anything writes into it: the object is an interface
-        // pointer, so a null one is not a failed Set, it is a null-vtable call inside
-        // NVSDK_NGX_Parameter_SetUI — a crash on the very first key, as shipped once.
-        if (s_paramsNR) { NVSDK_NGX_VULKAN_DestroyParameters(s_paramsNR); s_paramsNR = nullptr; }
-        NVSDK_NGX_Result pr = NVSDK_NGX_VULKAN_AllocateParameters(&s_paramsNR);
-        if (NVSDK_NGX_FAILED(pr) || s_paramsNR == nullptr) {
-            Msg("![VK NR] AllocateParameters failed: 0x%08X", (unsigned)pr);
-            s_paramsNR = nullptr;
-            s_nrFailedId = featId; s_nrFailedCfg = ps_r_dlss_nr_cfg;
-            return false;
-        }
-
-        // Unconditional = what we actually know. The node masks, because every NGX
-        // create is told which device it builds on and the SR/RR helpers write them
-        // first. DLSSNR.Width/Height/Enabled, because those are the only sizing and
-        // enable keys that appear in the SNIPPET'S OWN string table. Rest: candidates.
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_CreationNodeMask,   1u);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Width",   renderW);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Height",  renderH);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Enabled", 1u);
-
-        if (cfg & 1u) {
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_Width,     renderW);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_Height,    renderH);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_OutWidth,  displayW);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_OutHeight, displayH);
-        }
-        // A quality TIER is an SR/RR concept; this network sizes itself by a ratio and
-        // has no PerfQualityValue anywhere in its strings.
-        if (cfg & 2u)
-            NVSDK_NGX_Parameter_SetI(s_paramsNR, NVSDK_NGX_Parameter_PerfQualityValue,
-                                     ToPerfQuality(QualityOfExtent(renderW, renderH, displayW, displayH)));
-        if (cfg & 4u)
-            NVSDK_NGX_Parameter_SetI(s_paramsNR, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-                                     NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
-                                     NVSDK_NGX_DLSS_Feature_Flags_MVLowRes);
-        // ⚠Sent even at 1.0. The first attempt set it only while upscaling, so the
-        // native-resolution create sent no ratio at all — and "a required parameter
-        // was not provided" is half of what InvalidParameter is documented to mean.
-        if (cfg & 8u)
-            NVSDK_NGX_Parameter_SetF(s_paramsNR, "DLSSNR.ScalingRatio", ratio);
-        if (cfg & 16u) {
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Hint.Render.Preset", ps_r_dlss_nr_preset);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Style",              ps_r_dlss_nr_style);
-        }
-        // ⚠The addon's own vocabulary, not the network's — none of these strings exist
-        // inside nvngx_dlssnr.dll. Kept only so the combination can be ruled out.
-        if (cfg & 32u) {
-            const bool up = (renderW != displayW) || (renderH != displayH);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.InputWidth",    renderW);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.InputHeight",   renderH);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.OutputWidth",   displayW);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.OutputHeight",  displayH);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Output.Width",  displayW);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Output.Height", displayH);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Upscaling", up ? 1u : 0u);
-            NVSDK_NGX_Parameter_SetF (s_paramsNR, "DLSSNR.Scale",     ratio);
-        }
-        // ⭐The RayReconstruction creation contract, because feature 13 is the door we
-        // came through. If the core validates against DLSSD before dispatching, these
-        // three are exactly what it is looking for and their absence is the refusal.
-        if (cfg & 64u) {
-            NVSDK_NGX_Parameter_SetI (s_paramsNR, NVSDK_NGX_Parameter_DLSS_Denoise_Mode,
-                                      NVSDK_NGX_DLSS_Denoise_Mode_DLUnified);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_DLSS_Roughness_Mode,
-                                      NVSDK_NGX_DLSS_Roughness_Mode_Packed);
-            NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_Use_HW_Depth,
-                                      NVSDK_NGX_DLSS_Depth_Type_HW);
-        }
-
-        r = NVSDK_NGX_VULKAN_CreateFeature(cmd, (NVSDK_NGX_Feature)featId, s_paramsNR, &s_featureNR);
-        if (NVSDK_NGX_SUCCEED(r) && s_featureNR != nullptr) break;
-
-        s_featureNR = nullptr;
-        Msg("~[VK NR] create attempt %u/%u (id %u, cfg %u): 0x%08X",
-            attempt + 1u, nCand, featId, cfg, (unsigned)r);
-        // A missing LIBRARY is not a parameter problem — sweeping key sets against it
-        // is pure noise, so stop the moment that is what we are being told.
-        if ((unsigned)r == 0xBAD0000Bu) break;
-    }
-
-    if (NVSDK_NGX_FAILED(r) || s_featureNR == nullptr) {
-        s_featureNR  = nullptr;
-        s_nrFailedId = featId; s_nrFailedCfg = ps_r_dlss_nr_cfg;   // one sweep per (id, pinned cfg)
-        Msg("![VK NR] CreateFeature(id %u) refused every one of the %u key sets tried; last 0x%08X",
-            featId, nCand, (unsigned)r);
-        if ((unsigned)r == 0xBAD0000Bu)
-            Msg("![VK NR]   ^ UnableToInitializeFeature = the snippet library could not be found. "
-                "This driver's NGX loader knows dlss/dlssd/dlssg and no dlssnr, so no feature id "
-                "resolves to nvngx_dlssnr.dll. A newer driver is the missing piece, not another id.");
-        else if ((unsigned)r == 0xBAD00005u)
-            Msg("![VK NR]   ^ InvalidParameter throughout: the library loads, but nothing we can "
-                "spell gets past creation. That is the end of what is reachable without the "
-                "driver-side support this network is waiting on.");
-        return false;
-    }
-    s_roomBlocked = false;
-    NgxHeapReport("VK NR");
-    NgxHeapReportLater("VK NR");
-    s_ngxReserveMB.store(NgxNeedMB(displayW, displayH, true), std::memory_order_relaxed);
-
-    s_nrRenderW = renderW; s_nrRenderH = renderH; s_nrDispW = displayW; s_nrDispH = displayH;
-    s_nrPreset    = ps_r_dlss_nr_preset;
-    s_nrStyle     = ps_r_dlss_nr_style;
-    s_nrInputsGen = inputsGen;
-    s_nrFeatId    = featId;
-    // ⚠PIN the key set that won, into the cvar the cache is keyed on. Without this
-    // the sweep's winner (93) never equals the pinned value (29), the dim/cfg cache
-    // misses on the very next frame, and the feature is torn down and rebuilt every
-    // single frame — device idle and all. It also means the answer survives into
-    // user.ltx, so the sweep runs once in the lifetime of this machine, not once a run.
-    ps_r_dlss_nr_cfg = cfg;
-    s_nrCfg          = cfg;
-    s_slShadow    = false;
-    Msg("[VK NR] Neural Rendering feature created: id %u, cfg %u, render %ux%u -> display %ux%u (%s), "
-        "ratio %.3f, preset %u, style %u", featId, cfg, renderW, renderH, displayW, displayH,
-        (renderW == displayW && renderH == displayH) ? "native" : "upscale",
-        ratio, ps_r_dlss_nr_preset, ps_r_dlss_nr_style);
-    return true;
-}
-
-bool EvaluateNR(VkCommandBuffer cmd, const VK::Dlss::Img& color, const VK::Dlss::Img& depth,
-                const VK::Dlss::Img& mv, u32 renderW, u32 renderH, bool reset)
-{
-    if (s_featureNR == nullptr || s_paramsNR == nullptr || s_outImg == VK_NULL_HANDLE) return false;
-    if (color.image == VK_NULL_HANDLE || depth.image == VK_NULL_HANDLE || mv.image == VK_NULL_HANDLE) return false;
-
-    // Identical output barrier to the other two routes, and identical reasoning: NGX
-    // clears this image inside EvaluateFeature, so the destination access has to
-    // cover TRANSFER as well as COMPUTE (sync validation caught exactly that on SR).
-    ImageBarrier(cmd, s_outImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
-
-    NVSDK_NGX_Resource_VK colorR = WrapImage(color, renderW, renderH, VK_IMAGE_ASPECT_COLOR_BIT, false);
-    NVSDK_NGX_Resource_VK depthR = WrapImage(depth, renderW, renderH, VK_IMAGE_ASPECT_DEPTH_BIT, false);
-    NVSDK_NGX_Resource_VK mvR    = WrapImage(mv,    renderW, renderH, VK_IMAGE_ASPECT_COLOR_BIT, false);
-    VK::Dlss::Img outImg{ s_outView, s_outImg, s_outFmt };
-    NVSDK_NGX_Resource_VK outR   = WrapImage(outImg, s_outW, s_outH, VK_IMAGE_ASPECT_COLOR_BIT, true);
-
-    NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, "DLSSNR.Color",  &colorR);
-    NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, "DLSSNR.Depth",  &depthR);
-    NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, "DLSSNR.MVec",   &mvR);
-    NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, "DLSSNR.Output", &outR);
-
-    // Sub-rects, spelled out rather than left to default. The scene targets are
-    // allocated once at DISPLAY size and rendered into at RENDER size whenever DLSS
-    // upscales, so "the whole resource" and "the part that has pixels in it" are not
-    // the same rectangle — this is the same reason the SR path fills
-    // InRenderSubrectDimensions instead of trusting the resource extents.
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.ColorSubrectBaseX",  0u);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.ColorSubrectBaseY",  0u);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.ColorSubrectWidth",  renderW);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.ColorSubrectHeight", renderH);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.DepthSubrectBaseX",  0u);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.DepthSubrectBaseY",  0u);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.DepthSubrectWidth",  renderW);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.DepthSubrectHeight", renderH);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.MVecSubrectBaseX",   0u);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.MVecSubrectBaseY",   0u);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.MVecSubrectWidth",   renderW);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.MVecSubrectHeight",  renderH);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.OutputSubrectBaseX",  0u);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.OutputSubrectBaseY",  0u);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.OutputSubrectWidth",  s_outW);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.OutputSubrectHeight", s_outH);
-
-    // Our motion vectors are UV-space (prevUV − curUV); every NGX network here wants
-    // them in render pixels, so the scale is the render extent — same as SR and RR.
-    NVSDK_NGX_Parameter_SetF(s_paramsNR, "DLSSNR.MVecScaleX", float(renderW));
-    NVSDK_NGX_Parameter_SetF(s_paramsNR, "DLSSNR.MVecScaleY", float(renderH));
-    // Standard (non-reverse) depth, matching what the SR feature is created with.
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.DepthInverted", 0u);
-    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Reset", reset ? 1u : 0u);
-
-    SetNrKnob(s_paramsNR, "DLSSNR.Intensity",              ps_r_dlss_nr_intensity);
-    SetNrKnob(s_paramsNR, "DLSSNR.LocalStructureStrength", ps_r_dlss_nr_structure);
-    SetNrKnob(s_paramsNR, "DLSSNR.LocalToneStrength",      ps_r_dlss_nr_tone);
-    SetNrKnob(s_paramsNR, "DLSSNR.SkinStructureStrength",  ps_r_dlss_nr_skin);
-
-    // ⭐The EVALUATE-side sweep, and it exists for the reason the create-side one
-    // found: creation only got through once it was handed RayReconstruction's
-    // creation keys. We reach this network through feature 13, so the core plausibly
-    // validates the evaluate against DLSSD's contract too — under the STANDARD key
-    // names, which are a different vocabulary from the DLSSNR.* set above.
-    // Bits: 1 std resources, 2 std scalars, 4 guide slots, 8 Backbuffer, 16 mask/UI.
-    // Advances one step per failed frame, so the search costs frames, not restarts.
-    static const u32 kEvalCand[] = { 31u, 15u, 27u, 11u, 25u, 9u, 8u, 24u, 0u };
-    static const u32 kEvalN = (u32)(sizeof(kEvalCand)/sizeof(kEvalCand[0]));
-    static u32  s_evalTry    = 0;
-    static bool s_evalLocked = false;   // a set that worked; stop searching and STAY on it
-    const u32 ecfg = kEvalCand[s_evalTry < kEvalN ? s_evalTry : kEvalN - 1u];
-
-    if (ecfg & 1u) {
-        NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, NVSDK_NGX_Parameter_Color,         &colorR);
-        NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, NVSDK_NGX_Parameter_Output,        &outR);
-        NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, NVSDK_NGX_Parameter_Depth,         &depthR);
-        NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, NVSDK_NGX_Parameter_MotionVectors, &mvR);
-    }
-    if (ecfg & 2u) {
-        NVSDK_NGX_Parameter_SetF (s_paramsNR, NVSDK_NGX_Parameter_MV_Scale_X, float(renderW));
-        NVSDK_NGX_Parameter_SetF (s_paramsNR, NVSDK_NGX_Parameter_MV_Scale_Y, float(renderH));
-        NVSDK_NGX_Parameter_SetF (s_paramsNR, NVSDK_NGX_Parameter_Jitter_Offset_X, 0.0f);
-        NVSDK_NGX_Parameter_SetF (s_paramsNR, NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.0f);
-        NVSDK_NGX_Parameter_SetI (s_paramsNR, NVSDK_NGX_Parameter_Reset, reset ? 1 : 0);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,  renderW);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, renderH);
-    }
-    // ⚠The guide slots get the COLOUR image, and that is presence, not data. RR's
-    // contract wants a normal/albedo/specular set that this path does not render; the
-    // NR network reads none of them (it reads DLSSNR.* only), so what they point at
-    // cannot reach the output. This is here to satisfy a validator, and it is a lie
-    // that stays harmless exactly as long as that remains true.
-    if (ecfg & 4u) {
-        NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, NVSDK_NGX_Parameter_GBuffer_Normals,     &colorR);
-        NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, NVSDK_NGX_Parameter_GBuffer_Albedo,      &colorR);
-        NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, NVSDK_NGX_Parameter_GBuffer_Specular,    &colorR);
-        NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, NVSDK_NGX_Parameter_GBuffer_SpecularMvec, &mvR);
-    }
-    // ⚠Backbuffer is not optional decoration: the snippet carries an explicit
-    // "Invalid Backbuffer/active Output rect configuration" refusal, so it validates
-    // this rect against the output's. At render==display the scene colour IS the
-    // display-res image, so it is the honest thing to point at.
-    if (ecfg & 8u) {
-        NVSDK_NGX_Parameter_SetVoidPointer(s_paramsNR, "DLSSNR.Backbuffer", &colorR);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.BackbufferSubrectBaseX",  0u);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.BackbufferSubrectBaseY",  0u);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.BackbufferSubrectWidth",  renderW);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.BackbufferSubrectHeight", renderH);
-    }
-    // No ControlMask and no UI layer are supplied, so say so rather than leaving the
-    // network to infer it from two null resources.
-    if (ecfg & 16u) {
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.UseAutoMask",  1u);
-        NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.UICorrection", 0u);
-    }
-
-    NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_EvaluateFeature_C(cmd, s_featureNR, s_paramsNR, nullptr);
-    if (NVSDK_NGX_FAILED(r)) {
-        if (!s_evalLocked && s_evalTry < kEvalN) {
-            Msg("~[VK NR] evaluate attempt %u/%u (ecfg %u): 0x%08X",
-                s_evalTry + 1u, kEvalN, ecfg, (unsigned)r);
-            ++s_evalTry;
-            if (s_evalTry >= kEvalN)
-                Msg("![VK NR] every evaluate key set was refused. Creation succeeds and evaluation "
-                    "does not, which is as far as feature 13's door reaches.");
-        }
-        NoteEvalFailure("VK NR", (unsigned)r);
-        return false;
-    }
-    // ⚠Lock, do not reset. Resetting the index would send the next frame back to
-    // candidate 0 — the one that just failed — and the sweep would oscillate forever.
-    if (!s_evalLocked) {
-        s_evalLocked = true;
-        Msg("[VK NR] evaluate ACCEPTED with ecfg %u — Neural Rendering is running.", ecfg);
-    }
     return true;
 }
 
@@ -1587,6 +1176,190 @@ bool Evaluate(VkCommandBuffer cmd, const VK::Dlss::Img& color, const VK::Dlss::I
     return true;
 }
 
+// ============================================================================
+//  Neural Rendering (DLSS 5). See the block comment in vk_dlss.h.
+// ============================================================================
+namespace {
+    constexpr NVSDK_NGX_Feature kFeatureNR = NVSDK_NGX_Feature(18);   // no name in the public headers
+    u32     s_nrLastFrame = 0;
+    Fvector s_nrLastCam   = {};
+
+    void DestroyNrImage(NrImage& im)
+    {
+        if (im.view)  vkDestroyImageView(VulkanHW.m_Device, im.view, nullptr);
+        if (im.image) VK::Vram::DestroyImage(VulkanHW.m_Allocator, im.image, im.alloc);
+        im = {};
+    }
+
+    bool CreateNrImage(NrImage& im, VkExtent2D size, const char* name)
+    {
+        if (!VK::CreateImage2D(VK_FORMAT_R8G8B8A8_UNORM, size,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                im.image, im.alloc, name))
+            return false;
+        im.view = VK::CreateImageView(im.image, VK_FORMAT_R8G8B8A8_UNORM);
+        return im.view != VK_NULL_HANDLE;
+    }
+
+    // The GPU must be idle.
+    void ReleaseFeatureNR()
+    {
+        if (s_featureNR) { NVSDK_NGX_VULKAN_ReleaseFeature(s_featureNR); s_featureNR = nullptr; }
+        DestroyNrImage(s_nrIn);
+        DestroyNrImage(s_nrOut);
+        s_nrBuilt = {};
+        s_nrReserveMB.store(0, std::memory_order_relaxed);
+    }
+
+    void SetNrLook(NVSDK_NGX_Parameter* p)
+    {
+        NVSDK_NGX_Parameter_SetF (p, "DLSSNR.Intensity",              ps_r_dlss_nr_intensity);
+        NVSDK_NGX_Parameter_SetUI(p, "DLSSNR.Style",                  ps_r_dlss_nr_style);
+        NVSDK_NGX_Parameter_SetF (p, "DLSSNR.LocalStructureStrength", ps_r_dlss_nr_structure);
+        NVSDK_NGX_Parameter_SetF (p, "DLSSNR.LocalToneStrength",      ps_r_dlss_nr_tone);
+        NVSDK_NGX_Parameter_SetF (p, "DLSSNR.SkinStructureStrength",  ps_r_dlss_nr_skin);
+        NVSDK_NGX_Parameter_SetUI(p, "DLSSNR.UseAutoMask",            ps_r_dlss_nr_mask ? 1u : 0u);
+        NVSDK_NGX_Parameter_SetF (p, "DLSSNR.ScalingRatio",           ps_r_dlss_nr_scale);
+    }
+
+    void SetNrInput(NVSDK_NGX_Parameter* p, const char* name, NVSDK_NGX_Resource_VK* res, VkExtent2D used)
+    {
+        const xr_string key = xr_string("DLSSNR.") + name;
+        NVSDK_NGX_Parameter_SetVoidPointer(p, key.c_str(), res);
+        NVSDK_NGX_Parameter_SetUI(p, (key + "SubrectBaseX").c_str(),  0u);
+        NVSDK_NGX_Parameter_SetUI(p, (key + "SubrectBaseY").c_str(),  0u);
+        NVSDK_NGX_Parameter_SetUI(p, (key + "SubrectWidth").c_str(),  used.width);
+        NVSDK_NGX_Parameter_SetUI(p, (key + "SubrectHeight").c_str(), used.height);
+    }
+
+    bool EnsureFeatureNR(VkCommandBuffer cmd, VkExtent2D display)
+    {
+        const NrBuild want{ display.width, display.height, ps_r_dlss_nr_preset, ps_r_dlss_nr_scale, ps_r_dlss_nr_structure };
+        if (s_featureNR && s_nrBuilt == want) return true;
+        if (s_nrRefused == want) return false;
+
+        const u32 needMB = NgxNeedMB(u32(display.width * want.scale), u32(display.height * want.scale), true);
+        if (!s_featureNR && !HaveRoomForNgx(s_gateNR, "VK NR", needMB)) return false;
+
+        if (s_featureNR) VK_DeviceWaitIdleLocked();
+        ReleaseFeatureNR();
+        NgxHeapMark();
+        // A fresh block: an NGX parameter object keeps every key it was ever given.
+        if (s_paramsNR) { NVSDK_NGX_VULKAN_DestroyParameters(s_paramsNR); s_paramsNR = nullptr; }
+        NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_AllocateParameters(&s_paramsNR);
+        if (NVSDK_NGX_SUCCEED(r) && s_paramsNR && CreateNrImage(s_nrIn, display, "DLSSNR.Color")
+            && CreateNrImage(s_nrOut, display, "DLSSNR.Output"))
+        {
+            NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_CreationNodeMask,   1u);
+            NVSDK_NGX_Parameter_SetUI(s_paramsNR, NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
+            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Enabled", 1u);
+            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Width",   display.width);
+            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Height",  display.height);
+            NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Hint.Render.Preset", want.preset);
+            SetNrLook(s_paramsNR);
+            r = NVSDK_NGX_VULKAN_CreateFeature(cmd, kFeatureNR, s_paramsNR, &s_featureNR);
+        }
+        if (NVSDK_NGX_FAILED(r) || !s_featureNR || !s_nrOut.view) {
+            Msg("![VK NR] Neural Rendering was refused: 0x%08X", (unsigned)r);
+            s_featureNR = nullptr;
+            ReleaseFeatureNR();
+            s_nrRefused = want;
+            return false;
+        }
+        s_nrBuilt = want;
+        s_nrRefused = {};
+        s_nrLastFrame = 0;
+        s_nrReserveMB.store(needMB, std::memory_order_relaxed);
+        NgxHeapReport("VK NR");
+        NgxHeapReportLater("VK NR");
+        Msg("[VK NR] Neural Rendering ready: %ux%u, scale %.2f, preset %u", display.width, display.height, want.scale, want.preset);
+        return true;
+    }
+
+    void BlitPicture(VkCommandBuffer cmd, VkImage src, VkImage dst, VkExtent2D size)
+    {
+        VkImageBlit2 region{ VK_STRUCTURE_TYPE_IMAGE_BLIT_2 };
+        region.srcSubresource = region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        region.srcOffsets[1] = region.dstOffsets[1] = { s32(size.width), s32(size.height), 1 };
+        VkBlitImageInfo2 blit{ VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2 };
+        blit.srcImage = src; blit.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        blit.dstImage = dst; blit.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        blit.regionCount = 1; blit.pRegions = &region; blit.filter = VK_FILTER_NEAREST;
+        vkCmdBlitImage2(cmd, &blit);
+    }
+}
+
+bool NeuralRenderAvailable() { return s_inited && s_nrAvail; }
+
+void NeuralRender(VkCommandBuffer cmd, VkImage picture, VkFormat format, VkExtent2D display,
+                  const Img& depth, const Img& mv, VkExtent2D render)
+{
+    // The network takes display-encoded values; an sRGB swapchain would decode them in the copy.
+    const bool plain = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM;
+    if (!ps_r_dlss_nr || !NeuralRenderAvailable() || !plain) {
+        if (s_featureNR) { VK_DeviceWaitIdleLocked(); ReleaseFeatureNR(); }
+        s_nrRefused = {};
+        return;
+    }
+    if (!picture || !depth.image || !mv.image || !EnsureFeatureNR(cmd, display)) return;
+
+    // The history answers for the previous frame of the same place only (see TakeHistoryReset).
+    const Fvector cam = RV().vCameraPosition;
+    const bool reset = RV().frameIndex != s_nrLastFrame + 1 || Device.dwPrecacheFrame != 0
+        || cam.distance_to_sqr(s_nrLastCam) > kCamCutDistSq;
+    s_nrLastFrame = RV().frameIndex;
+    s_nrLastCam   = cam;
+
+    ImageBarrier(cmd, picture, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    ImageBarrier(cmd, s_nrIn.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    BlitPicture(cmd, picture, s_nrIn.image, display);
+
+    ImageBarrier(cmd, s_nrIn.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    ImageBarrier(cmd, depth.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+    ImageBarrier(cmd, mv.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    // NGX also clears its output, hence the transfer access (see Evaluate).
+    ImageBarrier(cmd, s_nrOut.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    NVSDK_NGX_Resource_VK colorR = WrapImage({ s_nrIn.view, s_nrIn.image, VK_FORMAT_R8G8B8A8_UNORM }, display.width, display.height, VK_IMAGE_ASPECT_COLOR_BIT, false);
+    NVSDK_NGX_Resource_VK outR   = WrapImage({ s_nrOut.view, s_nrOut.image, VK_FORMAT_R8G8B8A8_UNORM }, display.width, display.height, VK_IMAGE_ASPECT_COLOR_BIT, true);
+    NVSDK_NGX_Resource_VK depthR = WrapImage(depth, render.width, render.height, VK_IMAGE_ASPECT_DEPTH_BIT, false);
+    NVSDK_NGX_Resource_VK mvR    = WrapImage(mv, render.width, render.height, VK_IMAGE_ASPECT_COLOR_BIT, false);
+    SetNrInput(s_paramsNR, "Color",  &colorR, display);
+    SetNrInput(s_paramsNR, "Output", &outR,   display);
+    SetNrInput(s_paramsNR, "Depth",  &depthR, render);
+    SetNrInput(s_paramsNR, "MVec",   &mvR,    render);
+    // Our motion vectors are in UV; the scale turns them into render pixels, as for SR and RR.
+    NVSDK_NGX_Parameter_SetF (s_paramsNR, "DLSSNR.MVecScaleX", float(render.width));
+    NVSDK_NGX_Parameter_SetF (s_paramsNR, "DLSSNR.MVecScaleY", float(render.height));
+    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.DepthInverted", 0u);
+    NVSDK_NGX_Parameter_SetUI(s_paramsNR, "DLSSNR.Reset", reset ? 1u : 0u);
+    SetNrLook(s_paramsNR);
+
+    const int zone = VK::Prof::ZoneBegin(cmd, "DLSS/Neural");
+    const NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_EvaluateFeature_C(cmd, s_featureNR, s_paramsNR, nullptr);
+    VK::Prof::ZoneEnd(cmd, zone);
+
+    ImageBarrier(cmd, depth.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+    ImageBarrier(cmd, mv.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (NVSDK_NGX_FAILED(r)) {
+        NoteEvalFailure("VK NR", (unsigned)r);
+        ImageBarrier(cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        return;
+    }
+    ImageBarrier(cmd, s_nrOut.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    ImageBarrier(cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    BlitPicture(cmd, s_nrOut.image, picture, display);
+    ImageBarrier(cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
+
 void SetExposureHint(float exposure)
 {
     s_expHint = exposure;
@@ -1608,10 +1381,6 @@ void Shutdown()
     if (s_caps)    { NVSDK_NGX_VULKAN_DestroyParameters(s_caps); s_caps = nullptr; }
     NVSDK_NGX_VULKAN_Shutdown1(VulkanHW.m_Device);
     s_inited = s_srAvail = s_fgAvail = s_rrAvail = s_nrAvail = false;
-    // ⚠The create-failure latch is cleared here too. It records "this NGX runtime
-    // refused this ID", and the NGX runtime does not survive the shutdown — carrying
-    // the verdict into a re-Init would refuse a feature nobody has asked yet.
-    s_nrFailedId = 0xFFFFFFFFu;
     // The render-extent cache is keyed on (display, quality) and answered by the
     // capability block we just destroyed — leaving it primed would let a re-Init
     // hand out dims nobody re-queried. Same for the availability the options screen
@@ -1624,6 +1393,7 @@ void Shutdown()
     ps_r_dlss_avail = 0;
     ps_r_dlss_rr_avail = 0;
     ps_r_dlss_nr_avail = 0;
+    ps_r_dlss_fg_avail = 0;
     s_ngxReserveMB.store(0, std::memory_order_relaxed);
     Msg("[VK DLSS] NGX shut down");
 }
@@ -1634,7 +1404,7 @@ void Shutdown()
 // outside VMA, so the streamer's own accounting cannot see the feature at all and will
 // happily refill the card straight over the top of it — which is the 4 fps case in the
 // 28-08 19:37 log, arriving the slow way instead of the sudden one.
-u32 VramReserveMB() { return s_ngxReserveMB.load(std::memory_order_relaxed); }
+u32 VramReserveMB() { return s_ngxReserveMB.load(std::memory_order_relaxed) + s_nrReserveMB.load(std::memory_order_relaxed); }
 
 // True while the room gate is holding a feature off for want of VRAM. CRender::Begin
 // skips the sub-pixel jitter then: jittering an image nothing is going to reconstruct

@@ -74,6 +74,7 @@ extern float ps_current_detail_scale; // r__detail_scale — the same per-item s
 extern int   ps_r_vol_weather;        // V-2: drive the medium from the weather descriptor (0 = manual cvars only, 2 = +log)
 extern float ps_r_vol_w_fog;          // V-2: MIST density added at fog_density 1 (the veil)
 extern float ps_r_vol_w_fog_dust;     // V-2: dust density gain at fog_density 1 (small — dust makes rays, not fog)
+extern float ps_r_vol_w_dawn;         // mist gain in the hollows at dawn
 extern float ps_r_vol_w_rain;         // V-2: mist density added at full wetness
 extern float ps_r_vol_w_wet_force;    // V-2 test hook: <0 = real weather, 0..1 = pretend this wetness
 extern float ps_r_vol_g_back;         // V-1: backward phase lobe eccentricity
@@ -1215,7 +1216,7 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, u32 slot,
     // veil-maker); dust keeps a small share so the air still gains some body.
     // Clouds change the light, not the air: the sun (EnvLight) and the GI field already
     // carry them, so nothing here depends on clouds_color.
-    struct { float dust, mistAdd; } wx{ 1.f, 0.f };
+    struct { float dust, mistAdd, air, dawn; } wx{ 1.f, 0.f, 1.f, 1.f };
     if (ps_r_vol_weather && g_pGamePersistent) {
         const auto& env = ES();
         if (const auto* E = env.CurrentEnv) {
@@ -1252,6 +1253,10 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, u32 slot,
             // bank AND lifted it out of the hollows, i.e. invented a fog day out of a
             // parameter that never claimed one. The bank's weather driver is RAIN.
             wx.mistAdd = ps_r_vol_w_fog * fogd + ps_r_vol_w_rain * wet;
+            // Sight distance and the hour (EnvLight::WeatherAir): the same factor moves the forward haze.
+            const auto air = VK::EnvLight::WeatherAir();
+            wx.air  = air.air;
+            wx.dawn = 1.f + ps_r_vol_w_dawn * air.dawn;
 
             if (ps_r_vol_weather > 1) {
                 static u32 s_cd = 0;
@@ -1261,11 +1266,11 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, u32 slot,
                     // raining right now" are different claims, and only this tells them
                     // apart. wfx = a weather EFFECT is running, which BLOCKS set_weather.
                     auto& envr = ES(); auto& liveEnv = g_pGamePersistent->Environment();   // weather NAME is diagnostics only: live
-                    Msg("[VK Vol] weather: '%s'%s [%s -> %s] clouds %.2f fog %.2f rain %.2f wet %.2f -> dust x%.2f mist +%.3f",
+                    Msg("[VK Vol] weather: '%s'%s [%s -> %s] clouds %.2f fog %.2f rain %.2f wet %.2f -> dust x%.2f mist +%.3f | sight %.0f air x%.2f dawn x%.2f",
                         liveEnv.GetWeather().c_str(), liveEnv.IsWeatherFXPlaying() ? " WFX" : "",
                         envr.Current[0] ? envr.Current[0]->m_identifier.c_str() : "?",
                         envr.Current[1] ? envr.Current[1]->m_identifier.c_str() : "?",
-                        clouds, fogd, rain, wet, wx.dust, wx.mistAdd);
+                        clouds, fogd, rain, wet, wx.dust, wx.mistAdd, E->fog_distance, wx.air, wx.dawn);
                 } else --s_cd;
             }
         }
@@ -1295,7 +1300,7 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, u32 slot,
     ub.zParams[0] = gz.nearZ; ub.zParams[1] = gz.farZ; ub.zParams[2] = gz.logFarNear; ub.zParams[3] = ps_r_vol_soft;
     // Height fog anchored just below eye level (ground unknown per-level): full
     // density below, exp falloff above. r_vol_height 0 = uniform fog.
-    ub.fog[0] = ps_r_vol_density * wx.dust;   // V-2: weather's own fog_density scales the dust layer
+    ub.fog[0] = ps_r_vol_density * wx.dust * wx.air;   // V-2: weather's own fog_density scales the dust layer
     // LEGACY height anchor — only the fallback now: with the terrain height field
     // baked (terra.w = 1) the shader takes the GROUND under each froxel instead, so
     // the layer stops riding the camera up hills and onto rooftops.
@@ -1351,6 +1356,13 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, u32 slot,
 
 
     ub.air[3] = 0.00004f;
+    // Weather and dawn change the air OUTSIDE. While the camera is under a roof, the air under that roof goes back to
+    // the tuned density (shader: underRoof); what shows through the window keeps the weather.
+    {
+        ub.air[0] = 1.f / wx.air;               // dust under the roof
+        ub.air[1] = 1.f / (wx.air * wx.dawn);   // mist under the roof
+        ub.air[2] = (ub.air[0] != 1.f || ub.air[1] != 1.f) ? VK::EnvLight::RoofShare() : 0.f;
+    }
     // Terrain height field (baked once per level; 0 = not available → eye-relative).
     memcpy(ub.terra_vp, &s_terraVP, sizeof(ub.terra_vp));
     ub.terra[0] = s_terraEyeY; ub.terra[1] = s_terraNear;
@@ -1380,7 +1392,11 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, u32 slot,
     // V-2: rain/wetness ADDS to the hand-tuned bank rather than replacing it, so a dry
     // level keeps exactly the look that was tuned and a wet one grows ground fog. The
     // hollow gate still applies — fog after rain pools in the low ground, as it should.
-    const float mistEff = ps_r_vol_mist + wx.mistAdd;
+    // Dawn thickens only the tuned bank, which the hollow gate keeps in the low ground. Foggy weather (air > 1) thickens
+    // all of it, and that extra part is weather, so it climbs out of the hollows (fog7.w below).
+    const float bank    = ps_r_vol_mist * wx.dawn;
+    const float mistEff = (bank + wx.mistAdd) * wx.air;
+    const float mistWx  = mistEff - bank * _min(wx.air, 1.f);
     ub.fog5[0] = mistEff;
     ub.fog5[1] = 1.0f / _max(ps_r_vol_mist_h, 0.05f);   // metres → falloff rate
     ub.fog5[2] = ps_r_vol_mist_g;
@@ -1410,7 +1426,7 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, u32 slot,
         // Against the EFFECTIVE densities (weather included) — otherwise rain-grown
         // fog would be measured against the hand-typed bank and the target would drift.
         const bool  fadeOn = (ps_r_vol_mist_fade != 0) && mistEff > 1e-6f;
-        ub.fog7[0] = fadeOn ? _min(1.0f, ps_r_vol_mist_inside * ub.fog[0] / _max(mistEff, 1e-6f)) : 1.0f;
+        ub.fog7[0] = fadeOn ? _min(1.0f, ps_r_vol_mist_inside * ub.fog[0] * wx.dawn / _max(mistEff, 1e-6f)) : 1.0f;
         ub.fog7[1] = (fadeOn && (ps_r_vol_mist_fade & 2)) ? ps_r_vol_mist_near : 0.0f;
         // Immersion falloff RATE (1/m), 0 = immersion off. Its scale is deliberately
         // independent of the layer thickness — see the shader for what tying them
@@ -1423,7 +1439,7 @@ void Execute(VkCommandBuffer cmd, const ProjTerms& pt, u32 slot,
         // wet one climbs out onto the ridges in proportion to how much of the bank the
         // rain actually made. Keying this off fog_density instead lifted the gate
         // across the whole map on a merely HAZY morning.
-        ub.fog7[3] = clampr(wx.mistAdd / _max(mistEff, 1e-6f), 0.f, 1.f);
+        ub.fog7[3] = clampr(mistWx / _max(mistEff, 1e-6f), 0.f, 1.f);
     }
     // GRASS CANOPY (r_vol_canopy). The sun term is attenuated by how much canopy the
     // light had to cross to reach the froxel — a medium, not a stipple of blade

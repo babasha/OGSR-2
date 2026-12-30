@@ -392,7 +392,7 @@ namespace {
         }
         b.Vert(ubo ? s_vsUbo : s_vs).Frag(s_fs, &specInfo)
          .Bindings(&binding, 1).Attrs(attrs, 6)
-         .Cull(VK_CULL_MODE_NONE)
+         .Cull(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE).Dynamic(VK_DYNAMIC_STATE_CULL_MODE)
          // marks/glass don't write depth (R4 zb(true,false))
          .Depth(true, !(additive || glass))
          .Color(VK::SceneColor::Format());
@@ -661,7 +661,7 @@ namespace {
         VK::GfxPipelineBuilder b(s_layout);   // no color attachments (mv: one, masked off)
         b.Vert(ubo ? s_prepassVSUbo : s_prepassVS).Frag(s_prepassFS)
          .Bindings(&binding, 1).Attrs(attrs, 6)
-         .Cull(VK_CULL_MODE_NONE)
+         .Cull(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE).Dynamic(VK_DYNAMIC_STATE_CULL_MODE)
          .Depth(true, true)
          .DepthTarget(Swapchain.m_DepthFormat);   // scene depth (prepass gates on D32)
         // r_mv_prepass: the prepass scope carries the RG16F motion attachment, and
@@ -711,7 +711,7 @@ namespace {
         VkPipeline h = VK::GfxPipelineBuilder(s_layout)
             .Vert(ubo ? s_normalVSUbo : s_normalVS).Frag(s_normalFS)
             .Bindings(&binding, 1).Attrs(attrs, 6)
-            .Cull(VK_CULL_MODE_NONE)
+            .Cull(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE).Dynamic(VK_DYNAMIC_STATE_CULL_MODE)
             .Depth(true, false)                     // test only â€” the prepass owns the depth
             .Color(SSAOPass::GetNormalFormat())
             .DepthTarget(Swapchain.m_DepthFormat)   // tests the scene prepass depth
@@ -793,7 +793,7 @@ namespace {
             BuildSkinnedVI(stride, bindings[0], attrs);
             b.Vert(s_mvVS).Frag(s_mvFS).Bindings(bindings, 1).Attrs(attrs, 6);
         }
-        VkPipeline h = b.Cull(VK_CULL_MODE_NONE)
+        VkPipeline h = b.Cull(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE).Dynamic(VK_DYNAMIC_STATE_CULL_MODE)
             .Depth(true, true)                     // THIS raster lays the NPC depth
             .Color(VK::MotionVec::Format(), VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT)
             .DepthTarget(Swapchain.m_DepthFormat)
@@ -1137,6 +1137,7 @@ namespace {
                 vkCmdBindVertexBuffers(cmd, 0, 1, &ds.vb, &vbOff);
                 const SkinDraw skd = SkinLeafDraw(child, mesh, u, hudMode > 0.5f);
                 vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
+                vkCmdSetCullMode(cmd, mesh->doubled ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
                 vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, ds.firstVertex, 0);
                 ++nDraw;
             }
@@ -2585,6 +2586,7 @@ static void RenderSkinnedCasters(VkCommandBuffer cmd, const Fmatrix& viewProj, V
             vkCmdBindVertexBuffers(cmd, 0, 1, &ds.vb, &vbOff);
             const SkinDraw skd = SkinLeafDraw(child, mesh, u, hud);
             vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
+            vkCmdSetCullMode(cmd, mesh->doubled ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
             vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, ds.firstVertex, 0);
         }
     }
@@ -2671,6 +2673,7 @@ static bool RenderSkinnedMotionPrepass(VkCommandBuffer cmd, const Fmatrix& curVP
             vkCmdBindVertexBuffers(cmd, 0, preskinned ? 2u : 1u, vbs, offs);
             const SkinDraw skd = SkinLeafDraw(child, mesh, u, false);
             vkCmdBindIndexBuffer(cmd, skd.ib, 0, mesh->iType);
+            vkCmdSetCullMode(cmd, mesh->doubled ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
             vkCmdDrawIndexed(cmd, skd.count, 1, skd.first, ds.firstVertex, 0);
             ++nDraw;
         }

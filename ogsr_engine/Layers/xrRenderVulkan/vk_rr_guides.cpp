@@ -83,7 +83,7 @@ namespace {
 
 bool Requested()
 {
-    if (!ps_r_dlss_rr || !VK::Dlss::RayReconAvailable() || VK::Dlss::NeuralRenderEnabled())
+    if (!ps_r_dlss_rr || !VK::Dlss::RayReconAvailable())
         return false;
     // RR is part of the DLSS choice: with FSR (3.1 or 1) or no upscaler the
     // engine's own denoisers run instead.

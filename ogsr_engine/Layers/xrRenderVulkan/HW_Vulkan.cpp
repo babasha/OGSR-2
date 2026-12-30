@@ -28,7 +28,6 @@ extern "C" void xr_vk_android_load_device(VkDevice device); // vk_android_entry.
 // whether to bring the interposer up at all (vk_console_min.cpp owns them).
 extern int ps_r_dlss_sl;
 extern int ps_r_dlss_fg;
-extern u32 ps_r_dlss_nr_featid;   // r_dlss_nr_featid — Neural Rendering's NGX feature ID (no public constant)
 
 // Глобальный экземпляр Vulkan HW (переименован чтобы избежать конфликта с R4)
 CVulkanHW VulkanHW;
@@ -383,14 +382,7 @@ bool CVulkanHW::CreateLogicalDevice()
             const NgxFeatQuery feats[] = {
                 { "SuperResolution",   NVSDK_NGX_Feature_SuperSampling      },
                 { "RayReconstruction", NVSDK_NGX_Feature_RayReconstruction  },
-                // ⭐Neural Rendering, whose ID is a CVAR because no public header
-                // names it. Asking here is not optional bookkeeping: it is a THIRD
-                // network with its own requirements, and the SDK is explicit that
-                // the query has to happen before the VkDevice exists — after that,
-                // an extension it wants can no longer be enabled. It also doubles as
-                // the cheapest probe of whether r_dlss_nr_featid is a real feature:
-                // a wrong ID answers nothing, a right one answers with a list.
-                { "NeuralRendering",   (NVSDK_NGX_Feature)ps_r_dlss_nr_featid },
+                { "NeuralRendering",   NVSDK_NGX_Feature(18) },   // DLSS 5, no name in the public headers
             };
             for (const NgxFeatQuery& f : feats) {
                 NVSDK_NGX_FeatureDiscoveryInfo di{};

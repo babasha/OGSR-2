@@ -18,9 +18,11 @@ bool FrameGenAvailable() { return false; }
 bool EvaluateSR(VkCommandBuffer, const SrImg&, const SrImg&, const SrImg&, const SrImg&, const Fmatrix&,
                 const Fmatrix&, float, float, bool) { return false; }
 bool SrResolvedThisFrame() { return false; }
-void FrameBegin() {}
+bool TagFrame(VkCommandBuffer, const SrImg&, const SrImg&, VkImageLayout, const Fmatrix&, const Fmatrix&, float,
+              float, bool) { return false; }
+void FrameBegin(bool) {}
 bool FrameGenWanted() { return false; }
-void ConfigureFG(u32, u32, u32, u32, u32) {}
+void ConfigureFG(u32, u32, u32, u32) {}
 void MarkSimEnd() {}
 void MarkRenderSubmit(bool) {}
 void MarkPresent(bool) {}
@@ -48,9 +50,7 @@ extern u32 ps_r_dlss_preset;      // DLSS model preset hint (11 = K transformer)
 // Уровень логирования Streamline: 0 = eOff (по умолчанию), 1 = eVerbose.
 extern int ps_r_sl_log;
 extern u32 ps_r_dlss;             // r_dlss — DLSS master (FG requires it: SR feeds FG)
-extern int ps_r_dlss_sl;          // r_dlss_sl — SR routed through SL (FG needs one NGX owner)
-extern int ps_r_dlss_fg;          // r_dlss_fg — Stage C: enable DLSS Frame Generation (MFG)
-extern int ps_r_dlss_fg_mult;     // r_dlss_fg_mult — frame multiplier 2..6 (numFramesToGenerate = mult-1)
+extern int ps_r_dlss_fg;          // r_dlss_fg — DLSS Frame Generation: 0 = off, 2..6 = frames shown per rendered one
 extern int ps_r_dlss_fg_debug;    // r_dlss_fg_debug — periodic DLSS-G + Reflex state log
 
 namespace VK { namespace SL {
@@ -67,6 +67,7 @@ namespace {
     sl::FrameToken* s_frameToken = nullptr;
     bool s_fgWanted   = false;   // FG resolved ON this frame (set by FrameBegin)
     bool s_fgActive   = false;   // slDLSSGSetOptions currently eOn (drives the OFF edge)
+    bool s_fgFed      = false;   // the last frame gave DLSS-G its inputs (menus and loading screens do not)
     int  s_reflexMode = 0;       // last mode sent to slReflexSetOptions (0=off,1=lowlat,2=+boost)
     u32  s_fgMaxGen   = 0;       // driver's numFramesToGenerateMax (0 = not queried yet)
     u32  s_fgGen      = 0;       // last numFramesToGenerate sent (mult-1); for the debug log
@@ -288,40 +289,14 @@ namespace {
 
 bool SrResolvedThisFrame() { return s_srResolved; }
 
-bool EvaluateSR(VkCommandBuffer cmd, const SrImg& color, const SrImg& depth, const SrImg& mv,
-                const SrImg& output, const Fmatrix& curVP, const Fmatrix& prevVP,
-                float jitterPixX, float jitterPixY, bool reset)
+bool TagFrame(VkCommandBuffer cmd, const SrImg& depth, const SrImg& mv, VkImageLayout layout, const Fmatrix& curVP,
+              const Fmatrix& prevVP, float jitterPixX, float jitterPixY, bool reset)
 {
-    s_srResolved = false;
-    if (!s_inited || !s_srAvail || cmd == VK_NULL_HANDLE) return false;
-    if (!color.img || !depth.img || !mv.img || !output.img) return false;
-
-    // Options — (re)sent when mode/output/preset change (cheap struct, SL dedupes).
-    const u32 mode = (u32)ModeForCvar();
-    if (mode != s_optMode || output.w != s_optW || output.h != s_optH || ps_r_dlss_preset != s_optPreset) {
-        sl::DLSSOptions o{};
-        o.mode            = (sl::DLSSMode)mode;
-        o.outputWidth     = output.w;
-        o.outputHeight    = output.h;
-        o.colorBuffersHDR = sl::Boolean::eTrue;
-        o.useAutoExposure = sl::Boolean::eTrue;   // v1 parity knob; real-exposure tag later
-        const sl::DLSSPreset p = (sl::DLSSPreset)ps_r_dlss_preset;
-        o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = p;
-        const sl::Result r = slDLSSSetOptions(kViewport, o);
-        if (r != sl::Result::eOk) {
-            static bool once = false;
-            if (!once) { once = true; Msg("![VK SL] slDLSSSetOptions failed: %d", (int)r); }
-            return false;
-        }
-        s_optMode = mode; s_optW = output.w; s_optH = output.h; s_optPreset = ps_r_dlss_preset;
-        Msg("[VK SL] DLSS options: mode %u, output %ux%u, preset %u", mode, output.w, output.h, ps_r_dlss_preset);
-    }
-
     // Shared frame token (acquired in FrameBegin) — the SR eval, Reflex and the PCL
     // markers must all use the SAME per-frame index. FrameBegin runs unconditionally
     // when SL is inited, so this is set on every presenting frame.
     sl::FrameToken* tok = s_frameToken;
-    if (tok == nullptr) return false;
+    if (tok == nullptr || cmd == VK_NULL_HANDLE || !depth.img || !mv.img) return false;
 
     // Constants — jitter-free camera terms (same conventions as the NGX path).
     const ProjTerms pt = DeriveProjTerms(curVP);
@@ -370,34 +345,67 @@ bool EvaluateSR(VkCommandBuffer cmd, const SrImg& color, const SrImg& depth, con
     c.reset = reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     if (slSetConstants(c, *tok, kViewport) != sl::Result::eOk) return false;
 
-    // Resource tags. Inputs sit in SHADER_READ (CRender::End barriers), output in
-    // GENERAL. Depth: VK aspect must be DEPTH-only (guide) — chain a SubresourceRange.
-    sl::Resource colorR = MakeRes(color,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    sl::Resource depthR = MakeRes(depth,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    sl::Resource mvR    = MakeRes(mv,     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    sl::Resource outR   = MakeRes(output, VK_IMAGE_LAYOUT_GENERAL);
+    // VK aspect must be DEPTH-only (guide) — chain a SubresourceRange.
+    sl::Resource depthR = MakeRes(depth, layout);
+    sl::Resource mvR    = MakeRes(mv,    layout);
     sl::SubresourceRange depthRange{};
     depthRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
     depthRange.baseMipLevel = 0; depthRange.levelCount = 1;
     depthRange.baseArrayLayer = 0; depthRange.layerCount = 1;
     depthR.next = &depthRange;
 
-    // With FG on, DLSS-G's async pacer reads depth + motion vectors at PRESENT time
-    // (after our command buffer is submitted), so those two must be tagged
-    // eValidUntilPresent — the SR-only inputs (color) + output stay eOnlyValidNow.
-    const sl::ResourceLifecycle mvDepthLife = s_fgWanted
-        ? sl::ResourceLifecycle::eValidUntilPresent
-        : sl::ResourceLifecycle::eOnlyValidNow;
+    // Both go back to their pass layouts right after the upscaler, while DLSS-G reads
+    // them at present: eOnlyValidNow makes SL keep its own copy when it needs one.
+    sl::ResourceTag tags[] = {
+        sl::ResourceTag(&depthR, sl::kBufferTypeDepth,         sl::ResourceLifecycle::eOnlyValidNow),
+        sl::ResourceTag(&mvR,    sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow),
+    };
+    return slSetTagForFrame(*tok, kViewport, tags, 2, (sl::CommandBuffer*)cmd) == sl::Result::eOk;
+}
+
+bool EvaluateSR(VkCommandBuffer cmd, const SrImg& color, const SrImg& depth, const SrImg& mv,
+                const SrImg& output, const Fmatrix& curVP, const Fmatrix& prevVP,
+                float jitterPixX, float jitterPixY, bool reset)
+{
+    s_srResolved = false;
+    if (!s_inited || !s_srAvail || cmd == VK_NULL_HANDLE) return false;
+    if (!color.img || !depth.img || !mv.img || !output.img) return false;
+
+    // Options — (re)sent when mode/output/preset change (cheap struct, SL dedupes).
+    const u32 mode = (u32)ModeForCvar();
+    if (mode != s_optMode || output.w != s_optW || output.h != s_optH || ps_r_dlss_preset != s_optPreset) {
+        sl::DLSSOptions o{};
+        o.mode            = (sl::DLSSMode)mode;
+        o.outputWidth     = output.w;
+        o.outputHeight    = output.h;
+        o.colorBuffersHDR = sl::Boolean::eTrue;
+        o.useAutoExposure = sl::Boolean::eTrue;   // v1 parity knob; real-exposure tag later
+        const sl::DLSSPreset p = (sl::DLSSPreset)ps_r_dlss_preset;
+        o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = p;
+        const sl::Result r = slDLSSSetOptions(kViewport, o);
+        if (r != sl::Result::eOk) {
+            static bool once = false;
+            if (!once) { once = true; Msg("![VK SL] slDLSSSetOptions failed: %d", (int)r); }
+            return false;
+        }
+        s_optMode = mode; s_optW = output.w; s_optH = output.h; s_optPreset = ps_r_dlss_preset;
+        Msg("[VK SL] DLSS options: mode %u, output %ux%u, preset %u", mode, output.w, output.h, ps_r_dlss_preset);
+    }
+
+    if (!TagFrame(cmd, depth, mv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, curVP, prevVP, jitterPixX, jitterPixY, reset))
+        return false;
+
+    // Resource tags. The colour sits in SHADER_READ (CRender::End barriers), output in GENERAL.
+    sl::Resource colorR = MakeRes(color,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    sl::Resource outR   = MakeRes(output, VK_IMAGE_LAYOUT_GENERAL);
     sl::ResourceTag tags[] = {
         sl::ResourceTag(&colorR, sl::kBufferTypeScalingInputColor,  sl::ResourceLifecycle::eOnlyValidNow),
-        sl::ResourceTag(&depthR, sl::kBufferTypeDepth,              mvDepthLife),
-        sl::ResourceTag(&mvR,    sl::kBufferTypeMotionVectors,      mvDepthLife),
         sl::ResourceTag(&outR,   sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eOnlyValidNow),
     };
-    if (slSetTagForFrame(*tok, kViewport, tags, 4, (sl::CommandBuffer*)cmd) != sl::Result::eOk) return false;
+    if (slSetTagForFrame(*s_frameToken, kViewport, tags, 2, (sl::CommandBuffer*)cmd) != sl::Result::eOk) return false;
 
     const sl::BaseStructure* inputs[] = { &kViewport };
-    const sl::Result r = slEvaluateFeature(sl::kFeatureDLSS, *tok, inputs, 1, (sl::CommandBuffer*)cmd);
+    const sl::Result r = slEvaluateFeature(sl::kFeatureDLSS, *s_frameToken, inputs, 1, (sl::CommandBuffer*)cmd);
     if (r != sl::Result::eOk) {
         static bool once = false;
         if (!once) { once = true; Msg("![VK SL] slEvaluateFeature(DLSS) failed: %d", (int)r); }
@@ -411,11 +419,10 @@ bool EvaluateSR(VkCommandBuffer cmd, const SrImg& color, const SrImg& depth, con
 // Stage C — DLSS Frame Generation (MFG) via sl.dlss_g + Reflex/PCL pacing.
 // ============================================================================
 namespace {
-    // FG is only allowed on top of SR-under-SL (one NGX owner) with the plugin
-    // supported. Quality can be anything incl. DLAA (render==display).
+    // Any DLSS route feeds it (TagFrame), Ray Reconstruction included.
     bool FgWantedNow()
     {
-        return s_inited && s_fgAvail && ps_r_dlss_fg && ps_r_dlss && ps_r_dlss_sl;
+        return s_inited && s_fgAvail && ps_r_dlss_fg && ps_r_dlss;
     }
 
     // Reflex is a hard DLSS-G requirement. Set the mode only when it changes.
@@ -441,7 +448,7 @@ namespace {
 
 bool FrameGenWanted() { return s_fgWanted; }
 
-void FrameBegin()
+void FrameBegin(bool menuOpen)
 {
     s_frameToken = nullptr;
     s_fgWanted   = false;
@@ -453,42 +460,37 @@ void FrameBegin()
     if (slGetNewFrameToken(tok, nullptr) != sl::Result::eOk || tok == nullptr) return;
     s_frameToken = tok;
 
-    s_fgWanted = FgWantedNow();
+    s_fgWanted = FgWantedNow() && !menuOpen;
 
-    // Diagnostic: the user asked for FG (r_dlss_fg 1) but a prerequisite is missing.
-    // FG needs the whole chain r_dlss -> r_dlss_sl -> r_dlss_fg (+ plugin support),
-    // so a bare "r_dlss_fg 1" silently does nothing. Log WHICH link is off, once per
-    // state change, so it's obvious instead of an empty [VK SL FG] log.
-    if (ps_r_dlss_fg && !s_fgWanted) {
-        int miss = (!s_fgAvail ? 1 : 0) | (!ps_r_dlss ? 2 : 0) | (!ps_r_dlss_sl ? 4 : 0);
-        static int s_lastMiss = -1;
-        if (miss != s_lastMiss) {
-            s_lastMiss = miss;
-            Msg("~[VK SL] r_dlss_fg is 1 but Frame Generation is INACTIVE — missing:%s%s%s. "
-                "Enable the full chain: r_dlss 1; r_dlss_sl 1; r_dlss_fg 1 (r_motion_vectors must stay 1).",
-                (miss & 2) ? " r_dlss(SR master)" : "",
-                (miss & 4) ? " r_dlss_sl(SR via Streamline)" : "",
-                (miss & 1) ? " DLSS-G-unsupported-on-GPU" : "");
-        }
-    }
+    // Say once per state change what is missing when the user asked for FG and does not get it.
+    static int s_lastMiss = 0;
+    const int miss = (ps_r_dlss_fg && !s_fgWanted) ? (s_fgAvail ? 0 : 1) | (ps_r_dlss ? 0 : 2) : 0;
+    if (miss && miss != s_lastMiss)
+        Msg("~[VK SL] Frame Generation is INACTIVE:%s%s", (miss & 2) ? " DLSS is off" : "",
+            (miss & 1) ? " not supported here" : "");
+    s_lastMiss = miss;
 
     if (s_fgWanted) {
         EnsureReflex(1);                      // Reflex ON (DLSS-G requires it)
         slReflexSleep(*s_frameToken);         // latency throttle at frame start
         slPCLSetMarker(sl::PCLMarker::eSimulationStart, *s_frameToken);
-    } else if (s_fgActive) {
-        // User just disabled FG — turn DLSS-G off once + drop Reflex.
+    }
+    const bool fed = s_fgFed;
+    s_fgFed = false;
+    if (s_fgActive && (!s_fgWanted || !fed)) {
+        // Switched off, or no 3D frame came (menu, loading): DLSS-G must not run on stale inputs.
         sl::DLSSGOptions off{}; off.mode = sl::DLSSGMode::eOff;
         slDLSSGSetOptions(kViewport, off);
         s_fgActive = false;
-        EnsureReflex(0);
+        if (!s_fgWanted) EnsureReflex(0);
         Msg("[VK SL] DLSS-G disabled");
     }
 }
 
-void ConfigureFG(u32 numFramesToGenerate, u32 renderW, u32 renderH, u32 displayW, u32 displayH)
+void ConfigureFG(u32 renderW, u32 renderH, u32 displayW, u32 displayH)
 {
     if (!s_fgWanted) return;
+    s_fgFed = true;
 
     // Query the driver's max multiplier once (2x..6x depending on GPU) + clamp.
     if (s_fgMaxGen == 0) {
@@ -498,7 +500,7 @@ void ConfigureFG(u32 numFramesToGenerate, u32 renderW, u32 renderH, u32 displayW
             Msg("[VK SL] DLSS-G max frames to generate: %u (up to %ux)", s_fgMaxGen, s_fgMaxGen + 1);
         }
     }
-    u32 gen = numFramesToGenerate ? numFramesToGenerate : 1u;
+    u32 gen = ps_r_dlss_fg > 2 ? u32(ps_r_dlss_fg) - 1u : 1u;
     if (s_fgMaxGen && gen > s_fgMaxGen) gen = s_fgMaxGen;
 
     sl::DLSSGOptions o{};

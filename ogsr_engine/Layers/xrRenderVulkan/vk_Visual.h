@@ -230,6 +230,7 @@ static_assert(sizeof(SkinSurface) == 44);
 struct VK_Render_Mesh
 {
     SkinSurface surface{};
+    bool        doubled = false;     // skinned: a second copy of the triangles faces the other way, see SkinDoubled
     // Vertex buffer
     VK::CVulkanBuffer*  p_rm_Vertices = nullptr;
     u32                 vBase = 0;      // First vertex offset

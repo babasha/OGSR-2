@@ -57,6 +57,20 @@ float microDip(vec3 wp, float ground)
     return sum * 0.25 - h0;                      // >0 = this spot sits in a dip
 }
 
+// How far under a roof this point is, 0..1, softened over a metre so a doorway is no edge. Crowns of trees stand in the
+// rain map too, hence only while the camera itself is under a roof (V.air.z, rays against the level's collision).
+float underRoof(vec3 wp)
+{
+    vec3 n = (V.rain_vp * vec4(wp, 1.0)).xyz;
+    vec2 uv = n.xy * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 0.0;
+    vec2 px = 7.0 / vec2(textureSize(uRainMap, 0));
+    vec4 above = vec4(rainSurfaceY(uv + vec2(px.x, 0.0)), rainSurfaceY(uv - vec2(px.x, 0.0)),
+                      rainSurfaceY(uv + vec2(0.0, px.y)), rainSurfaceY(uv - vec2(0.0, px.y))) - wp.y;
+    return dot(smoothstep(vec4(0.1), vec4(0.6), above), vec4(0.25));
+}
+
 // A cleared depth is a hole, not a very low patch of terrain. Hardware
 // bilinear filtering across the edge of a building mixes in 1.0 *before*
 // the hole test. At the eye this can switch off immersion thinning for
@@ -325,6 +339,11 @@ void airDensity(vec3 world, out float ground, out float hGround, out float extDu
     // Preserve explicit off and custom near-radius modes (r_vol_mist_fade 0/2/3).
     if (V.fog7.z > 0.0 && V.fog7.y <= 0.01)
         extMist *= mix(0.25, 1.0, smoothstep(0.0, 20.0, distance(world, V.camPos.xyz)));
+    if (V.air.z > 0.01) {
+        float roof = V.air.z * underRoof(world);
+        extDust *= mix(1.0, V.air.x, roof);
+        extMist *= mix(1.0, V.air.y, roof);
+    }
 }
 
 // Drifting wisps on the scattering side, mean 1.

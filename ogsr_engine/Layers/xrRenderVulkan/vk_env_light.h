@@ -261,5 +261,11 @@ Fvector3 AuxiliarySunRadiance(float r, float g, float b);
 // the term their field replaces — otherwise r_ddgi_light would be an exposure
 // knob rather than a GI blend (see vk_ddgi.cpp).
 float                 AmbientScale();
+// How thick the weather and the hour make the air, 1 = the hand-tuned density. One answer for the froxel dust, the
+// ground mist and the forward haze, so near and far fog agree (r_vol_w_air; 1 everywhere when it is 0).
+struct AirState { float air; float dawn; };   // air: multiplier; dawn: 0..1, mist gathered in the hollows overnight
+AirState              WeatherAir();
+// Eased "camera is under a roof", 0..1. Weather fog belongs outside: under a roof both fogs go back to the tuned density.
+float                 RoofShare();
 
 }}  // namespace VK::EnvLight

@@ -69,6 +69,15 @@ float rainVisB(vec3 wp)
     return (n.z - 0.0015 <= textureLod(uRainMap, uvr, 0.0).r) ? 1.0 : 0.0;
 }
 
+// The uneven edge of a shallow pool. One layer of value noise is a grid of 32 cm squares
+// along the axes, and thin water showed it as rows of rounded tiles. Three turned ones do not.
+float bankNoise(vec2 p)
+{
+    return 0.50 * vNoise(mat2(0.796,0.605,-0.605,0.796) * p * 2.3 + vec2(7.2,2.7))
+         + 0.32 * vNoise(mat2(-0.351,0.936,-0.936,-0.351) * p * 4.7 + vec2(1.7,9.2))
+         + 0.18 * vNoise(mat2(-0.908,0.418,-0.418,-0.908) * p * 9.1 + vec2(4.4,3.3));
+}
+
 void main()
 {
     vec2  uv    = gl_FragCoord.xy / vec2(textureSize(uResolved, 0));
@@ -112,7 +121,8 @@ void main()
         // The flow simulation, when enabled, owns the actual water depth.
         if (upface > 0.001 && zview < 38.0 && rainVisB(wp) > 0.0) {
             vec3 V = normalize(L.eye_pos.xyz-wp);
-            float basin = SF_Concavity(wp) * clamp(L.puddle_geo.x,0.0,1.0);
+            vec2 ground = SF_Ground(wp);
+            float basin = clamp(ground.x*4.0,0.0,1.0) * clamp(L.puddle_geo.x,0.0,1.0);
             float soak = clamp(wet,0.0,1.0);
             float wd = simOn ? waterDepthAt(wp) : 0.0;
             // Short vertical lookup associates the resolved pixel with the
@@ -141,33 +151,20 @@ void main()
                 float slope = smoothstep(0.84,0.985,abs(Ng.y));
                 // Isolated spikes in the rain depth map are not puddles. Require
                 // some neighbourhood coverage even in a wheel rut.
-                float catchment = smoothstep(0.30,0.74,vNoise(wp.xz*0.63+vec2(13.4,7.8)));
+                float catchment = smoothstep(0.30,0.74,vNoise(mat2(0.796,0.605,-0.605,0.796)*wp.xz*0.63+vec2(13.4,7.8)));
                 float hollow = max(mask, basin*catchment*clamp(L.pom_params7.y*1.5,0.0,1.0));
                 float height = retained*hollow*fill - (0.12+0.19*response.x)*(1.0-0.7*basin);
-                // Compare opposite banks at rut scale. Reject a crest when
-                // both sides drain downhill, not just a road on a gradient.
                 if (height>0.002/0.038) {
-                    vec3 x=vec3(0.78,0,0), z=vec3(0,0,0.78);
-                    float center=SF_HeightAt(wp);
-                    vec2 plus=vec2(SF_HeightAt(wp+x),SF_HeightAt(wp+z));
-                    vec2 minus=vec2(SF_HeightAt(wp-x),SF_HeightAt(wp-z));
-                    vec2 crown=center-max(plus,minus);
-                    float ridge=smoothstep(0.012,0.065,max(crown.x,crown.y));
-                    // Smooth drainage over several terrain triangles, so
-                    // standing water cannot end on a triangle diagonal.
-                    // Take the steepest way down, not the difference of the two
-                    // banks: that one is zero on a crest, where nothing stands. A pool
-                    // is under 4 cm deep and cannot hold beside a drop of 9.
-                    vec2 lower=min(plus,minus);
-                    float grade=max(center-min(lower.x,lower.y),0.0)/0.78;
-                    slope=(1.0-smoothstep(0.02,0.12,grade))*smoothstep(0.78,0.92,abs(Ng.y));
+                    // A pool is under 4 cm deep and cannot hold where the ground falls away.
+                    slope=(1.0-smoothstep(0.04,0.34,ground.y))*smoothstep(0.78,0.92,abs(Ng.y));
 #ifndef RT_REFLECTIONS
                     // A pit walled in on both axes is the inside of a bush, not ground.
-                    vec2 higher=max(plus,minus);
-                    slope*=1.0-smoothstep(0.25,0.45,min(higher.x,higher.y)-center);
+                    vec3 x=vec3(0.78,0,0), z=vec3(0,0,0.78);
+                    vec2 higher=max(vec2(SF_HeightAt(wp+x),SF_HeightAt(wp+z)),vec2(SF_HeightAt(wp-x),SF_HeightAt(wp-z)));
+                    slope*=1.0-smoothstep(0.25,0.45,min(higher.x,higher.y)-SF_HeightAt(wp));
 #endif
-                    float breakup=vNoise(wp.xz*3.1+vec2(7.2,2.7));
-                    height=max(0.0,height-0.18*breakup)*(1.0-ridge);
+                    float breakup=bankNoise(wp.xz);
+                    height=max(0.0,height-0.18*breakup);
                 }
                 wd = 0.038*max(height,0.0)*slope;
             }
